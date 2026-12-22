@@ -1,0 +1,220 @@
+"""Model architecture, pinball loss, target round-trip, and checkpoint reload parity tests."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+from volve.config import ModelConfig
+from volve.features import HorizonDataset, PreCutoffScaler, invert_predictions, make_targets
+from volve.models import (
+    MultiWellGRU,
+    PooledQuantileHistGBR,
+    QuantileMultiWellGRU,
+    QuantileMultiWellTCN,
+    RollingCausalDCABaseline,
+    blend_quantile_predictions,
+    load_torch_checkpoint,
+    pinball_loss,
+    predict_torch_model,
+    save_torch_checkpoint,
+    train_torch_model,
+)
+
+
+def _synth_dataset(n: int = 160, seq_len: int = 30, n_seq: int = 15, n_stat: int = 6):
+    rng = np.random.default_rng(42)
+    X_seq = rng.normal(0.0, 1.0, size=(n, seq_len, n_seq)).astype(np.float32)
+    X_seq[:, :, 13] = (rng.uniform(size=(n, seq_len)) > 0.1).astype(np.float32)
+    X_seq[:, :, 14] = (rng.uniform(size=(n, seq_len)) > 0.8).astype(np.float32)
+    static_raw = rng.normal(0.0, 1.0, size=(n, n_stat)).astype(np.float32)
+    wells = rng.choice(["15/9-F-11", "15/9-F-12"], size=n)
+    dates = pd.date_range("2014-01-01", periods=n, freq="D")
+    meta = pd.DataFrame(
+        {
+            "well": wells,
+            "target_date": dates,
+            "win_end_date": dates - pd.Timedelta(days=30),
+            "lag_date": dates - pd.Timedelta(days=30),
+            "oil_actual": np.clip(1000.0 + rng.normal(0, 150, size=n), 10.0, None),
+            "wc_actual": np.clip(0.4 + rng.normal(0, 0.08, size=n), 0.0, 1.0),
+            "anchor_oil": np.clip(1000.0 + rng.normal(0, 50, size=n), 10.0, None),
+            "anchor_wc": np.clip(0.4 + rng.normal(0, 0.03, size=n), 0.0, 1.0),
+            "last_oil": np.clip(1000.0 + rng.normal(0, 70, size=n), 10.0, None),
+            "last_wc": np.clip(0.4 + rng.normal(0, 0.04, size=n), 0.0, 1.0),
+            "shut_in_30d_lag": rng.uniform(0.0, 0.3, size=n),
+        }
+    )
+    X_tab = pd.DataFrame(rng.normal(0.0, 1.0, size=(n, 5)), columns=[f"f{i}" for i in range(5)])
+    X_tab["well_id"] = np.where(wells == "15/9-F-11", 0, 1)
+    return HorizonDataset(
+        X_seq_raw=X_seq,
+        static_raw=static_raw,
+        X_tab=X_tab,
+        meta=meta,
+        seq_feature_names=[f"s{i}" for i in range(n_seq)],
+        binary_seq_indices=[13, 14],
+        static_feature_names=[f"st{i}" for i in range(n_stat)],
+        scale_static_indices=[0, 4, 5],
+        horizon_days=30,
+        feature_set="v1_baseline",
+        well_names=["15/9-F-11", "15/9-F-12"],
+    )
+
+
+@pytest.mark.parametrize("target_mode", ["median_log", "median_log1p", "last_log1p"])
+def test_target_transform_roundtrip(target_mode):
+    ds = _synth_dataset(n=40)
+    # Keep actual values inside clip bounds so round-trip is exact
+    ds.meta["oil_actual"] = ds.meta["anchor_oil"] * 1.15
+    ds.meta["last_oil"] = ds.meta["anchor_oil"] * 1.02
+    ds.meta["wc_actual"] = np.clip(ds.meta["anchor_wc"] + 0.05, 0.0, 1.0)
+    ds.meta["last_wc"] = np.clip(ds.meta["anchor_wc"] + 0.01, 0.0, 1.0)
+
+    Y = make_targets(ds.meta, target_mode=target_mode)
+    oil_rec, wc_rec = invert_predictions(Y, ds.meta, target_mode=target_mode)
+    np.testing.assert_allclose(oil_rec, ds.meta["oil_actual"].to_numpy(), rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(wc_rec, ds.meta["wc_actual"].to_numpy(), rtol=1e-4, atol=1e-4)
+
+
+def test_torch_models_and_pinball_loss():
+    x = torch.randn(16, 30, 15)
+    s = torch.randn(16, 8)
+    y = torch.randn(16, 2)
+    q = torch.tensor([0.10, 0.50, 0.90])
+
+    pt_gru = MultiWellGRU(15, 8)
+    out_pt = pt_gru(x, s)
+    assert out_pt.shape == (16, 2)
+
+    for cls in (QuantileMultiWellGRU, QuantileMultiWellTCN):
+        m = cls(15, 8)
+        out = m(x, s)
+        assert out.shape == (16, 2, 3)
+        loss = pinball_loss(out[:, 0, :], y[:, 0], q).mean()
+        assert torch.isfinite(loss) and loss.item() >= 0.0
+        loss.backward()
+
+
+def test_quantile_histgbr_non_crossing():
+    ds = _synth_dataset(n=150)
+    Y = make_targets(ds.meta, "median_log")
+    gbr = PooledQuantileHistGBR(max_iter=20, min_samples_leaf=10, random_state=42)
+    gbr.fit(ds.X_tab, Y)
+    preds = gbr.predict(ds.X_tab)
+    assert preds.shape == (150, 2, 3)
+    assert (preds[:, :, 0] <= preds[:, :, 1]).all()
+    assert (preds[:, :, 1] <= preds[:, :, 2]).all()
+
+    blended = blend_quantile_predictions([preds, preds * 0.9], [0.7, 0.3])
+    assert (blended[:, :, 0] <= blended[:, :, 1]).all()
+    assert (blended[:, :, 1] <= blended[:, :, 2]).all()
+
+
+def test_checkpoint_and_scaler_reload_parity(tmp_path):
+    ds = _synth_dataset(n=120)
+    tr_m = np.arange(len(ds.meta)) < 90
+    va_m = ~tr_m
+    scaler = PreCutoffScaler().fit(ds, fit_mask=tr_m)
+    scaler_path = tmp_path / "scaler.pkl"
+    scaler.save(scaler_path)
+    scaler_re = PreCutoffScaler.load(scaler_path)
+
+    X_seq, st_all, w_all, _ = scaler.transform(ds)
+    X_seq2, st_all2, w_all2, _ = scaler_re.transform(ds)
+    np.testing.assert_array_equal(X_seq, X_seq2)
+    np.testing.assert_array_equal(st_all, st_all2)
+    np.testing.assert_array_equal(w_all, w_all2)
+
+    Y = make_targets(ds.meta, "median_log")
+    cfg = ModelConfig(max_epochs=2, batch_size=32, use_amp=False)
+    device = torch.device("cpu")
+    m = QuantileMultiWellGRU(X_seq.shape[2], st_all.shape[1], hidden=16)
+    m, _ = train_torch_model(
+        m,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device=device,
+        is_quantile=True,
+        seed=42,
+    )
+    p1, _ = predict_torch_model(m, X_seq[va_m], st_all[va_m], device)
+    ckpt_path = tmp_path / "model.pt"
+    save_torch_checkpoint(m, ckpt_path)
+    m2, _ = load_torch_checkpoint(ckpt_path, device)
+    p2, _ = predict_torch_model(m2, X_seq[va_m], st_all[va_m], device)
+    np.testing.assert_allclose(p1, p2, rtol=1e-6, atol=1e-6)
+
+
+def test_rolling_causal_dca_no_future_leakage():
+    """Mutating production data strictly after t0 must not affect DCA predictions with win_end_date <= t0."""
+    dates = pd.date_range("2014-01-01", periods=300, freq="D")
+    t = np.arange(300, dtype=np.float64)
+    prod = pd.DataFrame(
+        {
+            "NPD_WELL_BORE_NAME": "SYN-F-11",
+            "DATEPRD": dates,
+            "is_active": 1.0,
+            "oil_24h": 1200.0 * np.exp(-0.002 * t),
+        }
+    )
+    t0 = pd.Timestamp("2014-07-15")
+    prod_mut = prod.copy()
+    prod_mut.loc[prod_mut["DATEPRD"] > t0, "oil_24h"] = 99999.0
+
+    target_dates = pd.date_range("2014-02-05", periods=220, freq="D")
+    meta = pd.DataFrame(
+        {
+            "well": "SYN-F-11",
+            "target_date": target_dates,
+            "win_end_date": target_dates - pd.Timedelta(days=30),
+            "lag_date": target_dates - pd.Timedelta(days=30),
+            "anchor_oil": 950.0,
+        }
+    )
+    # Add short-history well fallback row
+    meta_short = pd.DataFrame(
+        {
+            "well": "SHORT-WELL",
+            "target_date": [pd.Timestamp("2014-06-01")],
+            "win_end_date": [pd.Timestamp("2014-05-02")],
+            "lag_date": [pd.Timestamp("2014-05-02")],
+            "anchor_oil": [500.0],
+        }
+    )
+
+    m1 = RollingCausalDCABaseline(window_active_days=180, mode="hyperbolic").fit(prod)
+    m2 = RollingCausalDCABaseline(window_active_days=180, mode="hyperbolic").fit(prod_mut)
+    p1 = m1.predict(meta)
+    p2 = m2.predict(meta)
+
+    safe_mask = (meta["win_end_date"] <= t0).to_numpy()
+    assert safe_mask.sum() > 100
+    np.testing.assert_array_equal(p1[safe_mask], p2[safe_mask])
+    assert (p1 >= 0.0).all()
+    assert (p1 <= 950.0 + 1e-6).all()
+    assert np.isclose(m1.predict(meta_short)[0], 500.0)
+
+
+def test_predict_torch_model_restores_cudnn_deterministic():
+    """Verify Conv1d inference restores prior torch.backends.cudnn.deterministic setting."""
+    prev = torch.backends.cudnn.deterministic
+    try:
+        torch.backends.cudnn.deterministic = True
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        m = QuantileMultiWellTCN(15, 8, hidden=16)
+        x = np.random.default_rng(0).normal(size=(8, 30, 15)).astype(np.float32)
+        s = np.random.default_rng(1).normal(size=(8, 8)).astype(np.float32)
+        preds, ms = predict_torch_model(m, x, s, device)
+        assert preds.shape == (8, 2, 3) and ms >= 0.0
+        assert torch.backends.cudnn.deterministic is True
+    finally:
+        torch.backends.cudnn.deterministic = prev

@@ -1,0 +1,295 @@
+"""Publication-quality matplotlib visualizations (non-blocking Agg backend by default)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Tuple
+
+import matplotlib
+import numpy as np
+import pandas as pd
+
+
+def _get_plt(show: bool = False):
+    if not show:
+        matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    return plt
+
+
+def break_gaps(dates, values, max_gap_days: int = 7) -> Tuple[List, List]:
+    """Insert NaNs across production shut-in gaps so lines do not interpolate across them."""
+    s = pd.Series(values, index=pd.to_datetime(dates)).sort_index()
+    is_gap = s.index.to_series().diff().dt.days > max_gap_days
+    out_d, out_v = [], []
+    for dt, val, g in zip(s.index, s.values, is_gap):
+        if g:
+            out_d.append(dt - pd.Timedelta(days=1))
+            out_v.append(np.nan)
+        out_d.append(dt)
+        out_v.append(val)
+    return out_d, out_v
+
+
+def plot_field_history_and_gauges(
+    prod_df: pd.DataFrame,
+    out_path: Path,
+    val_start: str = "2015-03-01",
+    test_cutoff: str = "2015-06-01",
+    show: bool = False,
+) -> None:
+    """Overview of 24h-normalized oil rates, water cut, PDG failure, and temporal splits."""
+    plt = _get_plt(show)
+    act = prod_df[(prod_df["is_active"] == 1.0) & prod_df["oil_24h"].notna()].copy()
+    order = act.groupby("NPD_WELL_BORE_NAME")["BORE_OIL_VOL"].sum().sort_values(ascending=False).index.tolist()
+
+    fig, axes = plt.subplots(len(order), 1, figsize=(13.5, 2.55 * len(order)), sharex=True)
+    if len(order) == 1:
+        axes = np.array([axes])
+
+    vs_dt = pd.Timestamp(val_start)
+    tc_dt = pd.Timestamp(test_cutoff)
+    pdg_fail_dt = pd.Timestamp("2010-10-11")
+
+    for ax, w in zip(axes, order):
+        g = act[act["NPD_WELL_BORE_NAME"] == w].sort_values("DATEPRD")
+        d, v_oil = break_gaps(g["DATEPRD"], g["oil_24h"].values)
+        ax.plot(d, v_oil, color="#1f4e79", linewidth=1.1, label="24h-eq Oil Rate")
+        ax.axvline(vs_dt, color="#d97706", linestyle="--", linewidth=1.2, label="Val Start (2015-03)" if w == order[0] else None)
+        ax.axvline(tc_dt, color="#b91c1c", linestyle="-", linewidth=1.5, label="Blind Test Cutoff (2015-06)" if w == order[0] else None)
+        if w == "15/9-F-12":
+            ax.axvline(pdg_fail_dt, color="#6b21a8", linestyle=":", linewidth=1.6, label="F-12 PDG Failure (2010-10)")
+            ax.annotate(
+                "PDG failed (2010-10-11)\n→ surface fallback + pdg_miss",
+                xy=(pdg_fail_dt, float(np.nanmax(g["oil_24h"])) * 0.72),
+                xytext=(pdg_fail_dt + pd.Timedelta(days=120), float(np.nanmax(g["oil_24h"])) * 0.78),
+                fontsize=8,
+                color="#581c87",
+                arrowprops=dict(arrowstyle="->", color="#6b21a8", lw=1.0),
+            )
+        ax.set_ylabel("Oil\n(Sm³/24h)", fontsize=9)
+        ax.set_title(f"{w} — Active Oil Rate History ({len(g)} active days)", loc="left", fontsize=10, fontweight="bold")
+        ax.grid(alpha=0.25)
+        ax.legend(loc="upper right", fontsize=8)
+
+    axes[-1].set_xlabel("Date")
+    fig.suptitle("Equinor Volve Field — 5 Producers (15/9-F-5 Excluded from Modeling)", fontsize=12, fontweight="bold", y=1.005)
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_step5_raw_forecast(
+    pred_df: pd.DataFrame,
+    scoreboard_df: pd.DataFrame,
+    out_path: Path,
+    show: bool = False,
+) -> None:
+    """Plot raw 5-seed P90/P50/P10 oil and water-cut forecasts vs. actual and naive."""
+    plt = _get_plt(show)
+    order = pred_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
+    fig, axes = plt.subplots(len(order), 2, figsize=(15, 3.6 * len(order)))
+    if len(order) == 1:
+        axes = np.array([axes])
+
+    for i, name in enumerate(order):
+        te = pred_df[pred_df["well"] == name].sort_values("target_date")
+        r = scoreboard_df[scoreboard_df["Well"] == name].iloc[0]
+
+        d, o_act = break_gaps(te["target_date"], te["oil_actual"].values)
+        _, o_lo = break_gaps(te["target_date"], te["oil_P90_low"].values)
+        _, o_mid = break_gaps(te["target_date"], te["oil_P50_mid"].values)
+        _, o_hi = break_gaps(te["target_date"], te["oil_P10_high"].values)
+        _, o_nai = break_gaps(te["target_date"], te["anchor_oil"].values)
+
+        axes[i, 0].fill_between(d, o_lo, o_hi, color="#dc2626", alpha=0.18, label=f"Raw P90–P10 ({r['Oil Band Cov (%)']:.0f}% cov)")
+        axes[i, 0].plot(d, o_act, color="black", linewidth=1.35, label="Actual oil")
+        axes[i, 0].plot(d, o_nai, color="gray", linestyle=":", linewidth=1.3, label=f"Naive ({r['Oil Naive (%)']:.1f}%)")
+        axes[i, 0].plot(d, o_mid, color="#dc2626", linewidth=1.4, label=f"P50 ({r['Oil P50 Ens (%)']:.1f}%)")
+        axes[i, 0].set_title(f"{name} ({r['Regime']}) — 30-Day Oil (Raw P90 / P50 / P10)")
+        axes[i, 0].set_ylabel("Oil (Sm³/24h)")
+        axes[i, 0].grid(alpha=0.2)
+        axes[i, 0].tick_params(axis="x", labelsize=8)
+        axes[i, 0].legend(loc="best", fontsize=8)
+
+        _, w_act = break_gaps(te["target_date"], te["wc_actual"].values * 100.0)
+        _, w_lo = break_gaps(te["target_date"], te["wc_P90_low"].values * 100.0)
+        _, w_mid = break_gaps(te["target_date"], te["wc_P50_mid"].values * 100.0)
+        _, w_hi = break_gaps(te["target_date"], te["wc_P10_high"].values * 100.0)
+
+        axes[i, 1].fill_between(d, w_lo, w_hi, color="#0d9488", alpha=0.18, label=f"Raw P90–P10 ({r['WC Band Cov (%)']:.0f}% cov)")
+        axes[i, 1].plot(d, w_act, color="black", linewidth=1.35, label="Actual WC")
+        axes[i, 1].plot(d, w_mid, color="#0d9488", linewidth=1.4, label=f"P50 ({r['WC P50 Ens (pts)']:.1f} pts)")
+        axes[i, 1].set_title(f"{name} — 30-Day Water Cut (Raw P90 / P50 / P10)")
+        axes[i, 1].set_ylabel("Water Cut (%)")
+        axes[i, 1].set_ylim(-2, 102)
+        axes[i, 1].grid(alpha=0.2)
+        axes[i, 1].tick_params(axis="x", labelsize=8)
+        axes[i, 1].legend(loc="best", fontsize=8)
+
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_step6_calibrated(
+    cal_df: pd.DataFrame,
+    scoreboard_df: pd.DataFrame,
+    out_path: Path,
+    show: bool = False,
+) -> None:
+    """Plot causal CQR+ACI calibrated P90/P50/P10 bands vs. raw coverage."""
+    plt = _get_plt(show)
+    order = cal_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
+    fig, axes = plt.subplots(len(order), 2, figsize=(15, 3.6 * len(order)))
+    if len(order) == 1:
+        axes = np.array([axes])
+
+    for i, w in enumerate(order):
+        te = cal_df[cal_df["well"] == w].sort_values("target_date")
+        r = scoreboard_df[scoreboard_df["Well"] == w].iloc[0]
+
+        d, o_act = break_gaps(te["target_date"], te["oil_actual"].values)
+        _, o_lo = break_gaps(te["target_date"], te["oil_P90_cal"].values)
+        _, o_mid = break_gaps(te["target_date"], te["oil_P50_mid"].values)
+        _, o_hi = break_gaps(te["target_date"], te["oil_P10_cal"].values)
+
+        axes[i, 0].fill_between(
+            d,
+            o_lo,
+            o_hi,
+            color="#dc2626",
+            alpha=0.18,
+            label=f"CQR+ACI ({r['Oil Cov CQR (%)']:.0f}% vs {r['Oil Cov Raw (%)']:.0f}% raw)",
+        )
+        axes[i, 0].plot(d, o_act, color="black", linewidth=1.35, label="Actual oil")
+        axes[i, 0].plot(d, o_mid, color="#dc2626", linewidth=1.3, label=f"P50 ({r['Oil P50 (%)']:.1f}%)")
+        axes[i, 0].set_title(f"{w} ({r['Regime']}) — Calibrated 30d Oil Band (Target 80%)")
+        axes[i, 0].set_ylabel("Oil (Sm³/24h)")
+        axes[i, 0].grid(alpha=0.2)
+        axes[i, 0].tick_params(axis="x", labelsize=8)
+        axes[i, 0].legend(loc="best", fontsize=8)
+
+        _, w_act = break_gaps(te["target_date"], te["wc_actual"].values * 100.0)
+        _, w_lo = break_gaps(te["target_date"], te["wc_P90_cal"].values * 100.0)
+        _, w_mid = break_gaps(te["target_date"], te["wc_P50_mid"].values * 100.0)
+        _, w_hi = break_gaps(te["target_date"], te["wc_P10_cal"].values * 100.0)
+
+        axes[i, 1].fill_between(
+            d,
+            w_lo,
+            w_hi,
+            color="#0d9488",
+            alpha=0.18,
+            label=f"CQR+ACI ({r['WC Cov CQR (%)']:.0f}% vs {r['WC Cov Raw (%)']:.0f}% raw)",
+        )
+        axes[i, 1].plot(d, w_act, color="black", linewidth=1.35, label="Actual WC")
+        axes[i, 1].plot(d, w_mid, color="#0d9488", linewidth=1.3, label="P50")
+        axes[i, 1].set_title(f"{w} — Calibrated 30d Water Cut Band (Target 80%)")
+        axes[i, 1].set_ylabel("Water Cut (%)")
+        axes[i, 1].set_ylim(-2, 102)
+        axes[i, 1].grid(alpha=0.2)
+        axes[i, 1].tick_params(axis="x", labelsize=8)
+        axes[i, 1].legend(loc="best", fontsize=8)
+
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_step7a_importance(
+    perm_df: pd.DataFrame,
+    out_path: Path,
+    show: bool = False,
+    model_label: str = "Final 3-Way Blend P50",
+) -> None:
+    """Plot within-well grouped permutation importance for Oil and Water Cut."""
+    plt = _get_plt(show)
+    base_oil = float(perm_df["Baseline Oil Err (%)"].iloc[0])
+    base_wc = float(perm_df["Baseline WC Err (pts)"].iloc[0])
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 4.9))
+    p_oil = perm_df.sort_values("Delta Oil Err (%)", ascending=True)
+    axes[0].barh(
+        p_oil["Short Label"],
+        p_oil["Delta Oil Err (%)"],
+        xerr=p_oil["Oil Std (%)"],
+        color="#dc2626",
+        alpha=0.82,
+        capsize=3,
+    )
+    axes[0].axvline(0.0, color="black", linewidth=0.8)
+    axes[0].set_title(f"Oil Sensitivity — {model_label} (Base MAE = {base_oil:.1f}%)")
+    axes[0].set_xlabel("Increase in Oil Error when Shuffled (% points)")
+    axes[0].grid(axis="x", alpha=0.25)
+
+    p_wc = perm_df.sort_values("Delta WC Err (pts)", ascending=True)
+    axes[1].barh(
+        p_wc["Short Label"],
+        p_wc["Delta WC Err (pts)"],
+        xerr=p_wc["WC Std (pts)"],
+        color="#0d9488",
+        alpha=0.82,
+        capsize=3,
+    )
+    axes[1].axvline(0.0, color="black", linewidth=0.8)
+    axes[1].set_title(f"Water Cut Sensitivity — {model_label} (Base MAE = {base_wc:.1f} pts)")
+    axes[1].set_xlabel("Increase in Water Cut Error when Shuffled (pts)")
+    axes[1].grid(axis="x", alpha=0.25)
+
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_step7b_horizons(
+    hor_df: pd.DataFrame,
+    out_path: Path,
+    show: bool = False,
+) -> None:
+    """Plot 7d / 30d / 90d forecast skill decay across models and regimes."""
+    plt = _get_plt(show)
+    h_all = hor_df[hor_df["Scope"] == "All 5 wells"].sort_values("Horizon (days)")
+    h_con = hor_df[hor_df["Scope"] == "Continuous"].sort_values("Horizon (days)")
+    horizons = sorted(h_all["Horizon (days)"].unique().tolist())
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.7))
+    axes[0].plot(h_all["Horizon (days)"], h_all["Oil Naive (%)"], "o:", color="gray", linewidth=1.8, label="Naive (All 5)")
+    axes[0].plot(h_all["Horizon (days)"], h_all["Oil Q-HistGBR (%)"], "s-.", color="#7e22ce", linewidth=1.6, label="Q-HistGBR (All 5)")
+    axes[0].plot(h_all["Horizon (days)"], h_all["Oil Q-GRU (%)"], "o-", color="#dc2626", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
+    if "Oil Blend (%)" in h_all.columns:
+        axes[0].plot(h_all["Horizon (days)"], h_all["Oil Blend (%)"], "^-", color="#0f766e", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
+    axes[0].plot(h_con["Horizon (days)"], h_con["Oil Q-GRU (%)"], "D--", color="#ea580c", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
+    axes[0].set_xticks(horizons)
+    axes[0].set_xlabel("Forecast Horizon (Days Ahead)")
+    axes[0].set_ylabel("Mean Well Oil Error (%)")
+    axes[0].set_title("Oil Forecast Skill Decay Across Horizons")
+    axes[0].grid(alpha=0.3)
+    axes[0].legend(loc="best", fontsize=8.5)
+
+    axes[1].plot(h_all["Horizon (days)"], h_all["WC Naive (pts)"], "o:", color="gray", linewidth=1.8, label="Naive (All 5)")
+    axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-HistGBR (pts)"], "s-.", color="#7e22ce", linewidth=1.6, label="Q-HistGBR (All 5)")
+    axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-GRU (pts)"], "o-", color="#0d9488", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
+    if "WC Blend (pts)" in h_all.columns:
+        axes[1].plot(h_all["Horizon (days)"], h_all["WC Blend (pts)"], "^-", color="#1d4ed8", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
+    axes[1].plot(h_con["Horizon (days)"], h_con["WC Q-GRU (pts)"], "D--", color="#0284c7", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
+    axes[1].set_xticks(horizons)
+    axes[1].set_xlabel("Forecast Horizon (Days Ahead)")
+    axes[1].set_ylabel("Mean Water Cut Error (pts)")
+    axes[1].set_title("Water Cut Skill Decay Across Horizons")
+    axes[1].grid(alpha=0.3)
+    axes[1].legend(loc="best", fontsize=8.5)
+
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)

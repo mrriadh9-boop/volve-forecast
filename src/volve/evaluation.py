@@ -1,0 +1,1397 @@
+"""Pre-cutoff temporal CV, scoreboards, bootstrap CIs, Step 7A importance, and Step 7B horizons."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from sklearn.metrics import mean_absolute_error
+
+from volve.calibration import apply_causal_cqr_aci
+from volve.config import PipelineConfig, get_feature_groups, resolve_device
+from volve.features import (
+    HorizonDataset,
+    PreCutoffScaler,
+    build_horizon_dataset,
+    invert_predictions,
+    make_targets,
+)
+from volve.models import (
+    MultiWellGRU,
+    PeakAnchoredArpsBaseline,
+    PooledQuantileHistGBR,
+    QuantileMultiWellGRU,
+    QuantileMultiWellTCN,
+    RollingCausalDCABaseline,
+    blend_quantile_predictions,
+    predict_torch_model,
+    train_torch_model,
+)
+
+
+def winkler_interval_score(
+    y: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    alpha: float = 0.20,
+) -> float:
+    """Mean Winkler interval score (lower is sharper + better covered)."""
+    y_a = np.asarray(y, dtype=np.float64)
+    lo_a = np.asarray(lo, dtype=np.float64)
+    hi_a = np.asarray(hi, dtype=np.float64)
+    width = hi_a - lo_a
+    below = np.maximum(lo_a - y_a, 0.0)
+    above = np.maximum(y_a - hi_a, 0.0)
+    return float(np.mean(width + (2.0 / alpha) * (below + above)))
+
+
+def mean_well_metrics(df: pd.DataFrame, scope: str = "All") -> Dict[str, float]:
+    """Compute equal-well mean metrics over the requested regime scope."""
+    sub = df if scope == "All" else df[df["regime"] == scope]
+    if len(sub) == 0:
+        return {
+            "oil_naive_pct": np.nan,
+            "oil_p50_pct": np.nan,
+            "oil_cov_raw": np.nan,
+            "wc_naive_pts": np.nan,
+            "wc_p50_pts": np.nan,
+            "wc_cov_raw": np.nan,
+            "oil_winkler_raw": np.nan,
+            "wc_winkler_raw": np.nan,
+        }
+    o_nai, o_p50, o_cov, o_wk = [], [], [], []
+    w_nai, w_p50, w_cov, w_wk = [], [], [], []
+    for _, g in sub.groupby("well"):
+        ao = max(float(g["oil_actual"].mean()), 1e-6)
+        o_nai.append(mean_absolute_error(g["oil_actual"], g["anchor_oil"]) / ao * 100.0)
+        o_p50.append(mean_absolute_error(g["oil_actual"], g["oil_P50_mid"]) / ao * 100.0)
+        o_cov.append(((g["oil_actual"] >= g["oil_P90_low"]) & (g["oil_actual"] <= g["oil_P10_high"])).mean() * 100.0)
+        o_wk.append(
+            winkler_interval_score(
+                np.log(g["oil_actual"].clip(lower=1.0)),
+                np.log(g["oil_P90_low"].clip(lower=1.0)),
+                np.log(g["oil_P10_high"].clip(lower=1.0)),
+            )
+        )
+        w_nai.append(mean_absolute_error(g["wc_actual"], g["anchor_wc"]) * 100.0)
+        w_p50.append(mean_absolute_error(g["wc_actual"], g["wc_P50_mid"]) * 100.0)
+        w_cov.append(((g["wc_actual"] >= g["wc_P90_low"]) & (g["wc_actual"] <= g["wc_P10_high"])).mean() * 100.0)
+        w_wk.append(winkler_interval_score(g["wc_actual"], g["wc_P90_low"], g["wc_P10_high"]))
+    return {
+        "oil_naive_pct": float(np.mean(o_nai)),
+        "oil_p50_pct": float(np.mean(o_p50)),
+        "oil_cov_raw": float(np.mean(o_cov)),
+        "oil_winkler_raw": float(np.mean(o_wk)),
+        "wc_naive_pts": float(np.mean(w_nai)),
+        "wc_p50_pts": float(np.mean(w_p50)),
+        "wc_cov_raw": float(np.mean(w_cov)),
+        "wc_winkler_raw": float(np.mean(w_wk)),
+    }
+
+
+def _add_summary_rows(df: pd.DataFrame) -> pd.DataFrame:
+    num_cols = list(df.columns[2:])
+    summary = []
+    for label, reg in [
+        ("MEAN (Continuous)", "Continuous"),
+        ("MEAN (Cyclic)", "Cyclic"),
+        (f"MEAN (All {len(df)} wells)", "All"),
+    ]:
+        sub = df if reg == "All" else df[df["Regime"] == reg]
+        if len(sub) == 0:
+            continue
+        row = {"Well": label, "Regime": reg}
+        for c in num_cols:
+            row[c] = float(sub[c].mean())
+        summary.append(row)
+    return pd.concat([df, pd.DataFrame(summary)], ignore_index=True)
+
+
+def build_step5_scoreboard(
+    out_df: pd.DataFrame,
+    all_seed_oil_p50: Optional[np.ndarray] = None,
+    extra_oil_cols: Optional[Dict[str, str]] = None,
+    extra_wc_cols: Optional[Dict[str, str]] = None,
+) -> pd.DataFrame:
+    """Build per-well + regime summary scoreboard for raw quantile forecasts."""
+    order = out_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
+    rows = []
+    for name in order:
+        m_w = (out_df["well"] == name).to_numpy()
+        te = out_df.loc[m_w]
+        avg_oil = float(te["oil_actual"].mean())
+        row: Dict[str, Any] = {
+            "Well": name,
+            "Regime": te["regime"].iloc[0],
+            "Oil Naive (%)": mean_absolute_error(te["oil_actual"], te["anchor_oil"]) / avg_oil * 100.0,
+        }
+        if extra_oil_cols:
+            for label, col in extra_oil_cols.items():
+                if col in te.columns:
+                    row[label] = mean_absolute_error(te["oil_actual"], te[col]) / avg_oil * 100.0
+        row["Oil P50 Ens (%)"] = mean_absolute_error(te["oil_actual"], te["oil_P50_mid"]) / avg_oil * 100.0
+        if all_seed_oil_p50 is not None:
+            seed_errs = [
+                mean_absolute_error(te["oil_actual"], all_seed_oil_p50[s, m_w]) / avg_oil * 100.0
+                for s in range(all_seed_oil_p50.shape[0])
+            ]
+            row["Seed Std (%)"] = float(np.std(seed_errs))
+        row["Oil Band Cov (%)"] = (
+            (te["oil_actual"] >= te["oil_P90_low"]) & (te["oil_actual"] <= te["oil_P10_high"])
+        ).mean() * 100.0
+        row["WC Naive (pts)"] = mean_absolute_error(te["wc_actual"], te["anchor_wc"]) * 100.0
+        if extra_wc_cols:
+            for label, col in extra_wc_cols.items():
+                if col in te.columns:
+                    row[label] = mean_absolute_error(te["wc_actual"], te[col]) * 100.0
+        row["WC P50 Ens (pts)"] = mean_absolute_error(te["wc_actual"], te["wc_P50_mid"]) * 100.0
+        row["WC Band Cov (%)"] = (
+            (te["wc_actual"] >= te["wc_P90_low"]) & (te["wc_actual"] <= te["wc_P10_high"])
+        ).mean() * 100.0
+        rows.append(row)
+    return _add_summary_rows(pd.DataFrame(rows))
+
+
+def build_step6_scoreboard(cal_df: pd.DataFrame) -> pd.DataFrame:
+    """Build per-well + regime summary scoreboard for CQR+ACI calibrated intervals."""
+    order = cal_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
+    rows = []
+    for w in order:
+        g = cal_df[cal_df["well"] == w]
+        avg_o = float(g["oil_actual"].mean())
+        rows.append(
+            {
+                "Well": w,
+                "Regime": g["regime"].iloc[0],
+                "Oil Naive (%)": mean_absolute_error(g["oil_actual"], g["anchor_oil"]) / avg_o * 100.0,
+                "Oil P50 (%)": mean_absolute_error(g["oil_actual"], g["oil_P50_mid"]) / avg_o * 100.0,
+                "Oil Cov Raw (%)": ((g["oil_actual"] >= g["oil_P90_low"]) & (g["oil_actual"] <= g["oil_P10_high"])).mean() * 100.0,
+                "Oil Cov CQR (%)": ((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0,
+                "Oil Width Raw (Sm3/d)": (g["oil_P10_high"] - g["oil_P90_low"]).mean(),
+                "Oil Width CQR (Sm3/d)": (g["oil_P10_cal"] - g["oil_P90_cal"]).mean(),
+                "WC Cov Raw (%)": ((g["wc_actual"] >= g["wc_P90_low"]) & (g["wc_actual"] <= g["wc_P10_high"])).mean() * 100.0,
+                "WC Cov CQR (%)": ((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0,
+                "WC Width Raw (pts)": (g["wc_P10_high"] - g["wc_P90_low"]).mean() * 100.0,
+                "WC Width CQR (pts)": (g["wc_P10_cal"] - g["wc_P90_cal"]).mean() * 100.0,
+            }
+        )
+    return _add_summary_rows(pd.DataFrame(rows))
+
+
+def block_bootstrap_ci(
+    df: pd.DataFrame,
+    metric_fn: Callable[[pd.DataFrame], float],
+    block_days: int = 7,
+    n_boot: int = 500,
+    seed: int = 42,
+) -> Tuple[float, float, float]:
+    """Compute point estimate and weekly block-bootstrap 95% CI."""
+    point = float(metric_fn(df))
+    d_min = df["target_date"].min()
+    block_ids = ((df["target_date"] - d_min).dt.days // block_days).to_numpy()
+    uniq_blocks = np.unique(block_ids)
+    block_indices = [np.where(block_ids == b)[0] for b in uniq_blocks]
+    n_blocks = len(block_indices)
+    rng = np.random.default_rng(seed)
+    boots = []
+    for _ in range(n_boot):
+        chosen = rng.integers(0, n_blocks, size=n_blocks)
+        idx = np.concatenate([block_indices[c] for c in chosen])
+        boots.append(float(metric_fn(df.iloc[idx])))
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return point, float(lo), float(hi)
+
+
+def compute_bootstrap_summary(cal_df: pd.DataFrame, n_boot: int = 500) -> pd.DataFrame:
+    """Compute 95% weekly block-bootstrap CIs on key blind-test metrics."""
+    def _oil_err(g: pd.DataFrame) -> float:
+        return mean_well_metrics(g, "All")["oil_p50_pct"]
+
+    def _oil_cont(g: pd.DataFrame) -> float:
+        return mean_well_metrics(g, "Continuous")["oil_p50_pct"]
+
+    def _oil_skill_vs_naive(g: pd.DataFrame) -> float:
+        m = mean_well_metrics(g, "All")
+        return m["oil_naive_pct"] - m["oil_p50_pct"]
+
+    def _wc_err(g: pd.DataFrame) -> float:
+        return mean_well_metrics(g, "All")["wc_p50_pts"]
+
+    def _cum_err(g: pd.DataFrame) -> float:
+        act = g["oil_actual"].sum()
+        p50 = g["oil_P50_mid"].sum()
+        return float((p50 - act) / max(act, 1e-6) * 100.0)
+
+    def _oil_cov(g: pd.DataFrame) -> float:
+        return float(
+            np.mean(
+                [
+                    ((sub["oil_actual"] >= sub["oil_P90_cal"]) & (sub["oil_actual"] <= sub["oil_P10_cal"])).mean() * 100.0
+                    for _, sub in g.groupby("well")
+                ]
+            )
+        )
+
+    def _wc_cov(g: pd.DataFrame) -> float:
+        return float(
+            np.mean(
+                [
+                    ((sub["wc_actual"] >= sub["wc_P90_cal"]) & (sub["wc_actual"] <= sub["wc_P10_cal"])).mean() * 100.0
+                    for _, sub in g.groupby("well")
+                ]
+            )
+        )
+
+    metrics = [
+        ("Oil Mean Error — All 5 (%)", _oil_err),
+        ("Oil Mean Error — Continuous (%)", _oil_cont),
+        ("Oil Naive - P50 Margin (% pts)", _oil_skill_vs_naive),
+        ("WC Mean Error — All 5 (pts)", _wc_err),
+        ("Field Cum Oil Error (%)", _cum_err),
+        ("CQR+ACI Oil Coverage (%)", _oil_cov),
+        ("CQR+ACI WC Coverage (%)", _wc_cov),
+    ]
+    rows = []
+    for label, fn in metrics:
+        pt, lo, hi = block_bootstrap_ci(cal_df, fn, block_days=7, n_boot=n_boot, seed=42)
+        rows.append({"Metric": label, "Estimate": pt, "CI_95_Low": lo, "CI_95_High": hi})
+    return pd.DataFrame(rows)
+
+
+def _preds_to_df(
+    meta_sub: pd.DataFrame,
+    regimes_sub: pd.Series,
+    pred_q_raw: np.ndarray,
+    target_mode: str,
+) -> pd.DataFrame:
+    arr = np.sort(np.asarray(pred_q_raw, dtype=np.float64), axis=-1)
+    oil_q, wc_q = invert_predictions(arr, meta_sub, target_mode=target_mode)
+    out = meta_sub[
+        ["well", "target_date", "lag_date", "oil_actual", "wc_actual", "anchor_oil", "anchor_wc", "last_oil", "last_wc"]
+    ].copy().reset_index(drop=True)
+    out.insert(1, "regime", regimes_sub.to_numpy())
+    for q_idx, label in enumerate(["P90_low", "P50_mid", "P10_high"]):
+        out[f"oil_{label}"] = oil_q[:, q_idx]
+        out[f"wc_{label}"] = wc_q[:, q_idx]
+    return out
+
+
+def _build_cv_folds(dataset: HorizonDataset, cfg: PipelineConfig) -> List[Dict[str, Any]]:
+    meta = dataset.meta
+    td = meta["target_date"]
+    folds = []
+    for fi, vs_str in enumerate(cfg.splits.cv_val_starts, start=1):
+        vs = pd.Timestamp(vs_str)
+        ve = vs + pd.DateOffset(months=cfg.splits.val_window_months)
+        # Inner early-stopping split inside pre-val training history
+        es_days = 45 if fi == 1 else 60
+        es_start = vs - pd.Timedelta(days=es_days)
+
+        outer_tr = (td < vs).to_numpy()
+        inner_tr = (td < es_start).to_numpy()
+        inner_es = ((td >= es_start) & (td < vs)).to_numpy()
+        val_m = ((td >= vs) & (td < ve)).to_numpy()
+
+        assert meta.loc[outer_tr, "target_date"].max() < vs
+        assert meta.loc[val_m, "target_date"].max() < pd.Timestamp(cfg.splits.test_cutoff)
+
+        folds.append(
+            {
+                "fold": fi,
+                "val_start": vs_str,
+                "val_end": ve.strftime("%Y-%m-%d"),
+                "es_start": es_start.strftime("%Y-%m-%d"),
+                "outer_tr": outer_tr,
+                "inner_tr": inner_tr,
+                "inner_es": inner_es,
+                "val_m": val_m,
+            }
+        )
+    return folds
+
+
+def _make_fold_count_summary(dataset: HorizonDataset, folds: List[Dict[str, Any]]) -> Tuple[pd.DataFrame, str]:
+    rows = []
+    compact_parts = []
+    wells = sorted(dataset.meta["well"].unique().tolist())
+    for f in folds:
+        tr_cnt = dataset.meta.loc[f["outer_tr"], "well"].value_counts().to_dict()
+        va_cnt = dataset.meta.loc[f["val_m"], "well"].value_counts().to_dict()
+        part_wells = []
+        for w in wells:
+            tc = int(tr_cnt.get(w, 0))
+            vc = int(va_cnt.get(w, 0))
+            rows.append(
+                {
+                    "fold": f["fold"],
+                    "val_start": f["val_start"],
+                    "val_end": f["val_end"],
+                    "well": w,
+                    "train_rows": tc,
+                    "val_rows": vc,
+                }
+            )
+            short_w = w.replace("15/9-", "")
+            part_wells.append(f"{short_w}:{tc}/{vc}")
+        compact_parts.append(f"F{f['fold']}[{','.join(part_wells)}]")
+    return pd.DataFrame(rows), " | ".join(compact_parts)
+
+
+def _eval_oof_bundle(
+    oof_dfs: List[pd.DataFrame],
+    experiment: str,
+    variant: str,
+    fold_counts_str: str,
+    fold_well_cols: Dict[str, int],
+) -> Dict[str, Any]:
+    full = pd.concat(oof_dfs, ignore_index=True)
+    m_all = mean_well_metrics(full, "All")
+    m_con = mean_well_metrics(full, "Continuous")
+    m_cyc = mean_well_metrics(full, "Cyclic")
+    f1c = full[full["well"] == "15/9-F-1 C"]
+    f15d = full[full["well"] == "15/9-F-15 D"]
+    f1c_err = (
+        mean_absolute_error(f1c["oil_actual"], f1c["oil_P50_mid"]) / f1c["oil_actual"].mean() * 100.0
+        if len(f1c) > 0
+        else np.nan
+    )
+    f15d_err = (
+        mean_absolute_error(f15d["oil_actual"], f15d["oil_P50_mid"]) / f15d["oil_actual"].mean() * 100.0
+        if len(f15d) > 0
+        else np.nan
+    )
+    row: Dict[str, Any] = {
+        "experiment": experiment,
+        "variant": variant,
+        "oof_rows": int(len(full)),
+        "oil_naive_all_pct": m_all["oil_naive_pct"],
+        "oil_all_pct": m_all["oil_p50_pct"],
+        "oil_cont_pct": m_con["oil_p50_pct"],
+        "oil_cyclic_pct": m_cyc["oil_p50_pct"],
+        "oil_f1c_pct": float(f1c_err),
+        "oil_f15d_pct": float(f15d_err),
+        "wc_naive_all_pts": m_all["wc_naive_pts"],
+        "wc_all_pts": m_all["wc_p50_pts"],
+        "oil_cov_pct": m_all["oil_cov_raw"],
+        "wc_cov_pct": m_all["wc_cov_raw"],
+        "oil_winkler": m_all["oil_winkler_raw"],
+        "wc_winkler": m_all["wc_winkler_raw"],
+        "cv_note": (
+            "0 CV wells >= 15% pre-fold shut-in (see oil_f1c_pct)"
+            if np.isnan(m_cyc["oil_p50_pct"])
+            else ""
+        ),
+        "fold_well_counts_tr_va": fold_counts_str,
+    }
+    row.update(fold_well_cols)
+    return row
+
+
+def _run_cv_model_family(
+    dataset: HorizonDataset,
+    folds: List[Dict[str, Any]],
+    cfg: PipelineConfig,
+    device: torch.device,
+    target_mode: str,
+    model_type: str,
+    seeds: Sequence[int] = (42, 43, 44),
+) -> List[Dict[str, Any]]:
+    """Train & return per-fold OOF raw quantile predictions (N_val, 2, 3) for a model family."""
+    Y_all = make_targets(dataset.meta, target_mode=target_mode)
+    results = []
+    for f in folds:
+        scaler = PreCutoffScaler().fit(
+            dataset,
+            fit_mask=f["inner_tr"] if model_type != "gbr" else f["outer_tr"],
+            regime_mask=f["outer_tr"],
+            cutoff_date=f["val_start"],
+            shutin_threshold=cfg.features.regime_shutin_threshold,
+        )
+        X_seq, static_all, w_all, regimes = scaler.transform(dataset)
+        meta_va = dataset.meta.loc[f["val_m"]].reset_index(drop=True)
+        reg_va = regimes.loc[f["val_m"]].reset_index(drop=True)
+
+        if model_type == "gbr":
+            gbr = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=42)
+            gbr.fit(dataset.X_tab.loc[f["outer_tr"]], Y_all[f["outer_tr"]], sample_weight=w_all[f["outer_tr"]])
+            pred_q = gbr.predict(dataset.X_tab.loc[f["val_m"]])
+        elif model_type in {"gru", "tcn"}:
+            seed_preds = []
+            for sd in seeds:
+                if model_type == "gru":
+                    m: nn.Module = QuantileMultiWellGRU(
+                        X_seq.shape[2],
+                        static_all.shape[1],
+                        hidden=cfg.model.hidden_size,
+                        num_layers=cfg.model.num_layers,
+                        n_q=len(cfg.model.quantiles),
+                        gru_dropout=cfg.model.gru_dropout,
+                        head_dropout=cfg.model.head_dropout,
+                    )
+                else:
+                    m = QuantileMultiWellTCN(
+                        X_seq.shape[2],
+                        static_all.shape[1],
+                        hidden=48,
+                        dilations=(1, 2, 4),
+                        n_q=len(cfg.model.quantiles),
+                        dropout=0.2,
+                        head_dropout=0.15,
+                    )
+                m, _ = train_torch_model(
+                    m,
+                    X_seq[f["inner_tr"]],
+                    static_all[f["inner_tr"]],
+                    Y_all[f["inner_tr"]],
+                    w_all[f["inner_tr"]],
+                    X_seq[f["inner_es"]],
+                    static_all[f["inner_es"]],
+                    Y_all[f["inner_es"]],
+                    cfg.model,
+                    device=device,
+                    is_quantile=True,
+                    seed=sd,
+                    max_epochs=45,
+                    early_stop_patience=10,
+                    lr_patience=4,
+                )
+                p_va, _ = predict_torch_model(m, X_seq[f["val_m"]], static_all[f["val_m"]], device)
+                seed_preds.append(p_va)
+            pred_q = np.sort(np.mean(seed_preds, axis=0), axis=-1)
+        else:
+            raise ValueError(f"Unknown model_type: {model_type}")
+
+        results.append(
+            {
+                "fold": f["fold"],
+                "val_start": f["val_start"],
+                "val_end": f["val_end"],
+                "meta_va": meta_va,
+                "reg_va": reg_va,
+                "pred_q_raw": pred_q,
+                "df": _preds_to_df(meta_va, reg_va, pred_q, target_mode=target_mode),
+            }
+        )
+    return results
+
+
+def _fold_well_columns(fold_summary_df: pd.DataFrame) -> Dict[str, int]:
+    """Flatten key well train/val counts (all wells) for explicit CSV inspection."""
+    cols: Dict[str, int] = {}
+    for row in fold_summary_df.itertuples(index=False):
+        tag = row.well.replace("15/9-", "").replace(" ", "")
+        cols[f"F{row.fold}_{tag}_tr"] = int(row.train_rows)
+        cols[f"F{row.fold}_{tag}_va"] = int(row.val_rows)
+    return cols
+
+
+def run_pre_cutoff_cv(
+    prod_all: pd.DataFrame,
+    field_wi_df: pd.DataFrame,
+    cfg: PipelineConfig,
+) -> Dict[str, Any]:
+    """Run 3-fold expanding pre-cutoff CV (< 2015-06-01) for Experiments 1-4.
+
+    Zero blind-test access. Saves `cv_fold_summary.csv`, `cv_experiments.csv`, and
+    `selected_config.json` under outputs/tables/.
+    """
+    device = resolve_device(cfg.model.device)
+    cfg.paths.ensure_dirs()
+    cv_seeds = cfg.model.horizon_seeds  # 3 seeds (42, 43, 44) for fast CV
+
+    # Build v1 and v2 datasets (strictly excluding 15/9-F-5)
+    ds_v1 = build_horizon_dataset(
+        prod_all,
+        field_wi_df,
+        horizon_days=cfg.features.horizon_days,
+        feature_set="v1_baseline",
+        seq_len=cfg.features.seq_len,
+        lag_tolerance_days=cfg.features.lag_tolerance_days,
+        min_well_samples=cfg.features.min_well_samples,
+        min_on_stream_hrs=cfg.features.min_on_stream_hrs,
+        excluded_producers=cfg.features.excluded_producers,
+    )
+    ds_v2 = build_horizon_dataset(
+        prod_all,
+        field_wi_df,
+        horizon_days=cfg.features.horizon_days,
+        feature_set="v2_physics",
+        seq_len=cfg.features.seq_len,
+        lag_tolerance_days=cfg.features.lag_tolerance_days,
+        min_well_samples=cfg.features.min_well_samples,
+        min_on_stream_hrs=cfg.features.min_on_stream_hrs,
+        excluded_producers=cfg.features.excluded_producers,
+    )
+
+    folds_v1 = _build_cv_folds(ds_v1, cfg)
+    folds_v2 = _build_cv_folds(ds_v2, cfg)
+
+    # Save exact per-well fold counts (Guardrail 2)
+    fold_sum_df, fold_counts_str = _make_fold_count_summary(ds_v1, folds_v1)
+    fold_sum_df.to_csv(cfg.paths.tables_dir / "cv_fold_summary.csv", index=False)
+    fold_well_cols = _fold_well_columns(fold_sum_df)
+
+    print("\n=== Pre-Cutoff CV Fold Sample Counts (Train / Val, strictly < 2015-06-01) ===", flush=True)
+    print(fold_sum_df.pivot(index="well", columns="fold", values=["train_rows", "val_rows"]).to_string(), flush=True)
+
+    exp_rows: List[Dict[str, Any]] = []
+
+    # ---- Experiment 1: Delta / Residual Target Learning ----
+    print("\n[CV Exp 1] Target Formulation (v1_baseline Quantile GRU, 3 seeds)", flush=True)
+    exp1_results: Dict[str, List[Dict[str, Any]]] = {}
+    exp1_scores: Dict[str, float] = {}
+    for tm in ("median_log", "median_log1p", "last_log1p"):
+        res = _run_cv_model_family(ds_v1, folds_v1, cfg, device, target_mode=tm, model_type="gru", seeds=cv_seeds)
+        exp1_results[tm] = res
+        row = _eval_oof_bundle([r["df"] for r in res], "Exp1_Target", tm, fold_counts_str, fold_well_cols)
+        exp_rows.append(row)
+        # Composite score balancing All-5 oil MAE% and WC MAE (pts)
+        exp1_scores[tm] = row["oil_all_pct"] + 2.0 * row["wc_all_pts"]
+        print(
+            f"  {tm:14s} | Oil All={row['oil_all_pct']:.2f}% | Cont={row['oil_cont_pct']:.2f}% "
+            f"| F-1C={row['oil_f1c_pct']:.2f}% | WC={row['wc_all_pts']:.2f} pts",
+            flush=True,
+        )
+    best_target = min(exp1_scores, key=exp1_scores.get)  # type: ignore[arg-type]
+    print(f"  -> Selected target_mode: {best_target}", flush=True)
+
+    # ---- Experiment 2: Causal Physics & Cyclic Features ----
+    print(f"\n[CV Exp 2] Feature Set (target={best_target}, Quantile GRU, 3 seeds)", flush=True)
+    exp2_res_v1 = exp1_results[best_target]
+    row_v1 = _eval_oof_bundle([r["df"] for r in exp2_res_v1], "Exp2_Features", "v1_baseline", fold_counts_str, fold_well_cols)
+    exp_rows.append(row_v1)
+
+    exp2_res_v2 = _run_cv_model_family(ds_v2, folds_v2, cfg, device, target_mode=best_target, model_type="gru", seeds=cv_seeds)
+    row_v2 = _eval_oof_bundle([r["df"] for r in exp2_res_v2], "Exp2_Features", "v2_physics", fold_counts_str, fold_well_cols)
+    exp_rows.append(row_v2)
+
+    s_v1 = row_v1["oil_all_pct"] + 2.0 * row_v1["wc_all_pts"]
+    s_v2 = row_v2["oil_all_pct"] + 2.0 * row_v2["wc_all_pts"]
+    print(
+        f"  v1_baseline    | Oil All={row_v1['oil_all_pct']:.2f}% | Cont={row_v1['oil_cont_pct']:.2f}% "
+        f"| F-1C={row_v1['oil_f1c_pct']:.2f}% | F-15D={row_v1['oil_f15d_pct']:.2f}% | WC={row_v1['wc_all_pts']:.2f} pts",
+        flush=True,
+    )
+    print(
+        f"  v2_physics     | Oil All={row_v2['oil_all_pct']:.2f}% | Cont={row_v2['oil_cont_pct']:.2f}% "
+        f"| F-1C={row_v2['oil_f1c_pct']:.2f}% | F-15D={row_v2['oil_f15d_pct']:.2f}% | WC={row_v2['wc_all_pts']:.2f} pts",
+        flush=True,
+    )
+    if s_v2 + 0.1 < s_v1:
+        best_feat_set = "v2_physics"
+        best_ds, best_folds, gru_cv = ds_v2, folds_v2, exp2_res_v2
+    else:
+        best_feat_set = "v1_baseline"
+        best_ds, best_folds, gru_cv = ds_v1, folds_v1, exp2_res_v1
+    print(f"  -> Selected feature_set: {best_feat_set}", flush=True)
+
+    # ---- Experiment 3: Model Diversity & Convex Blending ----
+    print(f"\n[CV Exp 3] Model Diversity & Blending ({best_feat_set}, {best_target})", flush=True)
+    gbr_cv = _run_cv_model_family(best_ds, best_folds, cfg, device, target_mode=best_target, model_type="gbr", seeds=cv_seeds)
+    tcn_cv = _run_cv_model_family(best_ds, best_folds, cfg, device, target_mode=best_target, model_type="tcn", seeds=cv_seeds)
+
+    candidates: Dict[str, Tuple[Tuple[float, float, float], List[pd.DataFrame]]] = {
+        "gru_only": ((1.0, 0.0, 0.0), [r["df"] for r in gru_cv]),
+        "gbr_only": ((0.0, 0.0, 1.0), [r["df"] for r in gbr_cv]),
+        "tcn_only": ((0.0, 1.0, 0.0), [r["df"] for r in tcn_cv]),
+    }
+    for w_gru, w_tcn, w_gbr, label in [
+        (0.85, 0.0, 0.15, "blend_gru85_gbr15"),
+        (0.70, 0.0, 0.30, "blend_gru70_gbr30"),
+        (0.50, 0.0, 0.50, "blend_gru50_gbr50"),
+        (0.50, 0.25, 0.25, "blend_gru50_tcn25_gbr25"),
+        (0.60, 0.20, 0.20, "blend_gru60_tcn20_gbr20"),
+    ]:
+        dfs_b = []
+        for rg, rt, rb in zip(gru_cv, tcn_cv, gbr_cv):
+            bq = blend_quantile_predictions(
+                [rg["pred_q_raw"], rt["pred_q_raw"], rb["pred_q_raw"]],
+                [w_gru, w_tcn, w_gbr],
+            )
+            dfs_b.append(_preds_to_df(rg["meta_va"], rg["reg_va"], bq, target_mode=best_target))
+        candidates[label] = ((w_gru, w_tcn, w_gbr), dfs_b)
+
+    exp3_scores: Dict[str, float] = {}
+    exp3_dfs: Dict[str, List[pd.DataFrame]] = {}
+    for label, ((wg, wt, wb), dfs_c) in candidates.items():
+        row = _eval_oof_bundle(dfs_c, "Exp3_ModelBlend", label, fold_counts_str, fold_well_cols)
+        exp_rows.append(row)
+        exp3_scores[label] = row["oil_all_pct"] + 2.0 * row["wc_all_pts"]
+        exp3_dfs[label] = dfs_c
+        print(
+            f"  {label:24s} | Oil All={row['oil_all_pct']:.2f}% | Cont={row['oil_cont_pct']:.2f}% "
+            f"| F-1C={row['oil_f1c_pct']:.2f}% | WC={row['wc_all_pts']:.2f} pts"
+        )
+    best_model_label = min(exp3_scores, key=exp3_scores.get)  # type: ignore[arg-type]
+    wg, wt, wb = candidates[best_model_label][0]
+    best_oof_folds = exp3_dfs[best_model_label]
+    print(f"  -> Selected model/blend: {best_model_label} (w_gru={wg}, w_tcn={wt}, w_gbr={wb})")
+
+    if wg == 1.0:
+        model_family = "gru"
+    elif wb == 1.0:
+        model_family = "gbr"
+    elif wt == 1.0:
+        model_family = "tcn"
+    elif wt == 0.0:
+        model_family = "blend_gru_gbr"
+    else:
+        model_family = "blend_all"
+
+    # ---- Experiment 4: CQR + ACI Calibration Tuning on OOF Pre-Cutoff Predictions ----
+    print("\n[CV Exp 4] Causal CQR + ACI Grid Search on Pre-Cutoff OOF Predictions")
+    oof_f12 = pd.concat([best_oof_folds[0], best_oof_folds[1]], ignore_index=True)
+    oof_f3 = best_oof_folds[2].copy()
+    oof_all = pd.concat(best_oof_folds, ignore_index=True)
+
+    # Evaluate cold-start across Fold 3 OOF AND warmup strictly using Fold 1+2 OOF -> Fold 3 OOF
+    best_cal_key = (0.02, 25, 90, False, False)
+    best_cal_score = float("inf")
+    cal_grid_rows = []
+    for gamma in (0.01, 0.02, 0.03, 0.05):
+        for use_warm in (False, True):
+            # When warmed by Fold 1+2 OOF, every well already has >=78 resolved rows on day 1,
+            # making min_hist in (15, 20, 25) inert; avoid duplicate rows in cv_experiments.csv.
+            min_h_grid = (15,) if use_warm else (15, 20, 25)
+            for min_h in min_h_grid:
+                for max_h in (60, 90, 120):
+                    for asym in (False, True):
+                        cal_df = apply_causal_cqr_aci(
+                            oof_f3,
+                            horizon_days=cfg.features.horizon_days,
+                            alpha=cfg.calibration.alpha,
+                            min_hist=min_h,
+                            max_hist=max_h,
+                            use_aci=True,
+                            aci_gamma=gamma,
+                            warmup_df=oof_f12 if use_warm else None,
+                            asymmetric=asym,
+                        )
+                        o_covs, w_covs, o_wks, w_wks = [], [], [], []
+                        for _, g in cal_df.groupby("well"):
+                            o_covs.append(((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0)
+                            w_covs.append(((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0)
+                            o_wks.append(
+                                winkler_interval_score(
+                                    np.log(g["oil_actual"].clip(lower=1.0)),
+                                    np.log(g["oil_P90_cal"].clip(lower=1.0)),
+                                    np.log(g["oil_P10_cal"].clip(lower=1.0)),
+                                    alpha=cfg.calibration.alpha,
+                                )
+                            )
+                            w_wks.append(
+                                winkler_interval_score(
+                                    g["wc_actual"], g["wc_P90_cal"], g["wc_P10_cal"], alpha=cfg.calibration.alpha
+                                )
+                            )
+                        oc, wc = float(np.mean(o_covs)), float(np.mean(w_covs))
+                        owk, wwk = float(np.mean(o_wks)), float(np.mean(w_wks))
+                        # Balance 80% coverage accuracy + Winkler sharpness
+                        obj = abs(oc - 80.0) + abs(wc - 80.0) + 2.5 * owk + 5.0 * wwk
+                        v_name = f"g={gamma}_min={min_h}_max={max_h}_warm={use_warm}_asym={asym}"
+                        cal_row = {
+                            "experiment": "Exp4_CQR_ACI",
+                            "variant": v_name,
+                            "oof_rows": int(len(cal_df)),
+                            "oil_naive_all_pct": np.nan,
+                            "oil_all_pct": np.nan,
+                            "oil_cont_pct": np.nan,
+                            "oil_cyclic_pct": np.nan,
+                            "oil_f1c_pct": np.nan,
+                            "oil_f15d_pct": np.nan,
+                            "wc_naive_all_pts": np.nan,
+                            "wc_all_pts": np.nan,
+                            "oil_cov_pct": oc,
+                            "wc_cov_pct": wc,
+                            "oil_winkler": owk,
+                            "wc_winkler": wwk,
+                            "cv_note": "warm=True: min_hist<=25 non-binding (all wells >=78 Fold1+2 rows)" if use_warm else "",
+                            "fold_well_counts_tr_va": fold_counts_str,
+                            **fold_well_cols,
+                        }
+                        cal_grid_rows.append((obj, (gamma, min_h, max_h, use_warm, asym), cal_row))
+                        if obj < best_cal_score:
+                            best_cal_score = obj
+                            best_cal_key = (gamma, min_h, max_h, use_warm, asym)
+
+    # Keep top 8 + default baseline row in cv_experiments.csv for readability
+    cal_grid_rows.sort(key=lambda x: x[0])
+    seen_vars = set()
+    for _, key, crow in cal_grid_rows[:8]:
+        exp_rows.append(crow)
+        seen_vars.add(crow["variant"])
+    for _, key, crow in cal_grid_rows:
+        if key == (0.02, 25, 90, False, False) and crow["variant"] not in seen_vars:
+            exp_rows.append(crow)
+    best_gamma, best_min_h, best_max_h, best_warm, best_asym = best_cal_key
+    best_cal_row = cal_grid_rows[0][2]
+    print(
+        f"  -> Selected CQR+ACI: gamma={best_gamma}, min_hist={best_min_h}, max_hist={best_max_h}, "
+        f"causal_val_warmup={best_warm}, asymmetric={best_asym} (F3 OOF Oil Cov={best_cal_row['oil_cov_pct']:.1f}%, "
+        f"WC Cov={best_cal_row['wc_cov_pct']:.1f}%)"
+    )
+
+    # Also log 9-month cold-start coverage for best params (diagnostic)
+    cal_9m = apply_causal_cqr_aci(
+        oof_all,
+        horizon_days=cfg.features.horizon_days,
+        alpha=cfg.calibration.alpha,
+        min_hist=best_min_h,
+        max_hist=best_max_h,
+        use_aci=True,
+        aci_gamma=best_gamma,
+        warmup_df=None,
+        asymmetric=best_asym,
+    )
+    o9 = np.mean([((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0 for _, g in cal_9m.groupby("well")])
+    w9 = np.mean([((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0 for _, g in cal_9m.groupby("well")])
+    print(f"  [Diagnostic 9-mo cold OOF] Oil Cov={o9:.1f}%, WC Cov={w9:.1f}%")
+
+    exp_df = pd.DataFrame(exp_rows)
+    exp_df.to_csv(cfg.paths.tables_dir / "cv_experiments.csv", index=False)
+
+    selected = {
+        "target_mode": best_target,
+        "feature_set": best_feat_set,
+        "model_family": model_family,
+        "model_label": best_model_label,
+        "blend_gru_weight": float(wg),
+        "blend_tcn_weight": float(wt),
+        "blend_gbr_weight": float(wb),
+        "aci_gamma": float(best_gamma),
+        "min_hist": int(best_min_h),
+        "max_hist": int(best_max_h),
+        "causal_val_warmup": bool(best_warm),
+        "asymmetric": bool(best_asym),
+        "cv_selection_note": "Selected strictly on 3-fold expanding pre-cutoff CV (< 2015-06-01).",
+    }
+    with open(cfg.paths.tables_dir / "selected_config.json", "w", encoding="utf-8") as fh:
+        json.dump(selected, fh, indent=2)
+    return selected
+
+
+def summarize_cqr_dataframe(
+    cal_df: pd.DataFrame,
+    split_label: str,
+    mode_label: str,
+    alpha: float = 0.20,
+) -> Dict[str, Any]:
+    """Summarize equal-well CQR+ACI coverage, width, Winkler score, and 15/9-F-11 tail behavior."""
+    o_covs, o_widths, o_wks = [], [], []
+    w_covs, w_widths, w_wks = [], [], []
+    f11_cov = f11_width = f11_max_p10 = np.nan
+    for w, g in cal_df.groupby("well"):
+        co = float(((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0)
+        wo = float((g["oil_P10_cal"] - g["oil_P90_cal"]).mean())
+        wko = winkler_interval_score(
+            np.log(g["oil_actual"].clip(lower=1.0)),
+            np.log(g["oil_P90_cal"].clip(lower=1.0)),
+            np.log(g["oil_P10_cal"].clip(lower=1.0)),
+            alpha=alpha,
+        )
+        o_covs.append(co)
+        o_widths.append(wo)
+        o_wks.append(wko)
+        w_covs.append(float(((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0))
+        w_widths.append(float((g["wc_P10_cal"] - g["wc_P90_cal"]).mean() * 100.0))
+        w_wks.append(winkler_interval_score(g["wc_actual"], g["wc_P90_cal"], g["wc_P10_cal"], alpha=alpha))
+        if w == "15/9-F-11":
+            f11_cov = co
+            f11_width = wo
+            f11_max_p10 = float(g["oil_P10_cal"].max())
+    return {
+        "Split": split_label,
+        "Mode": mode_label,
+        "Rows": int(len(cal_df)),
+        "Oil Cov (%)": float(np.mean(o_covs)),
+        "Oil Width (Sm3/d)": float(np.mean(o_widths)),
+        "Oil Winkler (log)": float(np.mean(o_wks)),
+        "F-11 Oil Cov (%)": float(f11_cov),
+        "F-11 Oil Width (Sm3/d)": float(f11_width),
+        "F-11 Max P10 (Sm3/d)": float(f11_max_p10),
+        "WC Cov (%)": float(np.mean(w_covs)),
+        "WC Width (pts)": float(np.mean(w_widths)),
+        "WC Winkler": float(np.mean(w_wks)),
+    }
+
+
+def compare_cqr_modes(
+    pred_df: pd.DataFrame,
+    warmup_df: Optional[pd.DataFrame],
+    cfg: PipelineConfig,
+    split_label: str,
+) -> pd.DataFrame:
+    """Compare symmetric vs. asymmetric two-sided causal CQR+ACI on identical predictions."""
+    rows = []
+    for asym, label in ((False, "Symmetric"), (True, "Asymmetric")):
+        cal_df = apply_causal_cqr_aci(
+            pred_df,
+            horizon_days=cfg.features.horizon_days,
+            alpha=cfg.calibration.alpha,
+            min_hist=cfg.calibration.min_hist,
+            max_hist=cfg.calibration.max_hist,
+            use_aci=cfg.calibration.use_aci,
+            aci_gamma=cfg.calibration.aci_gamma,
+            warmup_df=warmup_df,
+            asymmetric=asym,
+        )
+        rows.append(summarize_cqr_dataframe(cal_df, split_label, label, alpha=cfg.calibration.alpha))
+    return pd.DataFrame(rows)
+
+
+def _clean_cv_experiments_csv(
+    cv_path: Any,
+    asym_f3_row: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Clean dead/redundant metadata fields in cv_experiments.csv without altering Exp1-3 metrics."""
+    if not cv_path.exists():
+        return
+    df = pd.read_csv(cv_path)
+    # Remove inert min_hist=20,25 duplicates under warm=True (all wells already >=78 Fold 1+2 rows)
+    is_exp4 = df["experiment"] == "Exp4_CQR_ACI"
+    is_warm = df["variant"].astype(str).str.contains("warm=True", na=False)
+    is_redundant_min = df["variant"].astype(str).str.contains("min=20|min=25", na=False)
+    df = df.loc[~(is_exp4 & is_warm & is_redundant_min)].copy()
+
+    # Add informative cv_note column documenting why oil_cyclic_pct is null in pre-cutoff CV
+    notes = []
+    for row in df.itertuples(index=False):
+        if str(row.experiment) == "Exp4_CQR_ACI" and "warm=True" in str(row.variant):
+            notes.append("warm=True: min_hist<=25 non-binding (all wells >=78 Fold1+2 rows; deduped)")
+        elif pd.isna(getattr(row, "oil_cyclic_pct", np.nan)) and str(row.experiment).startswith(("Exp1", "Exp2", "Exp3")):
+            notes.append("0 CV wells >= 15% pre-fold shut-in (F-1 C hits 20.7% at 2015-06-01; see oil_f1c_pct)")
+        else:
+            notes.append("")
+    if "cv_note" in df.columns:
+        df["cv_note"] = notes
+    else:
+        insert_pos = list(df.columns).index("fold_well_counts_tr_va") if "fold_well_counts_tr_va" in df.columns else len(df.columns)
+        df.insert(insert_pos, "cv_note", notes)
+
+    if asym_f3_row is not None:
+        v_name = str(asym_f3_row["variant"])
+        df = df[df["variant"].astype(str) != v_name].copy()
+        df = pd.concat([df, pd.DataFrame([asym_f3_row])], ignore_index=True)
+
+    df.to_csv(cv_path, index=False)
+
+
+def run_pre_cutoff_cqr_and_dca_checks(
+    prod_all: pd.DataFrame,
+    field_wi_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    val_oof_5seed_df: Optional[pd.DataFrame] = None,
+) -> Dict[str, Any]:
+    """Run strictly pre-cutoff (< 2015-06-01) Rolling DCA selection & Sym vs. Asym CQR OOF gate."""
+    device = resolve_device(cfg.model.device)
+    cfg.paths.ensure_dirs()
+    tc = pd.Timestamp(cfg.splits.test_cutoff)
+
+    ds = build_horizon_dataset(
+        prod_all,
+        field_wi_df,
+        horizon_days=cfg.features.horizon_days,
+        feature_set=cfg.features.feature_set,
+        seq_len=cfg.features.seq_len,
+        lag_tolerance_days=cfg.features.lag_tolerance_days,
+        min_well_samples=cfg.features.min_well_samples,
+        min_on_stream_hrs=cfg.features.min_on_stream_hrs,
+        excluded_producers=cfg.features.excluded_producers,
+    )
+    folds = _build_cv_folds(ds, cfg)
+
+    # ---- (a) Rolling Causal DCA vs Static Arps vs Naive strictly on pre-cutoff CV ----
+    cv_mask = (
+        (ds.meta["target_date"] >= pd.Timestamp(cfg.splits.cv_val_starts[0]))
+        & (ds.meta["target_date"] < tc)
+    )
+    meta_cv = ds.meta.loc[cv_mask].copy().reset_index(drop=True)
+    assert meta_cv["target_date"].max() < tc, "Pre-cutoff leakage in DCA CV!"
+
+    def _macro_wape_cv(pred_vals: np.ndarray) -> Tuple[float, float, float]:
+        tmp = meta_cv[["well", "oil_actual"]].copy()
+        tmp["pred"] = pred_vals
+        errs = {
+            w: mean_absolute_error(g["oil_actual"], g["pred"]) / max(float(g["oil_actual"].mean()), 1e-6) * 100.0
+            for w, g in tmp.groupby("well")
+        }
+        all_m = float(np.mean(list(errs.values())))
+        cont_m = float(np.mean([v for k, v in errs.items() if k != "15/9-F-1 C"]))
+        f1c_m = float(errs.get("15/9-F-1 C", np.nan))
+        return all_m, cont_m, f1c_m
+
+    dca_rows = []
+    n_all, n_cont, n_f1c = _macro_wape_cv(meta_cv["anchor_oil"].to_numpy(dtype=np.float64))
+    dca_rows.append({"Model": "Naive (anchor_oil)", "Mode": "naive", "Window (act d)": 0, "Anchor": "anchor_oil", "Oil All (%)": n_all, "Oil Cont (%)": n_cont, "F-1 C (%)": n_f1c})
+
+    arps_cv = np.zeros(len(meta_cv), dtype=np.float64)
+    for f in folds:
+        fm = ((meta_cv["target_date"] >= pd.Timestamp(f["val_start"])) & (meta_cv["target_date"] < pd.Timestamp(f["val_end"]))).to_numpy()
+        arps_f = PeakAnchoredArpsBaseline().fit(prod_all, cutoff_date=f["val_start"])
+        arps_cv[fm] = arps_f.predict(meta_cv.loc[fm])
+    s_all, s_cont, s_f1c = _macro_wape_cv(arps_cv)
+    dca_rows.append({"Model": "Static Peak-Anchored Arps", "Mode": "static_exp", "Window (act d)": -1, "Anchor": "peak_t0", "Oil All (%)": s_all, "Oil Cont (%)": s_cont, "F-1 C (%)": s_f1c})
+
+    for mode in ("exponential", "hyperbolic"):
+        for win in (180, 270, 365):
+            for am in ("win_end", "lag_date"):
+                model_dca = RollingCausalDCABaseline(window_active_days=win, mode=mode, anchor_mode=am).fit(prod_all)
+                preds_dca = model_dca.predict(meta_cv)
+                a_m, c_m, f_m = _macro_wape_cv(preds_dca)
+                dca_rows.append({
+                    "Model": f"Rolling DCA ({mode[:3]}, {win}d, {am})",
+                    "Mode": mode,
+                    "Window (act d)": win,
+                    "Anchor": am,
+                    "Oil All (%)": a_m,
+                    "Oil Cont (%)": c_m,
+                    "F-1 C (%)": f_m,
+                })
+    dca_df = pd.DataFrame(dca_rows).sort_values("Oil All (%)").reset_index(drop=True)
+    dca_df.to_csv(cfg.paths.tables_dir / "rolling_dca_cv.csv", index=False)
+
+    # ---- (b) Symmetric vs. Asymmetric CQR strictly on pre-cutoff Fold 3 OOF ----
+    cv_seeds = cfg.model.horizon_seeds
+    gru_cv = _run_cv_model_family(ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gru", seeds=cv_seeds)
+    tcn_cv = _run_cv_model_family(ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="tcn", seeds=cv_seeds)
+    gbr_cv = _run_cv_model_family(ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gbr", seeds=cv_seeds)
+
+    oof_folds = []
+    for rg, rt, rb in zip(gru_cv, tcn_cv, gbr_cv):
+        bq = blend_quantile_predictions(
+            [rg["pred_q_raw"], rt["pred_q_raw"], rb["pred_q_raw"]],
+            [cfg.model.blend_gru_weight, cfg.model.blend_tcn_weight, cfg.model.blend_gbr_weight],
+        )
+        oof_folds.append(_preds_to_df(rg["meta_va"], rg["reg_va"], bq, target_mode=cfg.features.target_mode))
+
+    oof_f12 = pd.concat([oof_folds[0], oof_folds[1]], ignore_index=True)
+    oof_f3 = oof_folds[2].copy()
+    assert oof_f12["target_date"].max() < oof_f3["target_date"].min()
+    assert oof_f3["target_date"].max() < tc, "Pre-cutoff leakage in CQR OOF check!"
+
+    cqr_oof_warm = compare_cqr_modes(oof_f3, oof_f12, cfg, split_label="Fold 3 OOF (3-seed, warm=F1+2)")
+    cqr_oof_cold = compare_cqr_modes(oof_f3, None, cfg, split_label="Fold 3 OOF (3-seed, cold)")
+    parts = [cqr_oof_warm, cqr_oof_cold]
+    if val_oof_5seed_df is not None and len(val_oof_5seed_df) > 0:
+        assert pd.to_datetime(val_oof_5seed_df["target_date"]).max() < tc, "Pre-cutoff leakage in val_oof_5seed_df!"
+        parts.append(compare_cqr_modes(val_oof_5seed_df, None, cfg, split_label="Fold 3 OOF (5-seed, cold)"))
+    cqr_oof_df = pd.concat(parts, ignore_index=True)
+    cqr_oof_df.to_csv(cfg.paths.tables_dir / "cqr_oof_comparison.csv", index=False)
+
+    # ---- (c) Programmatic promotion gate on warmed Fold 3 OOF ----
+    sym_r = cqr_oof_warm[cqr_oof_warm["Mode"] == "Symmetric"].iloc[0]
+    asym_r = cqr_oof_warm[cqr_oof_warm["Mode"] == "Asymmetric"].iloc[0]
+    promote_asym = bool(
+        (asym_r["Oil Cov (%)"] >= sym_r["Oil Cov (%)"] - 0.5)
+        and (asym_r["WC Cov (%)"] >= sym_r["WC Cov (%)"] - 0.5)
+        and (asym_r["Oil Winkler (log)"] < sym_r["Oil Winkler (log)"])
+        and (asym_r["Oil Width (Sm3/d)"] < sym_r["Oil Width (Sm3/d)"])
+    )
+    gate_note = (
+        f"Promoted asymmetric={promote_asym} on pre-cutoff Fold 3 OOF (warm=F1+2): "
+        f"Sym Oil Cov={sym_r['Oil Cov (%)']:.1f}%, W={sym_r['Oil Width (Sm3/d)']:.1f}, Wk={sym_r['Oil Winkler (log)']:.3f}, "
+        f"WC Cov={sym_r['WC Cov (%)']:.1f}%, WC Wk={sym_r['WC Winkler']:.3f} vs "
+        f"Asym Oil Cov={asym_r['Oil Cov (%)']:.1f}%, W={asym_r['Oil Width (Sm3/d)']:.1f}, Wk={asym_r['Oil Winkler (log)']:.3f}, "
+        f"WC Cov={asym_r['WC Cov (%)']:.1f}%, WC Wk={asym_r['WC Winkler']:.3f}."
+    )
+
+    sel_path = cfg.paths.tables_dir / "selected_config.json"
+    selected: Dict[str, Any] = {}
+    if sel_path.exists():
+        with open(sel_path, "r", encoding="utf-8") as fh:
+            selected = json.load(fh)
+    selected["asymmetric"] = promote_asym
+    selected["cqr_asymmetric_oof_note"] = gate_note
+    with open(sel_path, "w", encoding="utf-8") as fh:
+        json.dump(selected, fh, indent=2)
+
+    # ---- (e) Clean cv_experiments.csv metadata & append Fold 3 OOF Asymmetric row ----
+    _, fold_counts_str = _make_fold_count_summary(ds, folds)
+    fold_sum_df, _ = _make_fold_count_summary(ds, folds)
+    fold_well_cols = _fold_well_columns(fold_sum_df)
+    asym_cv_row = {
+        "experiment": "Exp4_CQR_ACI",
+        "variant": f"g={cfg.calibration.aci_gamma}_min={cfg.calibration.min_hist}_max={cfg.calibration.max_hist}_warm={cfg.calibration.causal_val_warmup}_asym=True",
+        "oof_rows": int(len(oof_f3)),
+        "oil_naive_all_pct": np.nan,
+        "oil_all_pct": np.nan,
+        "oil_cont_pct": np.nan,
+        "oil_cyclic_pct": np.nan,
+        "oil_f1c_pct": np.nan,
+        "oil_f15d_pct": np.nan,
+        "wc_naive_all_pts": np.nan,
+        "wc_all_pts": np.nan,
+        "oil_cov_pct": float(asym_r["Oil Cov (%)"]),
+        "wc_cov_pct": float(asym_r["WC Cov (%)"]),
+        "oil_winkler": float(asym_r["Oil Winkler (log)"]),
+        "wc_winkler": float(asym_r["WC Winkler"]),
+        "cv_note": "Phase 1 ablation: two-sided alpha/2 failed Fold 3 OOF gate vs symmetric",
+        "fold_well_counts_tr_va": fold_counts_str,
+        **fold_well_cols,
+    }
+    _clean_cv_experiments_csv(cfg.paths.tables_dir / "cv_experiments.csv", asym_f3_row=asym_cv_row)
+
+    print("\n=== Pre-Cutoff Rolling Causal DCA CV (2014-09..2015-06, N=%d) ===" % len(meta_cv), flush=True)
+    print(dca_df.head(8).to_string(index=False, float_format=lambda x: f"{x:.2f}"), flush=True)
+    print("\n=== Pre-Cutoff Fold 3 OOF: Symmetric vs. Asymmetric Causal CQR+ACI ===", flush=True)
+    print(cqr_oof_df.to_string(index=False, float_format=lambda x: f"{x:.3f}" if x < 5 else f"{x:.1f}"), flush=True)
+    print(f"  -> {gate_note}", flush=True)
+
+    return {
+        "rolling_dca_df": dca_df,
+        "cqr_oof_df": cqr_oof_df,
+        "promote_asymmetric": promote_asym,
+        "gate_note": gate_note,
+    }
+
+
+def run_blend_permutation_importance(
+    gru_models: Sequence[nn.Module],
+    tcn_models: Sequence[nn.Module],
+    gbr_model: PooledQuantileHistGBR,
+    blend_weights: Tuple[float, float, float],
+    dataset: HorizonDataset,
+    scaler: PreCutoffScaler,
+    te_mask: np.ndarray,
+    target_mode: str,
+    device: torch.device,
+    n_repeats: int = 5,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Step 7A (Blend): Within-well grouped permutation importance on the full CV-selected blend."""
+    wg, wt, wb = blend_weights
+    X_seq_all, static_all, _, _ = scaler.transform(dataset)
+    meta_te = dataset.meta.loc[te_mask].copy().reset_index(drop=True)
+    X_seq_te = X_seq_all[te_mask].copy()
+    static_te = static_all[te_mask].copy()
+    X_tab_te = dataset.X_tab.loc[te_mask].copy().reset_index(drop=True)
+    wells_te = meta_te["well"].to_numpy()
+    well_indices = {w: np.where(wells_te == w)[0] for w in meta_te["well"].unique()}
+
+    feature_groups = get_feature_groups(
+        dataset.seq_feature_names,
+        dataset.static_feature_names,
+        n_wells_oh=len(scaler.well_names),
+        tab_names=list(X_tab_te.columns),
+    )
+
+    def _eval_blend(xs: np.ndarray, st: np.ndarray, xt: pd.DataFrame) -> Tuple[float, float]:
+        preds_list: List[np.ndarray] = []
+        weights_use: List[float] = []
+        if wg > 0.0 and gru_models:
+            gru_ens = np.sort(np.mean([predict_torch_model(m, xs, st, device)[0] for m in gru_models], axis=0), axis=-1)
+            preds_list.append(gru_ens)
+            weights_use.append(wg)
+        if wt > 0.0 and tcn_models:
+            tcn_ens = np.sort(np.mean([predict_torch_model(m, xs, st, device)[0] for m in tcn_models], axis=0), axis=-1)
+            preds_list.append(tcn_ens)
+            weights_use.append(wt)
+        if wb > 0.0 and gbr_model is not None:
+            preds_list.append(gbr_model.predict(xt))
+            weights_use.append(wb)
+        blended = blend_quantile_predictions(preds_list, weights_use)
+        oil_q, wc_q = invert_predictions(blended, meta_te, target_mode=target_mode)
+        p_oil = oil_q[:, 1]
+        p_wc = wc_q[:, 1]
+        o_errs, w_errs = [], []
+        for _, idx_w in well_indices.items():
+            yo = meta_te["oil_actual"].to_numpy()[idx_w]
+            yw = meta_te["wc_actual"].to_numpy()[idx_w]
+            o_errs.append(mean_absolute_error(yo, p_oil[idx_w]) / yo.mean() * 100.0)
+            w_errs.append(mean_absolute_error(yw, p_wc[idx_w]) * 100.0)
+        return float(np.mean(o_errs)), float(np.mean(w_errs))
+
+    base_oil, base_wc = _eval_blend(X_seq_te, static_te, X_tab_te)
+    rng = np.random.default_rng(seed)
+    rows = []
+    for gname, info in feature_groups.items():
+        seq_cols: List[int] = info["seq"]  # type: ignore[assignment]
+        stat_cols: List[int] = info["stat"]  # type: ignore[assignment]
+        tab_cols: List[str] = info["tab"]  # type: ignore[assignment]
+        d_oil, d_wc = [], []
+        for _ in range(n_repeats):
+            xs_p = X_seq_te.copy()
+            st_p = static_te.copy()
+            xt_p = X_tab_te.copy()
+            for _, idx_w in well_indices.items():
+                perm_idx = rng.permutation(idx_w)
+                for c in seq_cols:
+                    xs_p[idx_w, :, c] = X_seq_te[perm_idx, :, c]
+                for c in stat_cols:
+                    st_p[idx_w, c] = static_te[perm_idx, c]
+                for col_name in tab_cols:
+                    xt_p.iloc[idx_w, xt_p.columns.get_loc(col_name)] = X_tab_te[col_name].to_numpy()[perm_idx]
+            oe, we = _eval_blend(xs_p, st_p, xt_p)
+            d_oil.append(oe - base_oil)
+            d_wc.append(we - base_wc)
+
+        rows.append(
+            {
+                "Feature Group": gname,
+                "Short Label": str(info["label"]),
+                "Delta Oil Err (%)": float(np.mean(d_oil)),
+                "Oil Std (%)": float(np.std(d_oil)),
+                "Delta WC Err (pts)": float(np.mean(d_wc)),
+                "WC Std (pts)": float(np.std(d_wc)),
+                "Baseline Oil Err (%)": base_oil,
+                "Baseline WC Err (pts)": base_wc,
+            }
+        )
+
+    return pd.DataFrame(rows).sort_values("Delta Oil Err (%)", ascending=False).reset_index(drop=True)
+
+
+def run_permutation_importance(
+    models: Sequence[nn.Module],
+    dataset: HorizonDataset,
+    scaler: PreCutoffScaler,
+    te_mask: np.ndarray,
+    target_mode: str,
+    device: torch.device,
+    n_repeats: int = 5,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Step 7A: Within-well grouped permutation importance on the flagship P50 ensemble."""
+    X_seq_all, static_all, _, _ = scaler.transform(dataset)
+    meta_te = dataset.meta.loc[te_mask].copy().reset_index(drop=True)
+    X_seq_te = X_seq_all[te_mask].copy()
+    static_te = static_all[te_mask].copy()
+    wells_te = meta_te["well"].to_numpy()
+    well_indices = {w: np.where(wells_te == w)[0] for w in meta_te["well"].unique()}
+
+    feature_groups = get_feature_groups(
+        dataset.seq_feature_names,
+        dataset.static_feature_names,
+        n_wells_oh=len(scaler.well_names),
+    )
+
+    def _eval_ensemble(xs: np.ndarray, st: np.ndarray) -> Tuple[float, float]:
+        raw_preds = [predict_torch_model(m, xs, st, device)[0] for m in models]
+        ens = np.sort(np.mean(raw_preds, axis=0), axis=-1)
+        oil_q, wc_q = invert_predictions(ens, meta_te, target_mode=target_mode)
+        p_oil = oil_q[:, 1]
+        p_wc = wc_q[:, 1]
+        o_errs, w_errs = [], []
+        for w, idx_w in well_indices.items():
+            yo = meta_te["oil_actual"].to_numpy()[idx_w]
+            yw = meta_te["wc_actual"].to_numpy()[idx_w]
+            o_errs.append(mean_absolute_error(yo, p_oil[idx_w]) / yo.mean() * 100.0)
+            w_errs.append(mean_absolute_error(yw, p_wc[idx_w]) * 100.0)
+        return float(np.mean(o_errs)), float(np.mean(w_errs))
+
+    base_oil, base_wc = _eval_ensemble(X_seq_te, static_te)
+    rng = np.random.default_rng(seed)
+    rows = []
+    for gname, info in feature_groups.items():
+        seq_cols: List[int] = info["seq"]  # type: ignore[assignment]
+        stat_cols: List[int] = info["stat"]  # type: ignore[assignment]
+        d_oil, d_wc = [], []
+        for _ in range(n_repeats):
+            xs_p = X_seq_te.copy()
+            st_p = static_te.copy()
+            for _, idx_w in well_indices.items():
+                perm_idx = rng.permutation(idx_w)
+                for c in seq_cols:
+                    xs_p[idx_w, :, c] = X_seq_te[perm_idx, :, c]
+                for c in stat_cols:
+                    st_p[idx_w, c] = static_te[perm_idx, c]
+            oe, we = _eval_ensemble(xs_p, st_p)
+            d_oil.append(oe - base_oil)
+            d_wc.append(we - base_wc)
+
+        rows.append(
+            {
+                "Feature Group": gname,
+                "Short Label": str(info["label"]),
+                "Delta Oil Err (%)": float(np.mean(d_oil)),
+                "Oil Std (%)": float(np.std(d_oil)),
+                "Delta WC Err (pts)": float(np.mean(d_wc)),
+                "WC Std (pts)": float(np.std(d_wc)),
+                "Baseline Oil Err (%)": base_oil,
+                "Baseline WC Err (pts)": base_wc,
+            }
+        )
+
+    return pd.DataFrame(rows).sort_values("Delta Oil Err (%)", ascending=False).reset_index(drop=True)
+
+
+def run_horizon_benchmark(
+    prod_all: pd.DataFrame,
+    field_wi_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    well_regime_ref: Dict[str, str],
+) -> pd.DataFrame:
+    """Step 7B: Multi-horizon forecast decay benchmark (7d / 30d / 90d, 15/9-F-5 excluded)."""
+    device = resolve_device(cfg.model.device)
+    rows = []
+    for H in cfg.model.horizons:
+        ds_h = build_horizon_dataset(
+            prod_all,
+            field_wi_df,
+            horizon_days=H,
+            feature_set=cfg.features.feature_set,
+            seq_len=cfg.features.seq_len,
+            lag_tolerance_days=cfg.features.lag_tolerance_days,
+            min_well_samples=cfg.features.min_well_samples,
+            min_on_stream_hrs=cfg.features.min_on_stream_hrs,
+            excluded_producers=cfg.features.excluded_producers,
+        )
+        assert "15/9-F-5" not in ds_h.meta["well"].unique(), "15/9-F-5 leaked into horizon benchmark!"
+
+        td = ds_h.meta["target_date"]
+        tr_m = (td < pd.Timestamp(cfg.splits.val_start)).to_numpy()
+        va_m = ((td >= pd.Timestamp(cfg.splits.val_start)) & (td < pd.Timestamp(cfg.splits.test_cutoff))).to_numpy()
+        te_m = (td >= pd.Timestamp(cfg.splits.test_cutoff)).to_numpy()
+        tr_g = tr_m | va_m
+
+        scaler_h = PreCutoffScaler().fit(
+            ds_h,
+            fit_mask=tr_m,
+            regime_mask=tr_g,
+            cutoff_date=cfg.splits.test_cutoff,
+            shutin_threshold=cfg.features.regime_shutin_threshold,
+        )
+        xs_h, st_h, wt_h, _ = scaler_h.transform(ds_h)
+        Y_h = make_targets(ds_h.meta, target_mode=cfg.features.target_mode)
+
+        # Pooled Quantile HistGBR (P50 used for point error)
+        gbr_h = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=42)
+        gbr_h.fit(ds_h.X_tab.loc[tr_g], Y_h[tr_g], sample_weight=wt_h[tr_g])
+        gbr_pred_q = gbr_h.predict(ds_h.X_tab.loc[te_m])
+
+        # 3-seed Quantile GRU ensemble
+        seed_preds = []
+        for sd in cfg.model.horizon_seeds:
+            mh = QuantileMultiWellGRU(
+                xs_h.shape[2],
+                st_h.shape[1],
+                hidden=cfg.model.hidden_size,
+                num_layers=cfg.model.num_layers,
+                n_q=len(cfg.model.quantiles),
+                gru_dropout=cfg.model.gru_dropout,
+                head_dropout=cfg.model.head_dropout,
+            )
+            mh, _ = train_torch_model(
+                mh,
+                xs_h[tr_m],
+                st_h[tr_m],
+                Y_h[tr_m],
+                wt_h[tr_m],
+                xs_h[va_m],
+                st_h[va_m],
+                Y_h[va_m],
+                cfg.model,
+                device=device,
+                is_quantile=True,
+                seed=sd,
+                max_epochs=cfg.model.horizon_max_epochs,
+                early_stop_patience=cfg.model.horizon_early_stop_patience,
+                lr_patience=cfg.model.horizon_lr_patience,
+            )
+            pr_h, _ = predict_torch_model(mh, xs_h[te_m], st_h[te_m], device)
+            seed_preds.append(pr_h)
+        gru_pred_q = np.sort(np.mean(seed_preds, axis=0), axis=-1)
+
+        m_te_h = ds_h.meta.loc[te_m].copy().reset_index(drop=True)
+        m_te_h["regime"] = m_te_h["well"].map(well_regime_ref).fillna("Continuous")
+
+        oil_gbr, wc_gbr = invert_predictions(gbr_pred_q, m_te_h, target_mode=cfg.features.target_mode)
+        oil_gru, wc_gru = invert_predictions(gru_pred_q, m_te_h, target_mode=cfg.features.target_mode)
+        m_te_h["oil_gbr"] = oil_gbr[:, 1]
+        m_te_h["wc_gbr"] = wc_gbr[:, 1]
+        m_te_h["oil_gru"] = oil_gru[:, 1]
+        m_te_h["wc_gru"] = wc_gru[:, 1]
+
+        blend_wg = cfg.model.blend_gru_weight
+        blend_wt = cfg.model.blend_tcn_weight
+        blend_wb = cfg.model.blend_gbr_weight
+        if blend_wt > 0.0:
+            tcn_seeds_h = []
+            for sd in cfg.model.horizon_seeds:
+                mt = QuantileMultiWellTCN(
+                    xs_h.shape[2],
+                    st_h.shape[1],
+                    hidden=48,
+                    dilations=(1, 2, 4),
+                    n_q=len(cfg.model.quantiles),
+                    dropout=0.2,
+                    head_dropout=0.15,
+                )
+                mt, _ = train_torch_model(
+                    mt,
+                    xs_h[tr_m],
+                    st_h[tr_m],
+                    Y_h[tr_m],
+                    wt_h[tr_m],
+                    xs_h[va_m],
+                    st_h[va_m],
+                    Y_h[va_m],
+                    cfg.model,
+                    device=device,
+                    is_quantile=True,
+                    seed=sd,
+                    max_epochs=cfg.model.horizon_max_epochs,
+                    early_stop_patience=cfg.model.horizon_early_stop_patience,
+                    lr_patience=cfg.model.horizon_lr_patience,
+                )
+                pt_h, _ = predict_torch_model(mt, xs_h[te_m], st_h[te_m], device)
+                tcn_seeds_h.append(pt_h)
+            tcn_pred_q = np.sort(np.mean(tcn_seeds_h, axis=0), axis=-1)
+            bl_q = blend_quantile_predictions([gru_pred_q, tcn_pred_q, gbr_pred_q], [blend_wg, blend_wt, blend_wb])
+            oil_bl, wc_bl = invert_predictions(bl_q, m_te_h, target_mode=cfg.features.target_mode)
+            m_te_h["oil_blend"] = oil_bl[:, 1]
+            m_te_h["wc_blend"] = wc_bl[:, 1]
+            has_blend = True
+        elif 0.0 < blend_wg < 1.0:
+            bl_q = blend_quantile_predictions([gru_pred_q, gbr_pred_q], [blend_wg, 1.0 - blend_wg])
+            oil_bl, wc_bl = invert_predictions(bl_q, m_te_h, target_mode=cfg.features.target_mode)
+            m_te_h["oil_blend"] = oil_bl[:, 1]
+            m_te_h["wc_blend"] = wc_bl[:, 1]
+            has_blend = True
+        else:
+            has_blend = False
+
+        for scope_name, sub_df in [
+            ("Continuous", m_te_h[m_te_h["regime"] == "Continuous"]),
+            ("All 5 wells", m_te_h),
+        ]:
+            o_nai, o_gbr, o_gru, o_bl = [], [], [], []
+            w_nai, w_gbr, w_gru, w_bl = [], [], [], []
+            for _, gw in sub_df.groupby("well"):
+                ao = float(gw["oil_actual"].mean())
+                o_nai.append(mean_absolute_error(gw["oil_actual"], gw["anchor_oil"]) / ao * 100.0)
+                o_gbr.append(mean_absolute_error(gw["oil_actual"], gw["oil_gbr"]) / ao * 100.0)
+                o_gru.append(mean_absolute_error(gw["oil_actual"], gw["oil_gru"]) / ao * 100.0)
+                w_nai.append(mean_absolute_error(gw["wc_actual"], gw["anchor_wc"]) * 100.0)
+                w_gbr.append(mean_absolute_error(gw["wc_actual"], gw["wc_gbr"]) * 100.0)
+                w_gru.append(mean_absolute_error(gw["wc_actual"], gw["wc_gru"]) * 100.0)
+                if has_blend:
+                    o_bl.append(mean_absolute_error(gw["oil_actual"], gw["oil_blend"]) / ao * 100.0)
+                    w_bl.append(mean_absolute_error(gw["wc_actual"], gw["wc_blend"]) * 100.0)
+
+            on_m, og_m, or_m = float(np.mean(o_nai)), float(np.mean(o_gbr)), float(np.mean(o_gru))
+            row = {
+                "Horizon (days)": H,
+                "Scope": scope_name,
+                "Test Rows": int(len(sub_df)),
+                "Oil Naive (%)": on_m,
+                "Oil Q-HistGBR (%)": og_m,
+                "Oil Q-GRU (%)": or_m,
+                "GRU vs Naive (%)": (1.0 - or_m / on_m) * 100.0,
+                "WC Naive (pts)": float(np.mean(w_nai)),
+                "WC Q-HistGBR (pts)": float(np.mean(w_gbr)),
+                "WC Q-GRU (pts)": float(np.mean(w_gru)),
+            }
+            if has_blend:
+                ob_m = float(np.mean(o_bl))
+                row["Oil Blend (%)"] = ob_m
+                row["Blend vs Naive (%)"] = (1.0 - ob_m / on_m) * 100.0
+                row["WC Blend (pts)"] = float(np.mean(w_bl))
+            rows.append(row)
+        print(f"Completed Horizon H={H}d ({int(te_m.sum())} blind test rows, {len(ds_h.well_names)} wells)", flush=True)
+
+    return pd.DataFrame(rows)

@@ -1,0 +1,663 @@
+"""Strictly causal H-day sequence/tabular feature builders, targets, and pre-cutoff scaler."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import joblib
+import numpy as np
+import pandas as pd
+
+V1_SEQ_NAMES = [
+    "on_hrs",
+    "log_oil_rel",
+    "wc_rel",
+    "wc_ff",
+    "pdg_ff",
+    "whp_ff",
+    "wht_ff",
+    "chk_ff",
+    "field_wi_30d",
+    "log_age_days",
+    "shut_in_30d",
+    "log_dsr",
+    "log_psl",
+    "is_active",
+    "pdg_miss",
+]
+V1_BINARY_SEQ_IDX = [13, 14]
+V1_STATIC_NAMES = [
+    "log_anchor_oil",
+    "anchor_wc",
+    "gap_norm",
+    "shut_in_30d",
+    "log_dsr",
+    "log_psl",
+]
+V1_SCALE_STATIC_IDX = [0, 4, 5]
+
+V2_EXTRA_SEQ_NAMES = [
+    "delta_whp_7d",
+    "delta_choke_7d",
+    "choke_vol_14d",
+    "dp_choke_ff",
+    "cum_wor_log",
+    "days_since_peak_log",
+    "ratio_to_peak_log",
+    "shut_in_90d",
+    "restart_transient",
+]
+V2_EXTRA_STATIC_NAMES = [
+    "choke_vol_14d",
+    "dp_choke_ff",
+    "cum_wor_log",
+    "days_since_peak_log",
+    "ratio_to_peak_log",
+    "shut_in_90d",
+    "restart_transient",
+]
+
+V1_TAB_COLS = [
+    "anchor_oil",
+    "anchor_wc",
+    "oil_trend_30d",
+    "pdg",
+    "choke",
+    "whp",
+    "wht",
+    "field_wi_30d",
+    "cum_wi_mm3",
+    "cum_oil_mm3",
+    "age_days",
+    "gap_days",
+    "shut_in_30d",
+    "days_since_restart",
+    "prev_shutin_len",
+]
+
+V2_EXTRA_TAB_COLS = [
+    "delta_whp_7d",
+    "delta_choke_7d",
+    "choke_vol_14d",
+    "dp_choke",
+    "cum_wor_log",
+    "days_since_peak_log",
+    "ratio_to_peak_log",
+    "shut_in_90d",
+    "restart_transient",
+    "wc_trend_30d",
+    "oil_std_30d_rel",
+    "whp_std_14d",
+]
+
+
+@dataclass
+class HorizonDataset:
+    X_seq_raw: np.ndarray
+    static_raw: np.ndarray
+    X_tab: pd.DataFrame
+    meta: pd.DataFrame
+    seq_feature_names: List[str]
+    binary_seq_indices: List[int]
+    static_feature_names: List[str]
+    scale_static_indices: List[int]
+    horizon_days: int
+    feature_set: str
+    well_names: List[str]
+
+
+def _causal_cyclic_arrays(is_act_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute strictly causal days_since_restart and prev_shutin_len arrays."""
+    n = len(is_act_arr)
+    dsr = np.zeros(n, dtype=np.float32)
+    psl = np.zeros(n, dtype=np.float32)
+    cur_active = 0
+    cur_shutin = 0
+    last_shutin = 0
+    for k in range(n):
+        if is_act_arr[k] == 1.0:
+            if cur_shutin > 0:
+                last_shutin = cur_shutin
+                cur_shutin = 0
+            cur_active += 1
+            dsr[k] = float(cur_active)
+            psl[k] = float(last_shutin)
+        else:
+            cur_active = 0
+            cur_shutin += 1
+            dsr[k] = 0.0
+            psl[k] = float(cur_shutin)
+    return dsr, psl
+
+
+def _causal_days_since_peak(series_arr: np.ndarray) -> np.ndarray:
+    """Strictly causal day counter since the running maximum was last achieved."""
+    n = len(series_arr)
+    dsp = np.zeros(n, dtype=np.float32)
+    running_max = -np.inf
+    peak_idx = 0
+    for k in range(n):
+        val = series_arr[k]
+        if np.isfinite(val) and val >= running_max:
+            running_max = val
+            peak_idx = k
+        dsp[k] = float(max(0, k - peak_idx))
+    return dsp
+
+
+def build_horizon_dataset(
+    prod_all: pd.DataFrame,
+    field_wi_df: pd.DataFrame,
+    horizon_days: int = 30,
+    feature_set: str = "v1_baseline",
+    seq_len: int = 30,
+    lag_tolerance_days: int = 10,
+    min_well_samples: int = 100,
+    min_on_stream_hrs: float = 6.0,
+    excluded_producers: Tuple[str, ...] = ("15/9-F-5",),
+) -> HorizonDataset:
+    """Build strictly causal H-day-ahead sequence + tabular dataset across producers.
+
+    Enforces:
+      - win_end_date == target_date - horizon_days
+      - horizon_days <= (target_date - lag_date).days <= horizon_days + lag_tolerance_days
+      - excluded_producers (e.g. 15/9-F-5) are never included
+    """
+    if feature_set not in {"v1_baseline", "v2_physics"}:
+        raise ValueError(f"Unsupported feature_set: {feature_set}")
+
+    use_v2 = feature_set == "v2_physics"
+    seq_names = list(V1_SEQ_NAMES) + (list(V2_EXTRA_SEQ_NAMES) if use_v2 else [])
+    static_names = list(V1_STATIC_NAMES) + (list(V2_EXTRA_STATIC_NAMES) if use_v2 else [])
+    scale_static_idx = list(V1_SCALE_STATIC_IDX) + (
+        list(range(len(V1_STATIC_NAMES), len(static_names))) if use_v2 else []
+    )
+    tab_cols = list(V1_TAB_COLS) + (list(V2_EXTRA_TAB_COLS) if use_v2 else [])
+
+    x_seq_list: List[np.ndarray] = []
+    static_list: List[List[float]] = []
+    tab_list: List[List[float]] = []
+    meta_list: List[Dict[str, object]] = []
+
+    prod_filtered = prod_all[~prod_all["NPD_WELL_BORE_NAME"].isin(excluded_producers)]
+
+    for name, grp in prod_filtered.groupby("NPD_WELL_BORE_NAME", sort=True):
+        active_dates = grp.loc[grp["BORE_OIL_VOL"] > 0, "DATEPRD"]
+        if len(active_dates) < min_well_samples:
+            continue
+
+        first_oil = active_dates.min()
+        idx = pd.date_range(first_oil, grp["DATEPRD"].max(), freq="D")
+        g = grp.drop_duplicates("DATEPRD").set_index("DATEPRD").reindex(idx)
+
+        on_hrs = g["ON_STREAM_HRS"].fillna(0.0).clip(0.0, 24.0)
+        is_active = ((on_hrs >= min_on_stream_hrs) & (g["BORE_OIL_VOL"] > 0)).astype(float)
+
+        oil_raw = pd.Series(
+            np.where(is_active == 1.0, (g["BORE_OIL_VOL"] / on_hrs) * 24.0, np.nan),
+            index=idx,
+        )
+        wat_pos = g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
+        wat_raw = pd.Series(
+            np.where(is_active == 1.0, (wat_pos / on_hrs) * 24.0, np.nan),
+            index=idx,
+        )
+        wc_raw = wat_raw / (oil_raw + wat_raw)
+
+        pdg_ff = g["AVG_DOWNHOLE_PRESSURE"].where(g["AVG_DOWNHOLE_PRESSURE"] > 0).ffill(limit=7)
+        pdg_miss = pdg_ff.isna().astype(float)
+        whp_ff = g["AVG_WHP_P"].ffill(limit=7)
+        wht_ff = g["AVG_WHT_P"].ffill(limit=7)
+        chk_ff = g["AVG_CHOKE_SIZE_P"].ffill(limit=7)
+        oil_ff = oil_raw.ffill(limit=14)
+        wc_ff = wc_raw.ffill(limit=14)
+
+        oil_7d_act = oil_raw.dropna().rolling(7, min_periods=1).median().reindex(idx)
+        wc_7d_act = wc_raw.dropna().rolling(7, min_periods=1).median().reindex(idx)
+        oil_30d_act = oil_raw.dropna().rolling(30, min_periods=5).median().reindex(idx)
+
+        cum_oil_mm3 = (g["BORE_OIL_VOL"].fillna(0.0).clip(lower=0.0).cumsum() / 1e6).to_numpy(dtype=np.float64)
+        age_days = (idx - first_oil).days.astype(np.float64).to_numpy()
+        log_age_days = np.log1p(age_days)
+        wi_sub = field_wi_df.reindex(idx)
+        wi_30_arr = wi_sub["field_wi_30d"].fillna(0.0).to_numpy(dtype=np.float64)
+        cum_wi_arr = wi_sub["cum_wi_mm3"].fillna(0.0).to_numpy(dtype=np.float64)
+
+        is_act_arr = is_active.to_numpy(dtype=np.float64)
+        on_hrs_arr = on_hrs.to_numpy(dtype=np.float64)
+        oil_raw_arr = oil_raw.to_numpy(dtype=np.float64)
+        wc_raw_arr = wc_raw.to_numpy(dtype=np.float64)
+        oil_ff_arr = oil_ff.to_numpy(dtype=np.float64)
+        wc_ff_arr = wc_ff.to_numpy(dtype=np.float64)
+        oil_7d_arr = oil_7d_act.to_numpy(dtype=np.float64)
+        wc_7d_arr = wc_7d_act.to_numpy(dtype=np.float64)
+        oil_30d_arr = oil_30d_act.to_numpy(dtype=np.float64)
+        pdg_arr = pdg_ff.to_numpy(dtype=np.float64)
+        pdg_miss_arr = pdg_miss.to_numpy(dtype=np.float64)
+        whp_arr = whp_ff.to_numpy(dtype=np.float64)
+        wht_arr = wht_ff.to_numpy(dtype=np.float64)
+        chk_arr = chk_ff.to_numpy(dtype=np.float64)
+
+        shut_in_30d_arr = (1.0 - is_active).rolling(30, min_periods=1).mean().to_numpy(dtype=np.float32)
+        dsr, psl = _causal_cyclic_arrays(is_act_arr)
+        log_dsr = np.log1p(dsr)
+        log_psl = np.log1p(psl)
+
+        # Strictly causal v2 physics & cyclic features (zero row drops, safe defaults)
+        if use_v2:
+            delta_whp_7d = (whp_ff - whp_ff.rolling(7, min_periods=1).mean()).fillna(0.0).to_numpy(dtype=np.float64)
+            delta_chk_7d = (chk_ff - chk_ff.rolling(7, min_periods=1).mean()).fillna(0.0).to_numpy(dtype=np.float64)
+            chk_vol_14d = chk_ff.rolling(14, min_periods=2).std().fillna(0.0).to_numpy(dtype=np.float64)
+            if "DP_CHOKE_SIZE" in g.columns:
+                dp_choke_arr = g["DP_CHOKE_SIZE"].ffill(limit=7).to_numpy(dtype=np.float64)
+            else:
+                dp_choke_arr = np.full(len(idx), np.nan, dtype=np.float64)
+            cum_wat_mm3 = (wat_pos.cumsum() / 1e6).to_numpy(dtype=np.float64)
+            cum_wor_log = np.log1p(cum_wat_mm3 / np.maximum(cum_oil_mm3, 1e-4))
+            peak_src = oil_30d_act.ffill().fillna(oil_7d_act.ffill())
+            running_peak = peak_src.cummax().clip(lower=1.0).to_numpy(dtype=np.float64)
+            days_since_peak_log = np.log1p(_causal_days_since_peak(peak_src.to_numpy(dtype=np.float64)))
+            ratio_to_peak_log = np.where(
+                np.isfinite(oil_ff_arr) & np.isfinite(running_peak),
+                np.clip(np.log(np.clip(oil_ff_arr, 1.0, None) / np.clip(running_peak, 1.0, None)), -4.0, 1.0),
+                0.0,
+            )
+            shut_in_90d_arr = (1.0 - is_active).rolling(90, min_periods=1).mean().to_numpy(dtype=np.float32)
+            restart_transient = np.where(
+                (psl > 0) & (is_act_arr == 1.0),
+                np.exp(-dsr / 14.0),
+                0.0,
+            ).astype(np.float64)
+            wc_30d_arr = wc_raw.dropna().rolling(30, min_periods=5).median().reindex(idx).to_numpy(dtype=np.float64)
+            oil_std_30d_arr = oil_raw.dropna().rolling(30, min_periods=5).std().reindex(idx).to_numpy(dtype=np.float64)
+            whp_std_14d_arr = whp_ff.rolling(14, min_periods=2).std().fillna(0.0).to_numpy(dtype=np.float64)
+
+        w_seq: List[np.ndarray] = []
+        w_stat: List[List[float]] = []
+        w_tab: List[List[float]] = []
+        w_meta: List[Dict[str, object]] = []
+
+        start_pos = horizon_days + seq_len - 1
+        for pos in range(start_pos, len(idx)):
+            if is_act_arr[pos] != 1.0:
+                continue
+
+            lag_lo = pos - horizon_days - lag_tolerance_days
+            lag_hi = pos - horizon_days + 1
+            recent = oil_7d_arr[lag_lo:lag_hi]
+            valid = np.where(np.isfinite(recent))[0]
+            if len(valid) == 0:
+                continue
+            lag_pos = lag_lo + int(valid[-1])
+
+            if not (np.isfinite(whp_arr[lag_pos]) and np.isfinite(wht_arr[lag_pos]) and np.isfinite(chk_arr[lag_pos])):
+                continue
+
+            anchor_oil = float(oil_7d_arr[lag_pos])
+            anchor_wc = float(wc_7d_arr[lag_pos])
+            if not (np.isfinite(anchor_oil) and np.isfinite(anchor_wc)):
+                continue
+
+            last_oil = float(oil_ff_arr[lag_pos]) if np.isfinite(oil_ff_arr[lag_pos]) else anchor_oil
+            last_wc = float(wc_ff_arr[lag_pos]) if np.isfinite(wc_ff_arr[lag_pos]) else anchor_wc
+
+            w_s = pos - horizon_days - (seq_len - 1)
+            w_e = pos - horizon_days + 1
+
+            log_oil_rel = np.clip(
+                np.log(np.clip(oil_ff_arr[w_s:w_e], 1.0, None) / max(anchor_oil, 1.0)),
+                -2.5,
+                2.5,
+            )
+            wc_rel = wc_ff_arr[w_s:w_e] - anchor_wc
+
+            channels = [
+                on_hrs_arr[w_s:w_e],
+                log_oil_rel,
+                wc_rel,
+                wc_ff_arr[w_s:w_e],
+                pdg_arr[w_s:w_e],
+                whp_arr[w_s:w_e],
+                wht_arr[w_s:w_e],
+                chk_arr[w_s:w_e],
+                wi_30_arr[w_s:w_e],
+                log_age_days[w_s:w_e],
+                shut_in_30d_arr[w_s:w_e],
+                log_dsr[w_s:w_e],
+                log_psl[w_s:w_e],
+                is_act_arr[w_s:w_e],
+                pdg_miss_arr[w_s:w_e],
+            ]
+            if use_v2:
+                channels.extend([
+                    delta_whp_7d[w_s:w_e],
+                    delta_chk_7d[w_s:w_e],
+                    chk_vol_14d[w_s:w_e],
+                    dp_choke_arr[w_s:w_e],
+                    cum_wor_log[w_s:w_e],
+                    days_since_peak_log[w_s:w_e],
+                    ratio_to_peak_log[w_s:w_e],
+                    shut_in_90d_arr[w_s:w_e],
+                    restart_transient[w_s:w_e],
+                ])
+
+            seq = np.stack(channels, axis=-1).astype(np.float32)
+
+            o30 = oil_30d_arr[lag_pos]
+            trend = float(np.log(max(anchor_oil, 1.0) / max(o30, 1.0))) if np.isfinite(o30) else 0.0
+            gap_d = float(pos - lag_pos)
+            gap_norm = (gap_d - horizon_days) / max(float(lag_tolerance_days), 1.0)
+
+            stat_row = [
+                np.log(max(anchor_oil, 1.0)),
+                anchor_wc,
+                gap_norm,
+                float(shut_in_30d_arr[lag_pos]),
+                float(log_dsr[lag_pos]),
+                float(log_psl[lag_pos]),
+            ]
+            tab_row = [
+                anchor_oil,
+                anchor_wc,
+                trend,
+                pdg_arr[lag_pos],
+                chk_arr[lag_pos],
+                whp_arr[lag_pos],
+                wht_arr[lag_pos],
+                wi_30_arr[lag_pos],
+                cum_wi_arr[lag_pos],
+                cum_oil_mm3[lag_pos],
+                age_days[lag_pos],
+                gap_d,
+                float(shut_in_30d_arr[lag_pos]),
+                float(dsr[lag_pos]),
+                float(psl[lag_pos]),
+            ]
+            if use_v2:
+                dp_chk_val = float(dp_choke_arr[lag_pos]) if np.isfinite(dp_choke_arr[lag_pos]) else 0.0
+                wc30 = wc_30d_arr[lag_pos]
+                wc_trend = float(anchor_wc - wc30) if np.isfinite(wc30) else 0.0
+                o_std30 = oil_std_30d_arr[lag_pos]
+                o_std_rel = float(o_std30 / max(anchor_oil, 1.0)) if np.isfinite(o_std30) else 0.0
+
+                stat_row.extend([
+                    float(chk_vol_14d[lag_pos]),
+                    dp_chk_val,
+                    float(cum_wor_log[lag_pos]),
+                    float(days_since_peak_log[lag_pos]),
+                    float(ratio_to_peak_log[lag_pos]),
+                    float(shut_in_90d_arr[lag_pos]),
+                    float(restart_transient[lag_pos]),
+                ])
+                tab_row.extend([
+                    float(delta_whp_7d[lag_pos]),
+                    float(delta_chk_7d[lag_pos]),
+                    float(chk_vol_14d[lag_pos]),
+                    dp_choke_arr[lag_pos],
+                    float(cum_wor_log[lag_pos]),
+                    float(days_since_peak_log[lag_pos]),
+                    float(ratio_to_peak_log[lag_pos]),
+                    float(shut_in_90d_arr[lag_pos]),
+                    float(restart_transient[lag_pos]),
+                    wc_trend,
+                    o_std_rel,
+                    float(whp_std_14d_arr[lag_pos]),
+                ])
+
+            w_seq.append(seq)
+            w_stat.append(stat_row)
+            w_tab.append(tab_row)
+            w_meta.append(
+                {
+                    "well": name,
+                    "target_date": idx[pos],
+                    "win_end_date": idx[pos - horizon_days],
+                    "lag_date": idx[lag_pos],
+                    "oil_actual": float(oil_raw_arr[pos]),
+                    "wc_actual": float(wc_raw_arr[pos]),
+                    "anchor_oil": anchor_oil,
+                    "anchor_wc": anchor_wc,
+                    "last_oil": last_oil,
+                    "last_wc": last_wc,
+                    "shut_in_30d_lag": float(shut_in_30d_arr[lag_pos]),
+                }
+            )
+
+        if len(w_meta) >= min_well_samples:
+            x_seq_list.extend(w_seq)
+            static_list.extend(w_stat)
+            tab_list.extend(w_tab)
+            meta_list.extend(w_meta)
+
+    if not meta_list:
+        raise ValueError(f"No samples constructed for horizon={horizon_days}d.")
+
+    X_seq_raw = np.stack(x_seq_list, axis=0)
+    static_raw = np.asarray(static_list, dtype=np.float32)
+    X_tab = pd.DataFrame(tab_list, columns=tab_cols)
+    meta = pd.DataFrame(meta_list)
+
+    # Zero-leakage assertions
+    expected_win_end = meta["target_date"] - pd.Timedelta(days=horizon_days)
+    assert (meta["win_end_date"] == expected_win_end).all(), "LEAK: win_end_date != target_date - H!"
+    lag_gaps = (meta["target_date"] - meta["lag_date"]).dt.days
+    assert lag_gaps.between(horizon_days, horizon_days + lag_tolerance_days).all(), (
+        f"LEAK: lag gap outside [{horizon_days}, {horizon_days + lag_tolerance_days}]!"
+    )
+
+    well_names = sorted(meta["well"].unique().tolist())
+    well_to_idx = {w: i for i, w in enumerate(well_names)}
+    X_tab["well_id"] = meta["well"].map(well_to_idx).astype(int).to_numpy()
+
+    return HorizonDataset(
+        X_seq_raw=X_seq_raw,
+        static_raw=static_raw,
+        X_tab=X_tab,
+        meta=meta,
+        seq_feature_names=seq_names,
+        binary_seq_indices=list(V1_BINARY_SEQ_IDX),
+        static_feature_names=static_names,
+        scale_static_indices=scale_static_idx,
+        horizon_days=horizon_days,
+        feature_set=feature_set,
+        well_names=well_names,
+    )
+
+
+def make_targets(meta: pd.DataFrame, target_mode: str = "median_log") -> np.ndarray:
+    """Compute clipped delta targets (oil, water cut) relative to anchor or last value."""
+    oil_act = meta["oil_actual"].to_numpy(dtype=np.float64)
+    wc_act = meta["wc_actual"].to_numpy(dtype=np.float64)
+
+    if target_mode == "median_log":
+        base_oil = meta["anchor_oil"].to_numpy(dtype=np.float64)
+        base_wc = meta["anchor_wc"].to_numpy(dtype=np.float64)
+        y_oil = np.log(np.clip(oil_act, 1.0, None) / np.clip(base_oil, 1.0, None))
+    elif target_mode == "median_log1p":
+        base_oil = meta["anchor_oil"].to_numpy(dtype=np.float64)
+        base_wc = meta["anchor_wc"].to_numpy(dtype=np.float64)
+        y_oil = np.log1p(np.clip(oil_act, 0.0, None)) - np.log1p(np.clip(base_oil, 0.0, None))
+    elif target_mode == "last_log1p":
+        base_oil = meta["last_oil"].to_numpy(dtype=np.float64)
+        base_wc = meta["last_wc"].to_numpy(dtype=np.float64)
+        y_oil = np.log1p(np.clip(oil_act, 0.0, None)) - np.log1p(np.clip(base_oil, 0.0, None))
+    else:
+        raise ValueError(f"Unsupported target_mode: {target_mode}")
+
+    y_oil = np.clip(y_oil, -1.5, 1.5).astype(np.float32)
+    y_wc = np.clip(wc_act - base_wc, -0.5, 0.5).astype(np.float32)
+    return np.stack([y_oil, y_wc], axis=1)
+
+
+def invert_predictions(
+    pred_raw: np.ndarray,
+    meta: pd.DataFrame,
+    target_mode: str = "median_log",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Invert predicted deltas back to oil (Sm3/24h) and water cut ([0, 1]).
+
+    Supports both point arrays `(N, 2)` and quantile arrays `(N, 2, Q)`.
+    """
+    arr = np.asarray(pred_raw, dtype=np.float64)
+    if arr.ndim == 2:
+        d_oil = np.clip(arr[:, 0], -1.5, 1.5)
+        d_wc = arr[:, 1]
+        expand = False
+    elif arr.ndim == 3:
+        d_oil = np.clip(arr[:, 0, :], -1.5, 1.5)
+        d_wc = arr[:, 1, :]
+        expand = True
+    else:
+        raise ValueError(f"Expected 2D or 3D predictions, got shape {arr.shape}")
+
+    if target_mode == "median_log":
+        base_oil = meta["anchor_oil"].to_numpy(dtype=np.float64)
+        base_wc = meta["anchor_wc"].to_numpy(dtype=np.float64)
+        if expand:
+            base_oil = base_oil[:, None]
+            base_wc = base_wc[:, None]
+        oil_pred = np.clip(base_oil * np.exp(d_oil), 0.0, None)
+    elif target_mode in {"median_log1p", "last_log1p"}:
+        oil_col = "anchor_oil" if target_mode == "median_log1p" else "last_oil"
+        wc_col = "anchor_wc" if target_mode == "median_log1p" else "last_wc"
+        base_oil = meta[oil_col].to_numpy(dtype=np.float64)
+        base_wc = meta[wc_col].to_numpy(dtype=np.float64)
+        if expand:
+            base_oil = base_oil[:, None]
+            base_wc = base_wc[:, None]
+        oil_pred = np.clip(np.expm1(np.clip(np.log1p(np.clip(base_oil, 0.0, None)) + d_oil, 0.0, 15.0)), 0.0, None)
+    else:
+        raise ValueError(f"Unsupported target_mode: {target_mode}")
+
+    wc_pred = np.clip(base_wc + d_wc, 0.0, 1.0)
+    return oil_pred, wc_pred
+
+
+@dataclass
+class PreCutoffScaler:
+    """Scaler, well vocabulary, sample weights, and regime classifier fit strictly pre-cutoff."""
+
+    cont_seq_idx: List[int] = field(default_factory=list)
+    scale_static_idx: List[int] = field(default_factory=list)
+    seq_mean: Optional[np.ndarray] = None
+    seq_std: Optional[np.ndarray] = None
+    static_mean: Optional[np.ndarray] = None
+    static_std: Optional[np.ndarray] = None
+    well_names: List[str] = field(default_factory=list)
+    well_to_idx: Dict[str, int] = field(default_factory=dict)
+    well_weight_map: Dict[str, float] = field(default_factory=dict)
+    well_regime: Dict[str, str] = field(default_factory=dict)
+    fit_max_date: str = ""
+    regime_max_date: str = ""
+
+    def fit(
+        self,
+        dataset: HorizonDataset,
+        fit_mask: np.ndarray,
+        regime_mask: Optional[np.ndarray] = None,
+        cutoff_date: Optional[str] = None,
+        shutin_threshold: float = 0.15,
+    ) -> "PreCutoffScaler":
+        fit_mask = np.asarray(fit_mask, dtype=bool)
+        if regime_mask is None:
+            regime_mask = fit_mask
+        else:
+            regime_mask = np.asarray(regime_mask, dtype=bool)
+
+        if fit_mask.sum() == 0:
+            raise ValueError("fit_mask selects zero samples.")
+
+        fit_max = dataset.meta.loc[fit_mask, "target_date"].max()
+        reg_max = dataset.meta.loc[regime_mask, "target_date"].max()
+        if cutoff_date is not None:
+            cutoff_ts = pd.Timestamp(cutoff_date)
+            assert fit_max < cutoff_ts, f"Scaler leakage: fit_max={fit_max} >= cutoff={cutoff_ts}"
+            assert reg_max < cutoff_ts, f"Regime leakage: reg_max={reg_max} >= cutoff={cutoff_ts}"
+
+        self.fit_max_date = fit_max.strftime("%Y-%m-%d")
+        self.regime_max_date = reg_max.strftime("%Y-%m-%d")
+
+        n_seq = dataset.X_seq_raw.shape[2]
+        bin_set = set(dataset.binary_seq_indices)
+        self.cont_seq_idx = [i for i in range(n_seq) if i not in bin_set]
+        self.scale_static_idx = list(dataset.scale_static_indices)
+
+        x_fit = dataset.X_seq_raw[fit_mask][:, :, self.cont_seq_idx]
+        mean_s = np.nanmean(x_fit, axis=(0, 1))
+        std_s = np.nanstd(x_fit, axis=(0, 1))
+        mean_s = np.where(np.isfinite(mean_s), mean_s, 0.0)
+        std_s = np.where(np.isfinite(std_s) & (std_s >= 1e-6), std_s, 1.0)
+        self.seq_mean = mean_s.astype(np.float32)
+        self.seq_std = std_s.astype(np.float32)
+
+        st_fit = dataset.static_raw[fit_mask]
+        st_mean = np.zeros(st_fit.shape[1], dtype=np.float32)
+        st_std = np.ones(st_fit.shape[1], dtype=np.float32)
+        for ci in self.scale_static_idx:
+            col = st_fit[:, ci]
+            mu = float(np.nanmean(col))
+            sd = float(np.nanstd(col))
+            st_mean[ci] = mu if np.isfinite(mu) else 0.0
+            st_std[ci] = sd if (np.isfinite(sd) and sd >= 1e-6) else 1.0
+        self.static_mean = st_mean
+        self.static_std = st_std
+
+        self.well_names = sorted(dataset.meta.loc[fit_mask, "well"].unique().tolist())
+        self.well_to_idx = {w: i for i, w in enumerate(self.well_names)}
+
+        counts = dataset.meta.loc[fit_mask, "well"].value_counts()
+        raw_w = {w: 1.0 / float(np.sqrt(max(int(counts.get(w, 1)), 1))) for w in self.well_names}
+        fit_wells = dataset.meta.loc[fit_mask, "well"]
+        mean_w = float(np.mean([raw_w.get(w, 1.0) for w in fit_wells]))
+        self.well_weight_map = {w: v / mean_w for w, v in raw_w.items()}
+
+        shut_rate = dataset.meta.loc[regime_mask].groupby("well")["shut_in_30d_lag"].mean()
+        self.well_regime = {
+            w: ("Cyclic" if float(r) >= shutin_threshold else "Continuous")
+            for w, r in shut_rate.items()
+        }
+        return self
+
+    def transform(
+        self,
+        dataset: HorizonDataset,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, pd.Series]:
+        if self.seq_mean is None or self.seq_std is None:
+            raise RuntimeError("PreCutoffScaler must be fitted before transform().")
+
+        X_seq = dataset.X_seq_raw.copy()
+        X_seq[:, :, self.cont_seq_idx] = np.clip(
+            (dataset.X_seq_raw[:, :, self.cont_seq_idx] - self.seq_mean) / self.seq_std,
+            -5.0,
+            5.0,
+        )
+        X_seq = np.nan_to_num(X_seq, nan=0.0).astype(np.float32)
+
+        static_scaled = dataset.static_raw.copy()
+        for ci in self.scale_static_idx:
+            static_scaled[:, ci] = (dataset.static_raw[:, ci] - self.static_mean[ci]) / self.static_std[ci]
+        static_scaled = np.nan_to_num(static_scaled, nan=0.0).astype(np.float32)
+
+        n_wells = len(self.well_names)
+        well_oh = np.zeros((len(dataset.meta), n_wells), dtype=np.float32)
+        for row_i, w in enumerate(dataset.meta["well"].to_numpy()):
+            wi = self.well_to_idx.get(w)
+            if wi is not None:
+                well_oh[row_i, wi] = 1.0
+        static_all = np.concatenate([well_oh, static_scaled], axis=1).astype(np.float32)
+
+        sample_weights = np.array(
+            [self.well_weight_map.get(w, 1.0) for w in dataset.meta["well"]],
+            dtype=np.float32,
+        )
+        regimes = dataset.meta["well"].map(self.well_regime).fillna("Continuous")
+        return X_seq, static_all, sample_weights, regimes
+
+    def save(self, path: Path | str) -> None:
+        joblib.dump(self, Path(path))
+
+    @staticmethod
+    def load(path: Path | str) -> "PreCutoffScaler":
+        return joblib.load(Path(path))

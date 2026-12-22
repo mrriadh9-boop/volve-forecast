@@ -1,0 +1,243 @@
+"""Configuration dataclasses, splits, seeds, and feature-group registry."""
+
+from __future__ import annotations
+
+import os
+import random
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+
+def _default_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+@dataclass
+class PathsConfig:
+    root: Path = field(default_factory=_default_root)
+    raw_excel: Path = field(init=False)
+    models_dir: Path = field(init=False)
+    tables_dir: Path = field(init=False)
+    figures_dir: Path = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.root = Path(self.root)
+        self.raw_excel = self.root / "data" / "raw" / "Volve production data.xlsx"
+        self.models_dir = self.root / "models"
+        self.tables_dir = self.root / "outputs" / "tables"
+        self.figures_dir = self.root / "outputs" / "figures"
+
+    def ensure_dirs(self) -> None:
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.tables_dir.mkdir(parents=True, exist_ok=True)
+        self.figures_dir.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass
+class SplitConfig:
+    cv_val_starts: Tuple[str, ...] = ("2014-09-01", "2014-12-01", "2015-03-01")
+    val_window_months: int = 3
+    val_start: str = "2015-03-01"
+    test_cutoff: str = "2015-06-01"
+
+
+@dataclass
+class FeatureConfig:
+    horizon_days: int = 30
+    seq_len: int = 30
+    lag_tolerance_days: int = 10
+    min_on_stream_hrs: float = 6.0
+    min_well_samples: int = 100
+    excluded_producers: Tuple[str, ...] = ("15/9-F-5",)
+    regime_shutin_threshold: float = 0.15
+    feature_set: str = "v1_baseline"   # "v1_baseline" | "v2_physics"
+    target_mode: str = "median_log"    # "median_log" | "median_log1p" | "last_log1p"
+
+
+@dataclass
+class ModelConfig:
+    ensemble_seeds: Tuple[int, ...] = (42, 43, 44, 45, 46)
+    horizon_seeds: Tuple[int, ...] = (42, 43, 44)
+    quantiles: Tuple[float, ...] = (0.10, 0.50, 0.90)
+    hidden_size: int = 64
+    num_layers: int = 2
+    gru_dropout: float = 0.2
+    head_dropout: float = 0.15
+    batch_size: int = 128
+    max_epochs: int = 60
+    horizon_max_epochs: int = 45
+    lr: float = 1.5e-3
+    weight_decay: float = 1e-2
+    early_stop_patience: int = 12
+    horizon_early_stop_patience: int = 10
+    lr_patience: int = 5
+    horizon_lr_patience: int = 4
+    wc_loss_weight: float = 4.0
+    point_wc_loss_weight: float = 3.0
+    grad_clip: float = 1.0
+    use_amp: bool = False
+    use_gpu_cache: bool = True
+    device: str = "auto"
+    model_family: str = "gru"          # "gru" | "gbr" | "tcn" | "blend_gru_gbr" | "blend_all"
+    blend_gru_weight: float = 1.0
+    blend_tcn_weight: float = 0.0
+    blend_gbr_weight: float = 0.0
+    horizons: Tuple[int, ...] = (7, 30, 90)
+    n_perm_repeats: int = 5
+
+
+@dataclass
+class CalibrationConfig:
+    alpha: float = 0.20
+    min_hist: int = 25
+    max_hist: int = 90
+    use_aci: bool = True
+    aci_gamma: float = 0.02
+    causal_val_warmup: bool = False
+    asymmetric: bool = False
+    sm3_to_bbl: float = 6.28981077
+
+
+@dataclass
+class PipelineConfig:
+    paths: PathsConfig = field(default_factory=PathsConfig)
+    splits: SplitConfig = field(default_factory=SplitConfig)
+    features: FeatureConfig = field(default_factory=FeatureConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
+
+
+_GROUP_MAP_SEQ: Dict[str, str] = {
+    "on_hrs": "Rate & On-Stream",
+    "log_oil_rel": "Rate & On-Stream",
+    "is_active": "Rate & On-Stream",
+    "wc_rel": "Water Cut Dynamics",
+    "wc_ff": "Water Cut Dynamics",
+    "cum_wor_log": "Water Cut Dynamics",
+    "pdg_ff": "Downhole Pressure (PDG)",
+    "pdg_miss": "Downhole Pressure (PDG)",
+    "whp_ff": "Surface & Choke",
+    "wht_ff": "Surface & Choke",
+    "chk_ff": "Surface & Choke",
+    "delta_whp_7d": "Surface & Choke",
+    "delta_choke_7d": "Surface & Choke",
+    "choke_vol_14d": "Surface & Choke",
+    "dp_choke_ff": "Surface & Choke",
+    "field_wi_30d": "Field Water Injection",
+    "log_age_days": "Reservoir Maturity",
+    "days_since_peak_log": "Reservoir Maturity",
+    "ratio_to_peak_log": "Reservoir Maturity",
+    "shut_in_30d": "Cyclic Shut-In/Restart",
+    "shut_in_90d": "Cyclic Shut-In/Restart",
+    "log_dsr": "Cyclic Shut-In/Restart",
+    "log_psl": "Cyclic Shut-In/Restart",
+    "restart_transient": "Cyclic Shut-In/Restart",
+}
+
+_GROUP_MAP_STATIC: Dict[str, str] = {
+    "anchor_wc": "Water Cut Dynamics",
+    "cum_wor_log": "Water Cut Dynamics",
+    "shut_in_30d": "Cyclic Shut-In/Restart",
+    "shut_in_90d": "Cyclic Shut-In/Restart",
+    "log_dsr": "Cyclic Shut-In/Restart",
+    "log_psl": "Cyclic Shut-In/Restart",
+    "restart_transient": "Cyclic Shut-In/Restart",
+    "days_since_peak_log": "Reservoir Maturity",
+    "ratio_to_peak_log": "Reservoir Maturity",
+    "choke_vol_14d": "Surface & Choke",
+    "dp_choke_ff": "Surface & Choke",
+}
+
+_GROUP_MAP_TAB: Dict[str, str] = {
+    "oil_trend_30d": "Rate & On-Stream",
+    "oil_std_30d_rel": "Rate & On-Stream",
+    "anchor_wc": "Water Cut Dynamics",
+    "cum_wor_log": "Water Cut Dynamics",
+    "wc_trend_30d": "Water Cut Dynamics",
+    "pdg": "Downhole Pressure (PDG)",
+    "choke": "Surface & Choke",
+    "whp": "Surface & Choke",
+    "wht": "Surface & Choke",
+    "delta_whp_7d": "Surface & Choke",
+    "delta_choke_7d": "Surface & Choke",
+    "choke_vol_14d": "Surface & Choke",
+    "dp_choke": "Surface & Choke",
+    "whp_std_14d": "Surface & Choke",
+    "field_wi_30d": "Field Water Injection",
+    "cum_wi_mm3": "Field Water Injection",
+    "cum_oil_mm3": "Reservoir Maturity",
+    "age_days": "Reservoir Maturity",
+    "days_since_peak_log": "Reservoir Maturity",
+    "ratio_to_peak_log": "Reservoir Maturity",
+    "shut_in_30d": "Cyclic Shut-In/Restart",
+    "days_since_restart": "Cyclic Shut-In/Restart",
+    "prev_shutin_len": "Cyclic Shut-In/Restart",
+    "shut_in_90d": "Cyclic Shut-In/Restart",
+    "restart_transient": "Cyclic Shut-In/Restart",
+}
+
+_GROUP_DISPLAY_LABELS: Dict[str, str] = {
+    "Rate & On-Stream": "Rate & On-Stream\n(oil_rel, hrs, active)",
+    "Water Cut Dynamics": "Water Cut Dynamics\n(wc_rel, wc, anchor_wc)",
+    "Downhole Pressure (PDG)": "Downhole Pressure\n(PDG, pdg_miss)",
+    "Surface & Choke": "Surface & Choke\n(WHP, WHT, Choke)",
+    "Field Water Injection": "Field Water Injection\n(field_wi_30d)",
+    "Reservoir Maturity": "Reservoir Maturity\n(age, peak depletion)",
+    "Cyclic Shut-In/Restart": "Cyclic Shut-In/Restart\n(shut_in, dsr, psl)",
+}
+
+
+def get_feature_groups(
+    seq_names: List[str],
+    static_names: List[str],
+    n_wells_oh: int,
+    tab_names: Optional[List[str]] = None,
+) -> Dict[str, Dict[str, object]]:
+    """Build Step 7A feature-group index mapping dynamically from feature names."""
+    groups: Dict[str, Dict[str, object]] = {
+        name: {"seq": [], "stat": [], "tab": [], "label": label}
+        for name, label in _GROUP_DISPLAY_LABELS.items()
+    }
+    for idx, fname in enumerate(seq_names):
+        gname = _GROUP_MAP_SEQ.get(fname)
+        if gname is not None:
+            groups[gname]["seq"].append(idx)  # type: ignore[union-attr]
+    for idx, fname in enumerate(static_names):
+        gname = _GROUP_MAP_STATIC.get(fname)
+        if gname is not None:
+            groups[gname]["stat"].append(n_wells_oh + idx)  # type: ignore[union-attr]
+    if tab_names is not None:
+        for fname in tab_names:
+            gname = _GROUP_MAP_TAB.get(fname)
+            if gname is not None:
+                groups[gname]["tab"].append(fname)  # type: ignore[union-attr]
+    return {k: v for k, v in groups.items() if v["seq"] or v["stat"] or v["tab"]}
+
+
+def seed_everything(seed: int, deterministic: bool = True) -> None:
+    """Set Python, NumPy, and PyTorch RNG seeds for reproducibility."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    else:
+        torch.backends.cudnn.deterministic = False
+        torch.backends.cudnn.benchmark = False
+
+
+def resolve_device(device_str: str = "auto") -> torch.device:
+    """Resolve requested compute device ('auto', 'cuda', or 'cpu')."""
+    if device_str == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_str == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but torch.cuda.is_available() is False.")
+    return torch.device(device_str)

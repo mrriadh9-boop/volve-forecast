@@ -1,0 +1,323 @@
+"""Zero-leakage causality, future-perturbation invariance, and pre-cutoff fitting tests.
+
+Core leakage tests run deterministically in CI using an in-memory synthetic Volve fixture
+(no external Excel required). Real-data exact-count checks remain gated on RAW_EXCEL and
+can be skipped with VOLVE_SKIP_REAL_DATA=1 to simulate CI locally.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from volve.data import (
+    audit_gauge_health,
+    build_field_water_injection,
+    load_raw_volve,
+    prepare_producer_daily,
+)
+from volve.features import PreCutoffScaler, build_horizon_dataset
+
+RAW_EXCEL = Path(__file__).resolve().parents[1] / "data" / "raw" / "Volve production data.xlsx"
+
+
+def _make_synthetic_volve_raw(seed: int = 42) -> pd.DataFrame:
+    """Create a deterministic synthetic Volve DataFrame with 3 mock producers + 15/9-F-5.
+
+    Includes:
+      - SYN-F-11: healthy continuous producer (~96% active, intact PDG)
+      - SYN-F-12: continuous producer with permanent mid-history PDG failure (day 400+)
+      - SYN-F-1 C: cyclic producer (~35% pre-cutoff shut-in blocks, escalating post-cutoff)
+      - 15/9-F-5: water injector converted to producer strictly post-cutoff (2016-04-11)
+    """
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2013-01-01", "2016-06-30", freq="D")
+    n = len(dates)
+    t = np.arange(n, dtype=np.float64)
+    cutoff = pd.Timestamp("2015-06-01")
+    rows = []
+
+    def _add_producer(name: str, q0: float, decline: float, wc0: float, pdg_fail_day: int | None, cyclic: bool) -> None:
+        is_act = np.ones(n, dtype=bool)
+        if cyclic:
+            is_act[:] = True
+            k = 10
+            while k < n:
+                is_post = dates[k] >= cutoff
+                blk = int(rng.integers(7, 15)) if is_post else int(rng.integers(7, 13))
+                run = int(rng.integers(7, 12)) if is_post else int(rng.integers(14, 21))
+                is_act[k : min(n, k + blk)] = False
+                k += blk + run
+        else:
+            # ~4% random short shut-ins
+            off_idx = rng.choice(n, size=max(1, int(0.04 * n)), replace=False)
+            is_act[off_idx] = False
+
+        oil = q0 * np.exp(-decline * t) + rng.normal(0.0, q0 * 0.03, size=n)
+        oil = np.clip(oil, 50.0, None)
+        wc = np.clip(wc0 + 0.00025 * t + rng.normal(0.0, 0.015, size=n), 0.02, 0.95)
+        liq = oil / (1.0 - wc)
+        wat = liq - oil
+        pdg = 280.0 - 0.03 * t + rng.normal(0.0, 1.5, size=n)
+        if pdg_fail_day is not None:
+            pdg[pdg_fail_day:] = 0.0
+
+        on_hrs = np.where(is_act, rng.uniform(20.0, 24.0, size=n), 0.0)
+        vol_scale = on_hrs / 24.0
+        rows.append(
+            pd.DataFrame(
+                {
+                    "DATEPRD": dates,
+                    "NPD_WELL_BORE_NAME": name,
+                    "FLOW_KIND": "production",
+                    "ON_STREAM_HRS": on_hrs,
+                    "AVG_DOWNHOLE_PRESSURE": np.where(is_act, pdg, 0.0),
+                    "AVG_DOWNHOLE_TEMPERATURE": np.where(is_act, 102.0 + rng.normal(0.0, 0.5, size=n), 0.0),
+                    "AVG_DP_TUBING": np.where(is_act, 150.0 + rng.normal(0.0, 2.0, size=n), 0.0),
+                    "AVG_ANNULUS_PRESS": np.where(is_act, 10.0 + rng.normal(0.0, 0.5, size=n), 0.0),
+                    "AVG_CHOKE_SIZE_P": np.where(is_act, 55.0 + rng.normal(0.0, 3.0, size=n), 0.0),
+                    "AVG_WHP_P": np.where(is_act, 45.0 + rng.normal(0.0, 1.5, size=n), 0.0),
+                    "AVG_WHT_P": np.where(is_act, 72.0 + rng.normal(0.0, 1.0, size=n), 0.0),
+                    "DP_CHOKE_SIZE": np.where(is_act, 18.0 + rng.normal(0.0, 1.0, size=n), 0.0),
+                    "BORE_OIL_VOL": np.where(is_act, oil * vol_scale, 0.0),
+                    "BORE_GAS_VOL": np.where(is_act, oil * 150.0 * vol_scale, 0.0),
+                    "BORE_WAT_VOL": np.where(is_act, wat * vol_scale, 0.0),
+                    "BORE_WI_VOL": 0.0,
+                }
+            )
+        )
+
+    _add_producer("SYN-F-11", q0=1500.0, decline=0.0007, wc0=0.20, pdg_fail_day=None, cyclic=False)
+    _add_producer("SYN-F-12", q0=1100.0, decline=0.0005, wc0=0.45, pdg_fail_day=400, cyclic=False)
+    _add_producer("SYN-F-1 C", q0=650.0, decline=0.0008, wc0=0.35, pdg_fail_day=None, cyclic=True)
+
+    # 15/9-F-5: injector until 2016-04-10, converts to producer strictly post-cutoff
+    conv_date = pd.Timestamp("2016-04-11")
+    inj_mask = dates < conv_date
+    prod_mask = ~inj_mask
+    rows.append(
+        pd.DataFrame(
+            {
+                "DATEPRD": dates[inj_mask],
+                "NPD_WELL_BORE_NAME": "15/9-F-5",
+                "FLOW_KIND": "injection",
+                "ON_STREAM_HRS": 24.0,
+                "AVG_DOWNHOLE_PRESSURE": 0.0,
+                "AVG_DOWNHOLE_TEMPERATURE": 0.0,
+                "AVG_DP_TUBING": 0.0,
+                "AVG_ANNULUS_PRESS": 0.0,
+                "AVG_CHOKE_SIZE_P": 0.0,
+                "AVG_WHP_P": 0.0,
+                "AVG_WHT_P": 0.0,
+                "DP_CHOKE_SIZE": 0.0,
+                "BORE_OIL_VOL": 0.0,
+                "BORE_GAS_VOL": 0.0,
+                "BORE_WAT_VOL": 0.0,
+                "BORE_WI_VOL": 3000.0 + rng.normal(0.0, 200.0, size=int(inj_mask.sum())),
+            }
+        )
+    )
+    n_p = int(prod_mask.sum())
+    rows.append(
+        pd.DataFrame(
+            {
+                "DATEPRD": dates[prod_mask],
+                "NPD_WELL_BORE_NAME": "15/9-F-5",
+                "FLOW_KIND": "production",
+                "ON_STREAM_HRS": 22.0,
+                "AVG_DOWNHOLE_PRESSURE": 0.0,
+                "AVG_DOWNHOLE_TEMPERATURE": 95.0,
+                "AVG_DP_TUBING": 120.0,
+                "AVG_ANNULUS_PRESS": 8.0,
+                "AVG_CHOKE_SIZE_P": 40.0,
+                "AVG_WHP_P": 38.0,
+                "AVG_WHT_P": 65.0,
+                "DP_CHOKE_SIZE": 12.0,
+                "BORE_OIL_VOL": 350.0 + rng.normal(0.0, 20.0, size=n_p),
+                "BORE_GAS_VOL": 50000.0,
+                "BORE_WAT_VOL": 120.0,
+                "BORE_WI_VOL": 0.0,
+            }
+        )
+    )
+    return pd.concat(rows, ignore_index=True)
+
+
+@pytest.fixture(scope="module")
+def synthetic_volve_data():
+    raw = _make_synthetic_volve_raw(seed=42)
+    wi = build_field_water_injection(raw)
+    prod = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
+    return raw, wi, prod
+
+
+@pytest.fixture(scope="module")
+def real_volve_data():
+    if os.environ.get("VOLVE_SKIP_REAL_DATA") == "1" or not RAW_EXCEL.exists():
+        pytest.skip("Raw Volve Excel file not available (or VOLVE_SKIP_REAL_DATA=1).")
+    raw = load_raw_volve(RAW_EXCEL)
+    wi = build_field_water_injection(raw)
+    prod = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
+    return raw, wi, prod
+
+
+def _assert_future_perturbation_invariant(raw: pd.DataFrame, feature_set: str, t0_str: str) -> None:
+    t0 = pd.Timestamp(t0_str)
+    rng = np.random.default_rng(123)
+
+    wi_orig = build_field_water_injection(raw)
+    prod_orig = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
+    ds_orig = build_horizon_dataset(prod_orig, wi_orig, horizon_days=30, feature_set=feature_set)
+
+    raw_mut = raw.copy()
+    fut = raw_mut["DATEPRD"] > t0
+    for col in (
+        "BORE_OIL_VOL",
+        "BORE_WAT_VOL",
+        "BORE_WI_VOL",
+        "AVG_DOWNHOLE_PRESSURE",
+        "AVG_WHP_P",
+        "AVG_WHT_P",
+        "AVG_CHOKE_SIZE_P",
+    ):
+        if col in raw_mut.columns:
+            raw_mut.loc[fut, col] = raw_mut.loc[fut, col].fillna(0.0) + rng.uniform(500.0, 5000.0, size=int(fut.sum()))
+
+    wi_mut = build_field_water_injection(raw_mut)
+    prod_mut = prepare_producer_daily(raw_mut, excluded_producers=("15/9-F-5",))
+    ds_mut = build_horizon_dataset(prod_mut, wi_mut, horizon_days=30, feature_set=feature_set)
+
+    m_orig = ds_orig.meta["win_end_date"] <= t0
+    m_mut = ds_mut.meta["win_end_date"] <= t0
+
+    idx_orig = pd.MultiIndex.from_frame(ds_orig.meta.loc[m_orig, ["well", "target_date"]])
+    idx_mut = pd.MultiIndex.from_frame(ds_mut.meta.loc[m_mut, ["well", "target_date"]])
+    shared = idx_orig.intersection(idx_mut)
+    assert len(shared) > 500
+
+    pos_orig = np.where(m_orig)[0][idx_orig.get_indexer(shared)]
+    pos_mut = np.where(m_mut)[0][idx_mut.get_indexer(shared)]
+
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_orig.X_seq_raw[pos_orig], nan=-999999.0),
+        np.nan_to_num(ds_mut.X_seq_raw[pos_mut], nan=-999999.0),
+    )
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_orig.static_raw[pos_orig], nan=-999999.0),
+        np.nan_to_num(ds_mut.static_raw[pos_mut], nan=-999999.0),
+    )
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_orig.X_tab.iloc[pos_orig].to_numpy(dtype=np.float64), nan=-999999.0),
+        np.nan_to_num(ds_mut.X_tab.iloc[pos_mut].to_numpy(dtype=np.float64), nan=-999999.0),
+    )
+    np.testing.assert_array_equal(
+        ds_orig.meta.iloc[pos_orig]["anchor_oil"].to_numpy(),
+        ds_mut.meta.iloc[pos_mut]["anchor_oil"].to_numpy(),
+    )
+    np.testing.assert_array_equal(
+        ds_orig.meta.iloc[pos_orig]["anchor_wc"].to_numpy(),
+        ds_mut.meta.iloc[pos_mut]["anchor_wc"].to_numpy(),
+    )
+
+
+@pytest.mark.parametrize("horizon_days", [7, 30, 90])
+@pytest.mark.parametrize("feature_set", ["v1_baseline", "v2_physics"])
+def test_window_end_and_lag_gap_strictly_causal(synthetic_volve_data, horizon_days, feature_set):
+    _, wi, prod = synthetic_volve_data
+    ds = build_horizon_dataset(prod, wi, horizon_days=horizon_days, feature_set=feature_set)
+    meta = ds.meta
+    assert (meta["win_end_date"] == meta["target_date"] - pd.Timedelta(days=horizon_days)).all()
+    lag_gaps = (meta["target_date"] - meta["lag_date"]).dt.days
+    assert lag_gaps.between(horizon_days, horizon_days + 10).all()
+    assert len(meta) > 0
+
+
+@pytest.mark.parametrize("horizon_days", [7, 30, 90])
+def test_excluded_producer_f5_kept_in_wi_excluded_from_producers(synthetic_volve_data, horizon_days):
+    raw, wi, prod = synthetic_volve_data
+    f5_inj = raw[(raw["NPD_WELL_BORE_NAME"] == "15/9-F-5") & (raw["FLOW_KIND"] == "injection")]
+    assert (f5_inj["BORE_WI_VOL"].fillna(0) > 0).sum() > 100
+    assert wi["cum_wi_mm3"].iloc[-1] > 0.0
+
+    assert "15/9-F-5" not in prod["NPD_WELL_BORE_NAME"].unique()
+    ds = build_horizon_dataset(prod, wi, horizon_days=horizon_days, feature_set="v1_baseline")
+    assert "15/9-F-5" not in ds.meta["well"].unique()
+
+
+@pytest.mark.parametrize("feature_set", ["v1_baseline", "v2_physics"])
+def test_future_perturbation_invariance(synthetic_volve_data, feature_set):
+    """Mutating ALL data strictly after t0 must NOT change any feature with win_end_date <= t0."""
+    raw, _, _ = synthetic_volve_data
+    _assert_future_perturbation_invariant(raw, feature_set=feature_set, t0_str="2015-05-01")
+
+
+def test_pre_cutoff_scaler_and_regime_zero_test_leakage(synthetic_volve_data):
+    """Mutating post-cutoff (>= 2015-06-01) data must leave scaler & regimes bit-for-bit identical."""
+    _, wi, prod = synthetic_volve_data
+    ds = build_horizon_dataset(prod, wi, horizon_days=30, feature_set="v2_physics")
+    td = ds.meta["target_date"]
+    tr_mask = (td < pd.Timestamp("2015-03-01")).to_numpy()
+    reg_mask = (td < pd.Timestamp("2015-06-01")).to_numpy()
+    te_mask = (td >= pd.Timestamp("2015-06-01")).to_numpy()
+
+    sc1 = PreCutoffScaler().fit(ds, fit_mask=tr_mask, regime_mask=reg_mask, cutoff_date="2015-06-01")
+    assert sc1.well_regime["SYN-F-1 C"] == "Cyclic"
+    assert sc1.well_regime["SYN-F-11"] == "Continuous"
+
+    ds_mut_x = ds.X_seq_raw.copy()
+    ds_mut_x[te_mask] = 1e6
+    ds_mut_s = ds.static_raw.copy()
+    ds_mut_s[te_mask] = -1e6
+    ds_mut_meta = ds.meta.copy()
+    ds_mut_meta.loc[te_mask, "shut_in_30d_lag"] = 1.0
+    ds_mut = type(ds)(
+        X_seq_raw=ds_mut_x,
+        static_raw=ds_mut_s,
+        X_tab=ds.X_tab.copy(),
+        meta=ds_mut_meta,
+        seq_feature_names=ds.seq_feature_names,
+        binary_seq_indices=ds.binary_seq_indices,
+        static_feature_names=ds.static_feature_names,
+        scale_static_indices=ds.scale_static_indices,
+        horizon_days=ds.horizon_days,
+        feature_set=ds.feature_set,
+        well_names=ds.well_names,
+    )
+    sc2 = PreCutoffScaler().fit(ds_mut, fit_mask=tr_mask, regime_mask=reg_mask, cutoff_date="2015-06-01")
+
+    np.testing.assert_array_equal(sc1.seq_mean, sc2.seq_mean)
+    np.testing.assert_array_equal(sc1.seq_std, sc2.seq_std)
+    np.testing.assert_array_equal(sc1.static_mean, sc2.static_mean)
+    np.testing.assert_array_equal(sc1.static_std, sc2.static_std)
+    assert sc1.well_weight_map == sc2.well_weight_map
+    assert sc1.well_regime == sc2.well_regime
+
+
+def test_synthetic_gauge_audit_flags_pdg_failure_and_f5(synthetic_volve_data):
+    """Ensure gauge audit detects mid-history PDG failure and excludes 15/9-F-5."""
+    raw, _, _ = synthetic_volve_data
+    audit = audit_gauge_health(raw, cutoff_date="2015-06-01", excluded_producers=("15/9-F-5",))
+    f12 = audit[audit["well"] == "SYN-F-12"].iloc[0]
+    f5 = audit[audit["well"] == "15/9-F-5"].iloc[0]
+    assert f12["pdg_strategy"] == "Surface fallback + pdg_miss"
+    assert bool(f12["included_in_modeling"]) is True
+    assert f5["pdg_strategy"] == "Excluded (injector->producer)"
+    assert bool(f5["included_in_modeling"]) is False
+
+
+def test_real_data_future_perturbation_invariance(real_volve_data):
+    """Verify bit-for-bit future perturbation invariance on real Equinor Volve Excel."""
+    raw, _, _ = real_volve_data
+    _assert_future_perturbation_invariant(raw, feature_set="v1_baseline", t0_str="2015-05-01")
+
+
+def test_exact_baseline_blind_test_count(real_volve_data):
+    """Ensure H=30 produces the exact 1,724 blind-test well-days (>= 2015-06-01)."""
+    _, wi, prod = real_volve_data
+    ds = build_horizon_dataset(prod, wi, horizon_days=30, feature_set="v1_baseline")
+    n_test = int((ds.meta["target_date"] >= pd.Timestamp("2015-06-01")).sum())
+    assert n_test == 1724, f"Expected 1724 blind test well-days, got {n_test}"
