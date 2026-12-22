@@ -178,11 +178,22 @@ def test_stage1_uptime_predictors_and_exact_error_decomposition(synthetic_bundle
     te_meta["regime"] = np.where(te_meta["well"] == "SYN-F-1 C", "Cyclic", "Continuous")
     te_meta["hurdle_uptime_hat"] = u_ml
     te_meta["naive_uptime_hat"] = u_nai
+    te_meta["selected_uptime_hat"] = u_nai
     te_meta["stage2_oil_24h_hat"] = np.maximum(te_meta["anchor_oil_ff"] * 0.97, 0.0)
 
-    tbl = build_booked_calendar_oil_table(te_meta)
-    assert len(tbl) == 4  # 3 synthetic wells + FIELD TOTAL
-    for _, row in tbl.iterrows():
-        total_err = row["Hurdle P50 Booked (kSm3)"] - row["Actual Booked (kSm3)"]
+    tbl = build_booked_calendar_oil_table(
+        te_meta, selected_uptime_label="naive_trailing_30d", ml_uptime_label=ml_mode
+    )
+    assert len(tbl) == 5  # 3 synthetic wells + FIELD TOTAL + MEAN |Well Err|
+    well_rows = tbl.iloc[:3]
+    tot_row = tbl.iloc[3]
+    macro_row = tbl.iloc[4]
+
+    for _, row in pd.concat([well_rows, tot_row.to_frame().T], ignore_index=True).iterrows():
+        total_err = row["CV-Selected 2-Stage (kSm3)"] - row["Actual Booked (kSm3)"]
         decomp_sum = row["Shut-In / Uptime Err (kSm3)"] + row["Rate Err (kSm3)"]
         assert np.isclose(decomp_sum, total_err, atol=1e-9)
+
+    assert np.isclose(macro_row["Naive Err (%)"], well_rows["Naive Err (%)"].abs().mean())
+    assert np.isclose(macro_row["CV-Selected Err (%)"], well_rows["CV-Selected Err (%)"].abs().mean())
+    assert np.isclose(macro_row["ML Hurdle Err (%)"], well_rows["ML Hurdle Err (%)"].abs().mean())

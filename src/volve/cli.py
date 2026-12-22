@@ -14,6 +14,8 @@ import pandas as pd
 from volve.calibration import (
     apply_causal_cqr_aci,
     compute_cumulative_oil,
+    evaluate_blind_rolling_portfolio_mc,
+    fit_residual_correlation_model,
     simulate_correlated_cumulative_oil,
     validate_portfolio_mc_calibration,
 )
@@ -84,7 +86,7 @@ from volve.uptime import (
 )
 
 ALL_STEPS = ("audit", "cv", "train", "eval", "calibrate", "step7a", "step7b")
-PHASE2_EXTRA_STEPS = ("cqr_oof", "phase2_cv", "phase2_train", "portfolio_mc")
+PHASE2_EXTRA_STEPS = ("cqr_oof", "phase2_cv", "phase2_train", "step6c", "portfolio_mc")
 
 
 def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> None:
@@ -725,7 +727,12 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
     arps_path = cfg.paths.models_dir / "arps_baseline.pkl"
     arps_model = joblib.load(arps_path) if arps_path.exists() else None
     up_path = cfg.paths.models_dir / "uptime_model.pkl"
-    uptime_bundle = joblib.load(up_path) if up_path.exists() else None
+    uptime_bundle = None
+    if up_path.exists():
+        try:
+            uptime_bundle = joblib.load(up_path)
+        except Exception as exc:
+            print(f"  [warn] Could not unpickle {up_path.name} ({exc}); will use cached Step 6C CSV if available.")
     val_oof_path = cfg.paths.models_dir / "val_oof_predictions.csv"
     val_oof_df = pd.read_csv(val_oof_path, parse_dates=["target_date", "lag_date"]) if val_oof_path.exists() else None
     cv_oof_path = cfg.paths.models_dir / "cv_oof_predictions.csv"
@@ -896,17 +903,26 @@ def main(argv: Optional[List[str]] = None) -> None:
             )
 
     need_main = any(
-        s in requested for s in ("train", "phase2_train", "eval", "calibrate", "portfolio_mc", "step7a", "step7b", "cqr_oof")
+        s in requested for s in ("train", "phase2_train", "eval", "calibrate", "step6c", "portfolio_mc", "step7a", "step7b", "cqr_oof")
     )
     if not need_main:
         print(f"\nDone in {time.perf_counter() - t_total:.1f}s.")
         return
 
-    dataset = _build_main_dataset(prod_all, field_wi_df, cfg)
-    tr_mask, va_mask, te_mask, tr_gbr_mask = _split_masks(dataset, cfg)
+    need_dataset = any(
+        s in requested for s in ("train", "phase2_train", "eval", "step7a", "step7b", "cqr_oof")
+    )
+    dataset = _build_main_dataset(prod_all, field_wi_df, cfg) if need_dataset else None
+    if dataset is not None:
+        tr_mask, va_mask, te_mask, tr_gbr_mask = _split_masks(dataset, cfg)
+    else:
+        tr_mask = va_mask = te_mask = tr_gbr_mask = None
 
+    # Allow cached post-processing (`step6c`, `portfolio_mc` with `--skip-train`) without loading sklearn pickles
+    only_cached_post = args.skip_train and all(s in ("step6c", "portfolio_mc") for s in requested)
     artifacts: Optional[Dict[str, Any]] = None
     if "phase2_train" in requested and not args.skip_train:
+        assert dataset is not None
         up_ml_mode = str(saved_sel.get("uptime_ml_model", "hurdle_cls_cond")) if saved_sel else "hurdle_cls_cond"
         up_nai_mode = str(saved_sel.get("uptime_naive_model", "naive_trailing_30d")) if saved_sel else "naive_trailing_30d"
         artifacts = _train_production_phase2(
@@ -915,8 +931,9 @@ def main(argv: Optional[List[str]] = None) -> None:
             uptime_ml_mode=up_ml_mode, uptime_naive_mode=up_nai_mode,
         )
     elif "train" in requested and not args.skip_train:
+        assert dataset is not None
         artifacts = _train_production(dataset, prod_all, cfg, device)
-    elif any(s in requested for s in ("eval", "calibrate", "portfolio_mc", "step7a", "cqr_oof")):
+    elif any(s in requested for s in ("eval", "calibrate", "step6c", "portfolio_mc", "step7a", "cqr_oof")) and not only_cached_post:
         artifacts = _load_cached_artifacts(cfg, device)
         print(f"\nLoaded cached checkpoints & scalers from {cfg.paths.models_dir}")
 
@@ -1088,7 +1105,35 @@ def main(argv: Optional[List[str]] = None) -> None:
         print(boot_df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
 
         # Workstream 2B — Step 6C: 2-Stage Calendar-Day Booked Oil & Error Decomposition
-        if artifacts is not None:
+    def _run_step6c() -> None:
+        cal_preds_path = cfg.paths.tables_dir / "step6c_calendar_predictions.csv"
+        sel_mode = str((saved_sel or {}).get("uptime_model_selected", "naive_trailing_60d"))
+        ml_mode = str((saved_sel or {}).get("uptime_ml_model", "hurdle_cls_cond"))
+        naive_mode = str((saved_sel or {}).get("uptime_naive_model", "naive_trailing_60d"))
+
+        req_cols = {
+            "well", "target_date", "regime", "uptime_frac", "is_active_target",
+            "booked_oil_actual", "oil_24h_eff", "anchor_oil_ff",
+            "hurdle_uptime_hat", "naive_uptime_hat", "stage2_oil_24h_hat",
+        }
+        merged_6c: Optional[pd.DataFrame] = None
+        if args.skip_train and cal_preds_path.exists():
+            cand = pd.read_csv(cal_preds_path, parse_dates=["target_date"])
+            if req_cols.issubset(cand.columns) and len(cand) > 0:
+                merged_6c = cand.copy()
+                if sel_mode == ml_mode:
+                    merged_6c["selected_uptime_hat"] = merged_6c["hurdle_uptime_hat"]
+                elif sel_mode == "naive_trailing_60d" and "trailing_uptime_60d" in merged_6c.columns:
+                    merged_6c["selected_uptime_hat"] = merged_6c["trailing_uptime_60d"]
+                elif sel_mode == "naive_trailing_30d" and "trailing_uptime_30d" in merged_6c.columns:
+                    merged_6c["selected_uptime_hat"] = merged_6c["trailing_uptime_30d"]
+                else:
+                    merged_6c["selected_uptime_hat"] = merged_6c["naive_uptime_hat"]
+                print(f"\n  [Step 6C] Reused cached calendar predictions ({len(merged_6c)} rows) from {cal_preds_path.name}")
+
+        if merged_6c is None:
+            if artifacts is None:
+                raise RuntimeError("Step 6C requires either cached step6c_calendar_predictions.csv or loaded model artifacts.")
             uptime_ds = build_calendar_uptime_dataset(
                 prod_all,
                 field_wi_df,
@@ -1113,18 +1158,24 @@ def main(argv: Optional[List[str]] = None) -> None:
             up_bundle = artifacts.get("uptime_bundle")
             if up_bundle is None:
                 up_tr = (pd.to_datetime(uptime_ds.meta["target_date"]) < tc_ts).to_numpy()
-                up_ml = Stage1UptimePredictor(mode="hurdle_cls_cond", random_state=42).fit(
+                up_ml = Stage1UptimePredictor(mode=ml_mode, random_state=42).fit(
                     uptime_ds.X.loc[up_tr], uptime_ds.meta.loc[up_tr], cutoff_date=cfg.splits.test_cutoff
                 )
-                up_nai = Stage1UptimePredictor(mode="naive_trailing_30d", random_state=42).fit(
+                up_nai = Stage1UptimePredictor(mode=naive_mode, random_state=42).fit(
                     uptime_ds.X.loc[up_tr], uptime_ds.meta.loc[up_tr], cutoff_date=cfg.splits.test_cutoff
                 )
-                up_bundle = {"ml": up_ml, "naive": up_nai, "ml_mode": "hurdle_cls_cond", "naive_mode": "naive_trailing_30d"}
+                up_bundle = {"ml": up_ml, "naive": up_nai, "ml_mode": ml_mode, "naive_mode": naive_mode}
+            else:
+                ml_mode = str(up_bundle.get("ml_mode", ml_mode))
+                naive_mode = str(up_bundle.get("naive_mode", naive_mode))
 
             up_te = (pd.to_datetime(uptime_ds.meta["target_date"]) >= tc_ts).to_numpy()
             up_meta_te = uptime_ds.meta.loc[up_te].copy().reset_index(drop=True)
             up_meta_te["hurdle_uptime_hat"] = up_bundle["ml"].predict(uptime_ds.X.loc[up_te], up_meta_te)
             up_meta_te["naive_uptime_hat"] = up_bundle["naive"].predict(uptime_ds.X.loc[up_te], up_meta_te)
+            up_meta_te["selected_uptime_hat"] = (
+                up_meta_te["hurdle_uptime_hat"] if sel_mode == ml_mode else up_meta_te["naive_uptime_hat"]
+            )
 
             scaler_s2: PreCutoffScaler = artifacts["scaler"]
             xs_c, st_c, _, reg_c = scaler_s2.transform(cal_s2_ds)
@@ -1152,22 +1203,32 @@ def main(argv: Optional[List[str]] = None) -> None:
                 on=["well", "target_date"],
                 how="inner",
             )
-            booked_df = build_booked_calendar_oil_table(merged_6c, sm3_to_bbl=cfg.calibration.sm3_to_bbl)
-            booked_df.to_csv(cfg.paths.tables_dir / "step6c_booked_calendar_oil.csv", index=False)
-            merged_6c.to_csv(cfg.paths.tables_dir / "step6c_calendar_predictions.csv", index=False)
-            print(
-                f"\n=== Step 6C — 2-Stage Calendar-Day Booked Oil "
-                f"(Stage1={up_bundle['ml_mode']} vs Naive={up_bundle['naive_mode']}) ==="
-            )
-            print(
-                booked_df[
-                    [
-                        "Well", "Calendar Days", "Actual Uptime (%)", "Hurdle Uptime (%)",
-                        "Actual Booked (kSm3)", "Naive Err (%)", "Hurdle Err (%)",
-                        "Shut-In / Uptime Err (kSm3)", "Rate Err (kSm3)", "Shut-In Err Share (%)",
-                    ]
-                ].to_string(index=False, float_format=lambda x: f"{x:.1f}")
-            )
+
+        booked_df = build_booked_calendar_oil_table(
+            merged_6c,
+            sm3_to_bbl=cfg.calibration.sm3_to_bbl,
+            selected_uptime_label=sel_mode,
+            ml_uptime_label=ml_mode,
+        )
+        booked_df.to_csv(cfg.paths.tables_dir / "step6c_booked_calendar_oil.csv", index=False)
+        merged_6c.to_csv(cal_preds_path, index=False)
+        print(
+            f"\n=== Step 6C — 2-Stage Calendar-Day Booked Oil "
+            f"(CV-Selected={sel_mode} vs ML Challenger={ml_mode}) ==="
+        )
+        print(
+            booked_df[
+                [
+                    "Well", "Actual Booked (kSm3)", "Naive Err (%)",
+                    "CV-Selected 2-Stage (kSm3)", "CV-Selected Err (%)",
+                    "Shut-In / Uptime Err (kSm3)", "Rate Err (kSm3)",
+                    "Shut-In Err Share (%)", "ML Hurdle Err (%)",
+                ]
+            ].to_string(index=False, float_format=lambda x: f"{x:.1f}")
+        )
+
+    if ("calibrate" in requested and artifacts is not None) or ("step6c" in requested):
+        _run_step6c()
 
     if "portfolio_mc" in requested:
         if cal_df is None:
@@ -1205,6 +1266,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 asymmetric=cfg.calibration.asymmetric,
             )
 
+        mc_methods = ("gaussian_ar1", "gaussian_ar1_bias", "moving_block")
         oof_val_n_sims = 200 if args.smoke else 500
         oof_val_df = validate_portfolio_mc_calibration(
             oof_src,
@@ -1212,21 +1274,55 @@ def main(argv: Optional[List[str]] = None) -> None:
             step_days=7,
             n_sims=oof_val_n_sims,
             seed=cfg.calibration.mc_seed,
-            methods=("gaussian_ar1", "moving_block"),
+            methods=mc_methods,
             block_days=cfg.calibration.mc_block_days,
             alpha=cfg.calibration.alpha,
         )
         oof_val_df.to_csv(cfg.paths.tables_dir / "step6_portfolio_mc_oof_validation.csv", index=False)
 
+        # Strictly pre-cutoff method selection (zero blind-test peeking)
+        cm_oof = fit_residual_correlation_model(
+            oof_src,
+            cutoff_date=cfg.splits.test_cutoff,
+            block_days=cfg.calibration.mc_block_days,
+            seed=cfg.calibration.mc_seed,
+        )
         chosen_method = cfg.calibration.mc_method
         if len(oof_val_df) > 0:
-            scores = {}
-            for meth, g in oof_val_df.groupby("Method"):
-                scores[str(meth)] = (
-                    float(np.mean(np.abs(g["MC Cov 80 (%)"] - 80.0))),
-                    float(np.mean(g["MC Winkler (kSm3)"])),
-                )
-            chosen_method = min(scores, key=lambda k: scores[k])
+            gb_sub = oof_val_df[oof_val_df["Method"] == "gaussian_ar1_bias"]
+            gb_30 = gb_sub[gb_sub["Window (days)"] == 30]
+            gb_90 = gb_sub[gb_sub["Window (days)"] == 90]
+            gb_ok = (
+                cm_oof.pooled_gamma >= 0.05
+                and len(gb_30) > 0
+                and len(gb_90) > 0
+                and (70.0 <= float(gb_30["MC Cov 80 (%)"].iloc[0]) <= 90.0)
+                and (70.0 <= float(gb_90["MC Cov 80 (%)"].iloc[0]) <= 96.0)
+                and float(gb_90["MC Mean Width (kSm3)"].iloc[0]) < float(gb_90["Naive Mean Width (kSm3)"].iloc[0])
+            )
+            if gb_ok:
+                chosen_method = "gaussian_ar1_bias"
+            else:
+                scores = {}
+                for meth, g in oof_val_df.groupby("Method"):
+                    scores[str(meth)] = (
+                        float(np.mean(np.abs(g["MC Cov 80 (%)"] - 80.0))),
+                        float(np.mean(g["MC Winkler (kSm3)"])),
+                    )
+                chosen_method = min(scores, key=lambda k: scores[k])
+
+        blind_roll_df = evaluate_blind_rolling_portfolio_mc(
+            cal_df,
+            oof_src,
+            window_days=(30, 90),
+            step_days=7,
+            n_sims=oof_val_n_sims,
+            seed=cfg.calibration.mc_seed,
+            methods=mc_methods,
+            block_days=cfg.calibration.mc_block_days,
+            alpha=cfg.calibration.alpha,
+        )
+        blind_roll_df.to_csv(cfg.paths.tables_dir / "step6_portfolio_mc_blind_rolling.csv", index=False)
 
         mc_df, sim_bundle = simulate_correlated_cumulative_oil(
             cal_df,
@@ -1236,6 +1332,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             method=chosen_method,
             block_days=cfg.calibration.mc_block_days,
             sm3_to_bbl=cfg.calibration.sm3_to_bbl,
+            corr_model=cm_oof,
         )
         mc_df.to_csv(cfg.paths.tables_dir / "step6_portfolio_mc.csv", index=False)
         plot_step6_portfolio_cumulative_mc(
@@ -1243,17 +1340,22 @@ def main(argv: Optional[List[str]] = None) -> None:
             oof_val_df,
             cfg.paths.figures_dir / "step6_portfolio_cumulative_mc.png",
             show=args.show,
+            blind_val_df=blind_roll_df,
         )
 
-        print(f"\n=== Workstream 2C — Pre-Cutoff OOF Portfolio MC Calibration ({oof_label}) ===")
+        print(f"\n=== Workstream 2C — Pre-Cutoff OOF Portfolio MC Calibration ({oof_label}, pooled_gamma={cm_oof.pooled_gamma:.3f}) ===")
         if len(oof_val_df) > 0:
             print(oof_val_df.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
+        print("\n=== Workstream 2C — Blind-Test Rolling 30d/90d Portfolio MC Calibration ===")
+        if len(blind_roll_df) > 0:
+            print(blind_roll_df.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
         print(f"\n=== Workstream 2C — Correlated Portfolio Cumulative Oil (method={chosen_method}, n_sims={cfg.calibration.mc_n_sims}) ===")
         print(
             mc_df[
                 [
-                    "Well", "Actual (kSm3)", "P90_mc (kSm3)", "P50_mc (kSm3)", "P10_mc (kSm3)",
-                    "Naive_Width (kSm3)", "MC_Width (kSm3)", "Width_Reduction (%)", "Actual_In_MC_Band", "Phi_AR1",
+                    "Well", "Actual (kSm3)", "P50_daily_sum (kSm3)", "P90_mc (kSm3)", "P50_mc (kSm3)", "P10_mc (kSm3)",
+                    "P50_Drift (%)", "Naive_Width (kSm3)", "MC_Width (kSm3)", "Width_Reduction (%)",
+                    "Actual_In_MC_Band", "Phi_AR1", "Gamma_Bias",
                 ]
             ].to_string(index=False, float_format=lambda x: f"{x:.2f}" if abs(x) < 2 else f"{x:.1f}")
         )

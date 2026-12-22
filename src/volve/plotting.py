@@ -300,6 +300,7 @@ def plot_step6_portfolio_cumulative_mc(
     oof_val_df: Optional[pd.DataFrame],
     out_path: Path,
     show: bool = False,
+    blind_val_df: Optional[pd.DataFrame] = None,
 ) -> None:
     """3-panel diagnostic figure for correlated portfolio cumulative oil P90 / P50 / P10."""
     plt = _get_plt(show)
@@ -369,35 +370,51 @@ def plot_step6_portfolio_cumulative_mc(
         for j in range(len(wells)):
             if i == j:
                 phi = cm.phi_per_well[cm.well_names[i]]
-                txt = f"φ={phi:.2f}"
+                if sim_bundle["method"] == "gaussian_ar1_bias" and cm.gamma_per_well:
+                    gam = cm.gamma_per_well.get(cm.well_names[i], cm.pooled_gamma)
+                    txt = f"φ={phi:.2f}\nγ={gam:.2f}"
+                else:
+                    txt = f"φ={phi:.2f}"
                 color = "white"
             else:
                 txt = f"{corr[i, j]:+.2f}"
                 color = "black" if abs(corr[i, j]) < 0.6 else "white"
-            ax_hm.text(j, i, txt, ha="center", va="center", fontsize=8.0, color=color, fontweight="bold" if i == j else "normal")
+            ax_hm.text(j, i, txt, ha="center", va="center", fontsize=7.6, color=color, fontweight="bold" if i == j else "normal")
     fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Cross-Well Residual Corr")
+    title_extra = f", pooled γ={cm.pooled_gamma:.2f}" if sim_bundle["method"] == "gaussian_ar1_bias" else ""
     ax_hm.set_title(
-        f"Pre-Cutoff OOF Residual Corr & AR(1) φ\n({cm.oof_min_date} .. {cm.oof_max_date}, N={cm.n_oof_rows})",
-        fontsize=10.0,
+        f"Pre-Cutoff OOF Residual Corr & AR(1) φ{title_extra}\n({cm.oof_min_date} .. {cm.oof_max_date}, N={cm.n_oof_rows})",
+        fontsize=9.8,
         fontweight="bold",
     )
 
+    lines: List[str] = []
     if oof_val_df is not None and len(oof_val_df) > 0:
         sub = oof_val_df[oof_val_df["Method"] == sim_bundle["method"]]
         if len(sub) > 0:
-            lines = ["Pre-Cutoff OOF Empirical 80% Cov:"]
+            lines.append("OOF Rolling 80% Cov (Pre-Cutoff):")
             for _, row in sub.sort_values("Window (days)").iterrows():
                 lines.append(
                     f"  {int(row['Window (days)'])}d (n={int(row['N Windows'])}): "
                     f"MC {row['MC Cov 80 (%)']:.0f}% vs Naive {row['Naive Cov 80 (%)']:.0f}%"
                 )
-            fig.text(
-                0.52,
-                0.015,
-                "\n".join(lines),
-                fontsize=8.3,
-                bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1"),
-            )
+    if blind_val_df is not None and len(blind_val_df) > 0:
+        sub_b = blind_val_df[blind_val_df["Method"] == sim_bundle["method"]]
+        if len(sub_b) > 0:
+            lines.append("Blind-Test Rolling 80% Cov:")
+            for _, row in sub_b.sort_values("Window (days)").iterrows():
+                lines.append(
+                    f"  {int(row['Window (days)'])}d (n={int(row['N Windows'])}): "
+                    f"MC {row['MC Cov 80 (%)']:.0f}% vs Naive {row['Naive Cov 80 (%)']:.0f}%"
+                )
+    if lines:
+        fig.text(
+            0.52,
+            0.005,
+            "\n".join(lines),
+            fontsize=8.0,
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1"),
+        )
 
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:

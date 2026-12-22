@@ -104,7 +104,7 @@ class CalibrationConfig:
     asymmetric: bool = False
     mc_n_sims: int = 2000
     mc_seed: int = 42
-    mc_method: str = "gaussian_ar1"    # "gaussian_ar1" | "moving_block"
+    mc_method: str = "gaussian_ar1"    # "gaussian_ar1" | "gaussian_ar1_bias" | "moving_block"
     mc_block_days: int = 14
     sm3_to_bbl: float = 6.28981077
 

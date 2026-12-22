@@ -489,33 +489,41 @@ def run_uptime_pre_cutoff_cv(
 def build_booked_calendar_oil_table(
     cal_df: pd.DataFrame,
     sm3_to_bbl: float = SM3_TO_BBL,
+    selected_uptime_label: str = "naive_trailing_60d",
+    ml_uptime_label: str = "hurdle_cls_cond",
 ) -> pd.DataFrame:
-    """Combine Stage-1 uptime with Stage-2 active-day `oil_24h_hat` and decompose booked-oil error.
+    """Compare Naive, CV-Selected 2-Stage (primary), and ML Hurdle Challenger booked calendar oil.
 
-    Exact algebraic identity per day and aggregated across wells:
-        (u_hat * r_hat - u * r) == (u_hat - u) * r_hat + u * (r_hat - r)
+    Exact algebraic identity per day and aggregated across wells for the CV-Selected 2-Stage forecast:
+        (u_sel * r_hat - u * r) == (u_sel - u) * r_hat + u * (r_hat - r)
                                    [Shut-In / Uptime Err]  [Active-Day Rate Err]
     """
     df = cal_df.copy()
     u = df["uptime_frac"].to_numpy(dtype=np.float64)
     u_nai = np.clip(df["naive_uptime_hat"].to_numpy(dtype=np.float64), 0.0, 1.0)
-    u_hur = np.clip(df["hurdle_uptime_hat"].to_numpy(dtype=np.float64), 0.0, 1.0)
+    u_ml = np.clip(df["hurdle_uptime_hat"].to_numpy(dtype=np.float64), 0.0, 1.0)
+    if "selected_uptime_hat" in df.columns:
+        u_sel = np.clip(df["selected_uptime_hat"].to_numpy(dtype=np.float64), 0.0, 1.0)
+    else:
+        u_sel = u_ml.copy()
     r_eff = df["oil_24h_eff"].to_numpy(dtype=np.float64)
     r_anc = np.clip(df["anchor_oil_ff"].to_numpy(dtype=np.float64), 0.0, None)
     r_hat = np.clip(df["stage2_oil_24h_hat"].to_numpy(dtype=np.float64), 0.0, None)
 
     booked_act = df["booked_oil_actual"].to_numpy(dtype=np.float64)
-    # Use exact u * r_eff == booked_act so identity holds to floating-point precision
     naive_booked = u_nai * r_anc
-    hurdle_booked = u_hur * r_hat
-    shutin_err = (u_hur - u) * r_hat
+    sel_booked = u_sel * r_hat
+    ml_booked = u_ml * r_hat
+    shutin_err = (u_sel - u) * r_hat
     rate_err = u * (r_hat - r_eff)
-    assert np.allclose(shutin_err + rate_err, hurdle_booked - booked_act, atol=1e-5), (
+    assert np.allclose(shutin_err + rate_err, sel_booked - booked_act, atol=1e-5), (
         "Booked-oil error decomposition identity violated!"
     )
 
+    df["_u_sel"] = u_sel
     df["_naive_booked"] = naive_booked
-    df["_hurdle_booked"] = hurdle_booked
+    df["_sel_booked"] = sel_booked
+    df["_ml_booked"] = ml_booked
     df["_shutin_err"] = shutin_err
     df["_rate_err"] = rate_err
 
@@ -531,7 +539,8 @@ def build_booked_calendar_oil_table(
         reg = str(g["regime"].iloc[0]) if "regime" in g.columns else "Continuous"
         act_k = float(g["booked_oil_actual"].sum() / 1e3)
         nai_k = float(g["_naive_booked"].sum() / 1e3)
-        hur_k = float(g["_hurdle_booked"].sum() / 1e3)
+        sel_k = float(g["_sel_booked"].sum() / 1e3)
+        ml_k = float(g["_ml_booked"].sum() / 1e3)
         sh_k = float(g["_shutin_err"].sum() / 1e3)
         rt_k = float(g["_rate_err"].sum() / 1e3)
         denom = max(abs(sh_k) + abs(rt_k), 1e-12)
@@ -542,53 +551,83 @@ def build_booked_calendar_oil_table(
                 "Calendar Days": int(len(g)),
                 "Active Days": int(g["is_active_target"].sum()),
                 "Actual Uptime (%)": float(g["uptime_frac"].mean() * 100.0),
-                "Naive Uptime (%)": float(g["naive_uptime_hat"].mean() * 100.0),
-                "Hurdle Uptime (%)": float(g["hurdle_uptime_hat"].mean() * 100.0),
+                "CV-Selected Uptime (%)": float(g["_u_sel"].mean() * 100.0),
+                "ML Hurdle Uptime (%)": float(g["hurdle_uptime_hat"].mean() * 100.0),
                 "Actual Booked (kSm3)": act_k,
                 "Actual Booked (kbbl)": act_k * sm3_to_bbl,
                 "Naive Booked (kSm3)": nai_k,
                 "Naive Err (%)": (nai_k - act_k) / max(act_k, 1e-9) * 100.0,
-                "Hurdle P50 Booked (kSm3)": hur_k,
-                "Hurdle P50 Booked (kbbl)": hur_k * sm3_to_bbl,
-                "Hurdle Err (%)": (hur_k - act_k) / max(act_k, 1e-9) * 100.0,
+                "CV-Selected 2-Stage (kSm3)": sel_k,
+                "CV-Selected 2-Stage (kbbl)": sel_k * sm3_to_bbl,
+                "CV-Selected Err (%)": (sel_k - act_k) / max(act_k, 1e-9) * 100.0,
                 "Shut-In / Uptime Err (kSm3)": sh_k,
                 "Shut-In / Uptime Err (%)": sh_k / max(act_k, 1e-9) * 100.0,
                 "Rate Err (kSm3)": rt_k,
                 "Rate Err (%)": rt_k / max(act_k, 1e-9) * 100.0,
                 "Shut-In Err Share (%)": abs(sh_k) / denom * 100.0,
+                "ML Hurdle Challenger (kSm3)": ml_k,
+                "ML Hurdle Err (%)": (ml_k - act_k) / max(act_k, 1e-9) * 100.0,
+                "Selected_Stage1_Mode": selected_uptime_label,
+                "ML_Challenger_Mode": ml_uptime_label,
             }
         )
 
     out_df = pd.DataFrame(rows)
     tot_act = float(out_df["Actual Booked (kSm3)"].sum())
     tot_nai = float(out_df["Naive Booked (kSm3)"].sum())
-    tot_hur = float(out_df["Hurdle P50 Booked (kSm3)"].sum())
+    tot_sel = float(out_df["CV-Selected 2-Stage (kSm3)"].sum())
+    tot_ml = float(out_df["ML Hurdle Challenger (kSm3)"].sum())
     tot_sh = float(out_df["Shut-In / Uptime Err (kSm3)"].sum())
     tot_rt = float(out_df["Rate Err (kSm3)"].sum())
     tot_denom = max(abs(tot_sh) + abs(tot_rt), 1e-12)
-    tot_row = pd.DataFrame(
-        [
-            {
-                "Well": f"FIELD TOTAL ({len(order)} wells)",
-                "Regime": "All",
-                "Calendar Days": int(out_df["Calendar Days"].sum()),
-                "Active Days": int(out_df["Active Days"].sum()),
-                "Actual Uptime (%)": float(df["uptime_frac"].mean() * 100.0),
-                "Naive Uptime (%)": float(df["naive_uptime_hat"].mean() * 100.0),
-                "Hurdle Uptime (%)": float(df["hurdle_uptime_hat"].mean() * 100.0),
-                "Actual Booked (kSm3)": tot_act,
-                "Actual Booked (kbbl)": tot_act * sm3_to_bbl,
-                "Naive Booked (kSm3)": tot_nai,
-                "Naive Err (%)": (tot_nai - tot_act) / max(tot_act, 1e-9) * 100.0,
-                "Hurdle P50 Booked (kSm3)": tot_hur,
-                "Hurdle P50 Booked (kbbl)": tot_hur * sm3_to_bbl,
-                "Hurdle Err (%)": (tot_hur - tot_act) / max(tot_act, 1e-9) * 100.0,
-                "Shut-In / Uptime Err (kSm3)": tot_sh,
-                "Shut-In / Uptime Err (%)": tot_sh / max(tot_act, 1e-9) * 100.0,
-                "Rate Err (kSm3)": tot_rt,
-                "Rate Err (%)": tot_rt / max(tot_act, 1e-9) * 100.0,
-                "Shut-In Err Share (%)": abs(tot_sh) / tot_denom * 100.0,
-            }
-        ]
-    )
-    return pd.concat([out_df, tot_row], ignore_index=True)
+    tot_row = {
+        "Well": f"FIELD TOTAL ({len(order)} wells)",
+        "Regime": "All",
+        "Calendar Days": int(out_df["Calendar Days"].sum()),
+        "Active Days": int(out_df["Active Days"].sum()),
+        "Actual Uptime (%)": float(df["uptime_frac"].mean() * 100.0),
+        "CV-Selected Uptime (%)": float(df["_u_sel"].mean() * 100.0),
+        "ML Hurdle Uptime (%)": float(df["hurdle_uptime_hat"].mean() * 100.0),
+        "Actual Booked (kSm3)": tot_act,
+        "Actual Booked (kbbl)": tot_act * sm3_to_bbl,
+        "Naive Booked (kSm3)": tot_nai,
+        "Naive Err (%)": (tot_nai - tot_act) / max(tot_act, 1e-9) * 100.0,
+        "CV-Selected 2-Stage (kSm3)": tot_sel,
+        "CV-Selected 2-Stage (kbbl)": tot_sel * sm3_to_bbl,
+        "CV-Selected Err (%)": (tot_sel - tot_act) / max(tot_act, 1e-9) * 100.0,
+        "Shut-In / Uptime Err (kSm3)": tot_sh,
+        "Shut-In / Uptime Err (%)": tot_sh / max(tot_act, 1e-9) * 100.0,
+        "Rate Err (kSm3)": tot_rt,
+        "Rate Err (%)": tot_rt / max(tot_act, 1e-9) * 100.0,
+        "Shut-In Err Share (%)": abs(tot_sh) / tot_denom * 100.0,
+        "ML Hurdle Challenger (kSm3)": tot_ml,
+        "ML Hurdle Err (%)": (tot_ml - tot_act) / max(tot_act, 1e-9) * 100.0,
+        "Selected_Stage1_Mode": selected_uptime_label,
+        "ML_Challenger_Mode": ml_uptime_label,
+    }
+    macro_abs_row = {
+        "Well": f"MEAN |Well Err| ({len(order)} wells)",
+        "Regime": "Macro Abs",
+        "Calendar Days": np.nan,
+        "Active Days": np.nan,
+        "Actual Uptime (%)": np.nan,
+        "CV-Selected Uptime (%)": np.nan,
+        "ML Hurdle Uptime (%)": np.nan,
+        "Actual Booked (kSm3)": np.nan,
+        "Actual Booked (kbbl)": np.nan,
+        "Naive Booked (kSm3)": np.nan,
+        "Naive Err (%)": float(out_df["Naive Err (%)"].abs().mean()),
+        "CV-Selected 2-Stage (kSm3)": np.nan,
+        "CV-Selected 2-Stage (kbbl)": np.nan,
+        "CV-Selected Err (%)": float(out_df["CV-Selected Err (%)"].abs().mean()),
+        "Shut-In / Uptime Err (kSm3)": np.nan,
+        "Shut-In / Uptime Err (%)": float(out_df["Shut-In / Uptime Err (%)"].abs().mean()),
+        "Rate Err (kSm3)": np.nan,
+        "Rate Err (%)": float(out_df["Rate Err (%)"].abs().mean()),
+        "Shut-In Err Share (%)": float(out_df["Shut-In Err Share (%)"].mean()),
+        "ML Hurdle Challenger (kSm3)": np.nan,
+        "ML Hurdle Err (%)": float(out_df["ML Hurdle Err (%)"].abs().mean()),
+        "Selected_Stage1_Mode": selected_uptime_label,
+        "ML_Challenger_Mode": ml_uptime_label,
+    }
+    return pd.concat([out_df, pd.DataFrame([tot_row, macro_abs_row])], ignore_index=True)
