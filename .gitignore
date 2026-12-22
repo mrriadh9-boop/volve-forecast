@@ -71,4 +71,5 @@ data/norne/
 *.RSSPEC
 phase3b_artifacts*/
 phase3b_artifacts*.zip
+phase3b_*artifacts*.zip
 outputs_phase3b_smoke/
