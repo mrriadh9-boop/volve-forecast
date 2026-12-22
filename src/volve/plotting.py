@@ -271,6 +271,17 @@ def plot_step7b_horizons(
         axes[0].plot(h_all["Horizon (days)"], h_all["Oil CRMP+Koval (%)"], "v--", color="#d97706", linewidth=1.8, label="CRMP+Koval Physics (All 5)")
     axes[0].plot(h_con["Horizon (days)"], h_con["Oil Q-GRU (%)"], "D--", color="#ea580c", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
     axes[0].set_xticks(horizons)
+    if "Feature_Set" in h_all.columns:
+        x_labels = []
+        for h_val, fs_val in zip(h_all["Horizon (days)"], h_all["Feature_Set"]):
+            fs_s = str(fs_val)
+            if fs_s == "v3_crm_physics":
+                x_labels.append(f"{int(h_val)}\n(v3_crm)")
+            elif int(h_val) >= 90 and fs_s != str(h_all["Feature_Set"].iloc[0]):
+                x_labels.append(f"{int(h_val)}\n({fs_s})")
+            else:
+                x_labels.append(f"{int(h_val)}")
+        axes[0].set_xticklabels(x_labels)
     axes[0].set_xlabel("Forecast Horizon (Days Ahead)")
     axes[0].set_ylabel("Mean Well Oil Error (%)")
     axes[0].set_title("Oil Forecast Skill Decay Across Horizons")
@@ -286,6 +297,8 @@ def plot_step7b_horizons(
         axes[1].plot(h_all["Horizon (days)"], h_all["WC Koval (pts)"], "v--", color="#d97706", linewidth=1.8, label="Koval Physics (All 5)")
     axes[1].plot(h_con["Horizon (days)"], h_con["WC Q-GRU (pts)"], "D--", color="#0284c7", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
     axes[1].set_xticks(horizons)
+    if "Feature_Set" in h_all.columns:
+        axes[1].set_xticklabels(x_labels)
     axes[1].set_xlabel("Forecast Horizon (Days Ahead)")
     axes[1].set_ylabel("Mean Water Cut Error (pts)")
     axes[1].set_title("Water Cut Skill Decay Across Horizons")
@@ -420,6 +433,94 @@ def plot_step6_portfolio_cumulative_mc(
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1"),
         )
 
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_step6c_booked_calendar_oil(
+    booked_df: pd.DataFrame,
+    out_path: Path,
+    show: bool = False,
+) -> None:
+    """2-panel Step 6C diagnostic: booked calendar-day oil comparison + shut-in vs. rate error decomposition."""
+    plt = _get_plt(show)
+    well_df = booked_df[
+        ~booked_df["Well"].astype(str).str.startswith(("FIELD TOTAL", "MEAN |Well Err|"))
+    ].copy().reset_index(drop=True)
+    tot_rows = booked_df[booked_df["Well"].astype(str).str.startswith("FIELD TOTAL")]
+    macro_rows = booked_df[booked_df["Well"].astype(str).str.startswith("MEAN |Well Err|")]
+
+    sel_mode = (
+        str(booked_df["Selected_Stage1_Mode"].iloc[0])
+        if ("Selected_Stage1_Mode" in booked_df.columns and len(booked_df) > 0)
+        else "CV-Selected"
+    )
+    macro_txt = ""
+    if len(macro_rows) > 0:
+        mr = macro_rows.iloc[0]
+        macro_txt = (
+            f" | MEAN |Well Err|: CV-Sel {float(mr['CV-Selected Err (%)']):.2f}% "
+            f"vs Naive {float(mr['Naive Err (%)']):.2f}% vs ML {float(mr['ML Hurdle Err (%)']):.2f}%"
+        )
+
+    labels = [str(w).replace("15/9-", "") for w in well_df["Well"]]
+    if len(tot_rows) > 0:
+        decomp_df = pd.concat([well_df, tot_rows.iloc[[0]]], ignore_index=True)
+        d_labels = labels + ["FIELD\nTOTAL"]
+    else:
+        decomp_df = well_df
+        d_labels = labels
+
+    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.2), gridspec_kw={"width_ratios": [1.15, 1.15]})
+
+    # Left panel: grouped bars per well (kSm3)
+    x = np.arange(len(well_df))
+    w_bar = 0.20
+    ax0 = axes[0]
+    ax0.bar(x - 1.5 * w_bar, well_df["Actual Booked (kSm3)"], width=w_bar, color="#0f172a", label="Actual Booked")
+    ax0.bar(x - 0.5 * w_bar, well_df["Naive Booked (kSm3)"], width=w_bar, color="#94a3b8", label="Naive")
+    ax0.bar(x + 0.5 * w_bar, well_df["CV-Selected 2-Stage (kSm3)"], width=w_bar, color="#0f766e", label=f"CV-Sel ({sel_mode})")
+    ax0.bar(x + 1.5 * w_bar, well_df["ML Hurdle Challenger (kSm3)"], width=w_bar, color="#d97706", alpha=0.88, label="ML Hurdle")
+    ax0.set_xticks(x)
+    ax0.set_xticklabels(labels, fontsize=9.5)
+    ax0.set_ylabel("Booked Calendar Oil (kSm³)")
+    ax0.set_title("Booked Calendar-Day Oil by Producer", fontsize=11, fontweight="bold")
+    ax0.grid(axis="y", alpha=0.25)
+    ax0.legend(loc="best", fontsize=8.3)
+
+    # Right panel: horizontal shut-in vs rate error decomposition (kSm3)
+    ax1 = axes[1]
+    y = np.arange(len(decomp_df))
+    h_bar = 0.36
+    sh_vals = decomp_df["Shut-In / Uptime Err (kSm3)"].to_numpy(dtype=np.float64)
+    rt_vals = decomp_df["Rate Err (kSm3)"].to_numpy(dtype=np.float64)
+    sh_shares = decomp_df["Shut-In Err Share (%)"].to_numpy(dtype=np.float64)
+
+    ax1.barh(y - h_bar / 2.0, sh_vals, height=h_bar, color="#2563eb", alpha=0.88, label="Shut-In / Uptime Err")
+    ax1.barh(y + h_bar / 2.0, rt_vals, height=h_bar, color="#dc2626", alpha=0.85, label="Active-Day Rate Err")
+    ax1.axvline(0.0, color="black", linewidth=0.9)
+    max_abs = max(float(np.max(np.abs(np.concatenate([sh_vals, rt_vals])))) if len(decomp_df) > 0 else 10.0, 5.0)
+    ax1.set_xlim(-max_abs * 1.45, max_abs * 1.45)
+    for yi, sv, rv, share in zip(y, sh_vals, rt_vals, sh_shares):
+        pos_x = max(sv, rv, 0.0) + max_abs * 0.04
+        ax1.text(pos_x, yi, f"SI={share:.0f}%", va="center", ha="left", fontsize=7.8, color="#334155")
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(d_labels, fontsize=9.2)
+    ax1.invert_yaxis()
+    ax1.set_xlabel("Booked Oil Error (kSm³, Forecast − Actual)")
+    ax1.set_title("Exact Error Decomposition: Shut-In vs. Rate", fontsize=11, fontweight="bold")
+    ax1.grid(axis="x", alpha=0.25)
+    ax1.legend(loc="best", fontsize=8.3)
+
+    fig.suptitle(
+        f"Step 6C — 2-Stage Calendar-Day Booked Oil (Stage-1: {sel_mode}){macro_txt}",
+        fontsize=11.5,
+        fontweight="bold",
+        y=1.01,
+    )
+    plt.tight_layout()
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()

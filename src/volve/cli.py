@@ -36,7 +36,10 @@ from volve.evaluation import (
     build_step6_scoreboard,
     compare_cqr_modes,
     compute_bootstrap_summary,
+    evaluate_h90_promotion_gate,
+    generate_phase3a_handoff_report,
     hydrate_artifact,
+    merge_step7b_horizons_df,
     predict_bundle_quantiles,
     run_blend_permutation_importance,
     run_horizon_benchmark,
@@ -84,6 +87,7 @@ from volve.plotting import (
     plot_step5_raw_forecast,
     plot_step6_calibrated,
     plot_step6_portfolio_cumulative_mc,
+    plot_step6c_booked_calendar_oil,
     plot_step7a_importance,
     plot_step7b_horizons,
 )
@@ -95,13 +99,15 @@ from volve.uptime import (
 
 ALL_STEPS = ("audit", "cv", "train", "eval", "calibrate", "step7a", "step7b")
 PHASE2_EXTRA_STEPS = ("cqr_oof", "phase2_cv", "phase2_train", "step6c", "portfolio_mc")
-PHASE3A_EXTRA_STEPS = ("physics", "phase3_cv", "phase3_train")
+PHASE3A_EXTRA_STEPS = ("physics", "phase3_cv", "phase3_train", "handoff")
 
 
 def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> None:
     cfg.features.target_mode = str(selected.get("target_mode", cfg.features.target_mode))
     cfg.features.feature_set = str(selected.get("feature_set", cfg.features.feature_set))
     cfg.model.model_family = str(selected.get("model_family", cfg.model.model_family))
+    if selected.get("model_label"):
+        cfg.model.model_label = str(selected["model_label"])
     cfg.model.blend_gru_weight = float(selected.get("blend_gru_weight", cfg.model.blend_gru_weight))
     cfg.model.blend_tcn_weight = float(selected.get("blend_tcn_weight", cfg.model.blend_tcn_weight))
     cfg.model.blend_gbr_weight = float(selected.get("blend_gbr_weight", cfg.model.blend_gbr_weight))
@@ -124,6 +130,56 @@ def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> Non
     cfg.calibration.causal_val_warmup = bool(selected.get("causal_val_warmup", cfg.calibration.causal_val_warmup))
     cfg.calibration.asymmetric = bool(selected.get("asymmetric", cfg.calibration.asymmetric))
     cfg.calibration.mc_method = str(selected.get("mc_method", cfg.calibration.mc_method))
+
+    # Optional pre-cutoff horizon-routed H=90 configuration (nested `h90_config` or flat `h90_*` keys)
+    h90_nested = selected.get("h90_config")
+    h90_src = h90_nested if isinstance(h90_nested, dict) else {}
+    h90_fs = h90_src.get("feature_set", selected.get("h90_feature_set"))
+    if h90_fs is not None:
+        cfg.model.h90_feature_set = str(h90_fs)
+        cfg.model.h90_config_label = str(
+            h90_src.get("config_label", selected.get("h90_config_label", ""))
+        ) or None
+        h90_dec = h90_src.get("decoupled_targets", selected.get("h90_decoupled_targets", False))
+        cfg.model.h90_decoupled_targets = bool(h90_dec)
+        cfg.model.h90_oil_pruning_preset = str(
+            h90_src.get("oil_pruning_preset", selected.get("h90_oil_pruning_preset", "none"))
+        )
+        cfg.model.h90_wc_pruning_preset = str(
+            h90_src.get("wc_pruning_preset", selected.get("h90_wc_pruning_preset", "none"))
+        )
+        cfg.model.h90_oil_monotonic_quantiles = bool(
+            h90_src.get("oil_monotonic_quantiles", selected.get("h90_oil_monotonic_quantiles", False))
+        )
+        cfg.model.h90_wc_monotonic_quantiles = bool(
+            h90_src.get("wc_monotonic_quantiles", selected.get("h90_wc_monotonic_quantiles", False))
+        )
+        cfg.model.h90_wc_physics_reg_weight = float(
+            h90_src.get("wc_physics_reg_weight", selected.get("h90_wc_physics_reg_weight", 0.0))
+        )
+
+
+def _ensure_h90_routing_from_pre_cutoff_cv(
+    cfg: PipelineConfig,
+    saved_sel: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Auto-promote H=90 routing strictly from pre-cutoff `phase3_cv_h90.csv` if not yet recorded."""
+    if cfg.model.h90_feature_set is not None:
+        return saved_sel
+    h90_path = cfg.paths.tables_dir / "phase3_cv_h90.csv"
+    if not h90_path.exists():
+        return saved_sel
+    h90_df = pd.read_csv(h90_path)
+    gate = evaluate_h90_promotion_gate(h90_df)
+    if not gate.get("h90_promoted"):
+        return saved_sel
+    updated = dict(saved_sel) if saved_sel is not None else {}
+    updated.update(gate)
+    _apply_selected_config(cfg, updated)
+    sel_path = cfg.paths.tables_dir / "selected_config.json"
+    atomic_write_json(updated, sel_path)
+    print(f"  [H=90 pre-cutoff gate] {gate['h90_promotion_note']}")
+    return updated
 
 
 def _load_saved_selection(cfg: PipelineConfig) -> Optional[Dict[str, Any]]:
@@ -928,6 +984,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--sync-dir", default=None, help="Optional directory to mirror checkpoints atomically (e.g. Drive).")
     parser.add_argument("--output-dir", default=None, help="Optional override for outputs/ directory.")
     parser.add_argument("--models-dir", default=None, help="Optional override for models/ directory.")
+    parser.add_argument(
+        "--horizons",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Optional override list of horizons for step7b (e.g. --horizons 90).",
+    )
+    parser.add_argument(
+        "--merge-existing",
+        action="store_true",
+        help="Merge targeted step7b --horizons output into existing step7b_horizons.csv.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1062,30 +1130,35 @@ def main(argv: Optional[List[str]] = None) -> None:
         saved_sel = _load_saved_selection(cfg)
         if saved_sel is not None:
             _apply_selected_config(cfg, saved_sel)
+        saved_sel = _ensure_h90_routing_from_pre_cutoff_cv(cfg, saved_sel)
+        if saved_sel is not None:
+            h90_info = f" | h90={cfg.model.h90_config_label} ({cfg.model.h90_feature_set})" if cfg.model.h90_feature_set else ""
             print(
                 f"\nLoaded CV-selected config: {saved_sel.get('model_label', cfg.model.model_family)} | "
                 f"feat={saved_sel.get('feature_set', cfg.features.feature_set)} | "
                 f"target={saved_sel.get('target_mode', cfg.features.target_mode)} | "
                 f"decoupled={cfg.model.decoupled_targets} | "
                 f"oil={cfg.model.resolved_oil_pruning()}/mono={cfg.model.resolved_oil_monotonic()} | "
-                f"wc={cfg.model.resolved_wc_pruning()}/mono={cfg.model.resolved_wc_monotonic()}"
+                f"wc={cfg.model.resolved_wc_pruning()}/mono={cfg.model.resolved_wc_monotonic()}{h90_info}"
             )
 
     need_main = any(
         s in requested
-        for s in ("train", "phase2_train", "phase3_train", "eval", "calibrate", "step6c", "portfolio_mc", "step7a", "step7b", "cqr_oof")
+        for s in ("train", "phase2_train", "phase3_train", "eval", "calibrate", "step6c", "portfolio_mc", "step7a", "step7b", "cqr_oof", "handoff")
     )
     if not need_main:
         print(f"\nDone in {time.perf_counter() - t_total:.1f}s.")
         return
 
-    need_dataset = any(
-        s in requested for s in ("train", "phase2_train", "phase3_train", "eval", "step7a", "step7b", "cqr_oof")
+    will_train = any(s in requested for s in ("train", "phase2_train", "phase3_train")) and not args.skip_train
+    need_dataset = will_train or any(s in requested for s in ("eval", "step7a", "step7b", "cqr_oof"))
+    # Allow cached post-processing (`step6c`, `portfolio_mc`, `handoff` with `--skip-train`) without loading sklearn pickles
+    only_cached_post = args.skip_train and all(s in ("step6c", "portfolio_mc", "handoff") for s in requested)
+    need_artifacts = any(
+        s in requested for s in ("train", "phase2_train", "phase3_train", "eval", "calibrate", "step6c", "portfolio_mc", "step7a", "cqr_oof")
     )
-    # Allow cached post-processing (`step6c`, `portfolio_mc` with `--skip-train`) without loading sklearn pickles
-    only_cached_post = args.skip_train and all(s in ("step6c", "portfolio_mc") for s in requested)
     artifacts: Optional[Dict[str, Any]] = None
-    if any(s in requested for s in ("eval", "calibrate", "step6c", "portfolio_mc", "step7a", "cqr_oof")) and not only_cached_post and not any(s in requested for s in ("train", "phase2_train", "phase3_train")):
+    if need_artifacts and not will_train and not only_cached_post:
         artifacts = _load_cached_artifacts(cfg, device)
         print(f"\nLoaded cached checkpoints & scalers from {cfg.paths.models_dir}")
 
@@ -1331,6 +1404,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         sel_mode = str((saved_sel or {}).get("uptime_model_selected", "naive_trailing_60d"))
         ml_mode = str((saved_sel or {}).get("uptime_ml_model", "hurdle_cls_cond"))
         naive_mode = str((saved_sel or {}).get("uptime_naive_model", "naive_trailing_60d"))
+        stage2_label = str((saved_sel or {}).get("model_label", cfg.model.model_label or cfg.model.model_family))
 
         req_cols = {
             "well", "target_date", "regime", "uptime_frac", "is_active_target",
@@ -1338,7 +1412,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             "hurdle_uptime_hat", "naive_uptime_hat", "stage2_oil_24h_hat",
         }
         merged_6c: Optional[pd.DataFrame] = None
-        if args.skip_train and cal_preds_path.exists():
+        if artifacts is None and args.skip_train and cal_preds_path.exists():
             cand = pd.read_csv(cal_preds_path, parse_dates=["target_date"])
             if req_cols.issubset(cand.columns) and len(cand) > 0:
                 merged_6c = cand.copy()
@@ -1350,7 +1424,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     merged_6c["selected_uptime_hat"] = merged_6c["trailing_uptime_30d"]
                 else:
                     merged_6c["selected_uptime_hat"] = merged_6c["naive_uptime_hat"]
-                print(f"\n  [Step 6C] Reused cached calendar predictions ({len(merged_6c)} rows) from {cal_preds_path.name}")
+                print(f"\n  [Step 6C] Reused cached calendar predictions ({len(merged_6c)} rows) from {cal_preds_path.name} (no model artifacts loaded)")
 
         if merged_6c is None:
             if artifacts is None:
@@ -1397,9 +1471,16 @@ def main(argv: Optional[List[str]] = None) -> None:
             up_meta_te = uptime_ds.meta.loc[up_te].copy().reset_index(drop=True)
             up_meta_te["hurdle_uptime_hat"] = up_bundle["ml"].predict(uptime_ds.X.loc[up_te], up_meta_te)
             up_meta_te["naive_uptime_hat"] = up_bundle["naive"].predict(uptime_ds.X.loc[up_te], up_meta_te)
-            up_meta_te["selected_uptime_hat"] = (
-                up_meta_te["hurdle_uptime_hat"] if sel_mode == ml_mode else up_meta_te["naive_uptime_hat"]
-            )
+            if sel_mode == ml_mode:
+                up_meta_te["selected_uptime_hat"] = up_meta_te["hurdle_uptime_hat"]
+            elif sel_mode == naive_mode:
+                up_meta_te["selected_uptime_hat"] = up_meta_te["naive_uptime_hat"]
+            elif sel_mode == "naive_trailing_60d" and "trailing_uptime_60d" in up_meta_te.columns:
+                up_meta_te["selected_uptime_hat"] = up_meta_te["trailing_uptime_60d"]
+            elif sel_mode == "naive_trailing_30d" and "trailing_uptime_30d" in up_meta_te.columns:
+                up_meta_te["selected_uptime_hat"] = up_meta_te["trailing_uptime_30d"]
+            else:
+                up_meta_te["selected_uptime_hat"] = up_meta_te["naive_uptime_hat"]
 
             scaler_s2: PreCutoffScaler = artifacts["scaler"]
             xs_c, st_c, _, reg_c = scaler_s2.transform(cal_s2_ds)
@@ -1429,6 +1510,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 on=["well", "target_date"],
                 how="inner",
             )
+            merged_6c["stage2_model_label"] = stage2_label
 
         booked_df = build_booked_calendar_oil_table(
             merged_6c,
@@ -1438,9 +1520,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         )
         booked_df.to_csv(cfg.paths.tables_dir / "step6c_booked_calendar_oil.csv", index=False)
         merged_6c.to_csv(cal_preds_path, index=False)
+        plot_step6c_booked_calendar_oil(
+            booked_df,
+            cfg.paths.figures_dir / "step6c_booked_calendar_oil.png",
+            show=args.show,
+        )
         print(
             f"\n=== Step 6C — 2-Stage Calendar-Day Booked Oil "
-            f"(CV-Selected={sel_mode} vs ML Challenger={ml_mode}) ==="
+            f"(Stage-2={stage2_label} | CV-Selected={sel_mode} vs ML Challenger={ml_mode}) ==="
         )
         print(
             booked_df[
@@ -1453,13 +1540,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             ].to_string(index=False, float_format=lambda x: f"{x:.1f}")
         )
 
-    if ("calibrate" in requested and artifacts is not None) or ("step6c" in requested):
-        _run_step6c()
-
-    if "portfolio_mc" in requested:
-        if cal_df is None:
-            cal_path = cfg.paths.tables_dir / "step6_predictions.csv"
-            cal_df = pd.read_csv(cal_path, parse_dates=["target_date", "lag_date"])
+    def _refresh_portfolio_mc_oof_validation():
         oof_src: Optional[pd.DataFrame] = None
         p_cv = cfg.paths.models_dir / "cv_oof_predictions.csv"
         p_va = cfg.paths.models_dir / "val_oof_predictions.csv"
@@ -1476,7 +1557,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             oof_src = pd.read_csv(p_va, parse_dates=["target_date", "lag_date"])
             oof_label = "val_oof_predictions.csv"
         else:
-            raise FileNotFoundError("No pre-cutoff OOF predictions found for portfolio_mc (run phase2_cv or train first).")
+            raise FileNotFoundError("No pre-cutoff OOF predictions found for portfolio_mc (run phase3_cv or train first).")
 
         tc_ts = pd.Timestamp(cfg.splits.test_cutoff)
         assert pd.to_datetime(oof_src["target_date"]).max() < tc_ts, "Post-cutoff leakage in portfolio_mc OOF source!"
@@ -1505,6 +1586,31 @@ def main(argv: Optional[List[str]] = None) -> None:
             alpha=cfg.calibration.alpha,
         )
         oof_val_df.to_csv(cfg.paths.tables_dir / "step6_portfolio_mc_oof_validation.csv", index=False)
+        return oof_src, oof_label, oof_val_df
+
+    cached_oof_bundle = None
+    if ("phase3_train" in requested or "calibrate" in requested) and artifacts is not None:
+        _run_step6c()
+    elif "step6c" in requested:
+        _run_step6c()
+
+    if "phase3_train" in requested and (
+        (artifacts is not None and (artifacts.get("cv_oof_df") is not None or artifacts.get("val_oof_df") is not None))
+        or (cfg.paths.models_dir / "cv_oof_predictions.csv").exists()
+        or (cfg.paths.models_dir / "val_oof_predictions.csv").exists()
+    ):
+        cached_oof_bundle = _refresh_portfolio_mc_oof_validation()
+        print(f"  [phase3_train] Refreshed step6_portfolio_mc_oof_validation.csv from {cached_oof_bundle[1]}")
+
+    if "portfolio_mc" in requested:
+        if cal_df is None:
+            cal_path = cfg.paths.tables_dir / "step6_predictions.csv"
+            cal_df = pd.read_csv(cal_path, parse_dates=["target_date", "lag_date"])
+        if cached_oof_bundle is None:
+            cached_oof_bundle = _refresh_portfolio_mc_oof_validation()
+        oof_src, oof_label, oof_val_df = cached_oof_bundle
+        mc_methods = ("gaussian_ar1", "gaussian_ar1_bias", "moving_block")
+        oof_val_n_sims = 200 if args.smoke else 500
 
         # Strictly pre-cutoff method selection (zero blind-test peeking)
         cm_oof = fit_residual_correlation_model(
@@ -1667,12 +1773,33 @@ def main(argv: Optional[List[str]] = None) -> None:
             )
             well_regime_ref = sc_tmp.well_regime
         hor_df = run_horizon_benchmark(
-            prod_all, field_wi_df, cfg, well_regime_ref, resume=args.resume, sync_dir=sync_dir, inj_df=inj_df
+            prod_all,
+            field_wi_df,
+            cfg,
+            well_regime_ref,
+            resume=args.resume,
+            sync_dir=sync_dir,
+            inj_df=inj_df,
+            horizons_override=args.horizons,
         )
-        hor_df.to_csv(cfg.paths.tables_dir / "step7b_horizons.csv", index=False)
+        hor_path = cfg.paths.tables_dir / "step7b_horizons.csv"
+        if args.merge_existing and hor_path.exists():
+            existing_hor = pd.read_csv(hor_path)
+            hor_df = merge_step7b_horizons_df(existing_hor, hor_df, cfg)
+            print(f"  [step7b] Merged horizons {args.horizons or list(cfg.model.horizons)} into {hor_path.name}")
+        hor_df.to_csv(hor_path, index=False)
         plot_step7b_horizons(hor_df, cfg.paths.figures_dir / "step7b_horizon_decay.png", show=args.show)
         print("\n=== Step 7B — Multi-Horizon Forecast Decay (7d / 30d / 90d) ===")
         print(hor_df.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
+
+    if "handoff" in requested:
+        handoff_out = (
+            cfg.paths.tables_dir.parent / "PHASE3A_HANDOFF.md"
+            if (args.output_dir or args.smoke)
+            else cfg.paths.root / "PHASE3A_HANDOFF.md"
+        )
+        generate_phase3a_handoff_report(cfg, handoff_out)
+        print(f"\nGenerated handoff report -> {handoff_out}")
 
     print(f"\nPipeline completed in {time.perf_counter() - t_total:.1f}s.")
 

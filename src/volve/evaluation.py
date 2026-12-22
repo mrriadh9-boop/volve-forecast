@@ -16,8 +16,8 @@ import torch
 import torch.nn as nn
 from sklearn.metrics import mean_absolute_error
 
-from volve.calibration import apply_causal_cqr_aci
-from volve.config import PipelineConfig, get_feature_groups, resolve_device
+from volve.calibration import apply_causal_cqr_aci, validate_portfolio_mc_calibration
+from volve.config import PipelineConfig, get_feature_groups, resolve_device, resolve_horizon_config
 from volve.features import (
     HorizonDataset,
     PreCutoffScaler,
@@ -1873,9 +1873,23 @@ def run_phase2_cv(
         asymmetric=best_asym,
     )
     assert cv_oof_cal["target_date"].max() < tc
+    model_label_str = f"blend_gru{int(wg*100)}_tcn{int(wt*100)}_gbr{int(wb*100)}_{winner_name}"
+    cv_oof_cal["model_label"] = model_label_str
     cv_oof_path = cfg.paths.models_dir / "cv_oof_predictions.csv"
     atomic_save_csv(cv_oof_cal, cv_oof_path)
     sync_artifact(cv_oof_path, cfg.paths.models_dir, sync_dir)
+
+    oof_val_df = validate_portfolio_mc_calibration(
+        cv_oof_cal,
+        window_days=(30, 90),
+        step_days=7,
+        n_sims=200 if smoke else 500,
+        seed=cfg.calibration.mc_seed,
+        methods=("gaussian_ar1", "gaussian_ar1_bias", "moving_block"),
+        block_days=cfg.calibration.mc_block_days,
+        alpha=cfg.calibration.alpha,
+    )
+    atomic_save_csv(oof_val_df, cfg.paths.tables_dir / "step6_portfolio_mc_oof_validation.csv")
 
     # Save Phase 2A CV table
     p2_cv_df = pd.DataFrame(ablation_rows)
@@ -1909,7 +1923,7 @@ def run_phase2_cv(
             "target_mode": target_mode,
             "feature_set": feat_set,
             "model_family": cfg.model.model_family,
-            "model_label": f"blend_gru{int(wg*100)}_tcn{int(wt*100)}_gbr{int(wb*100)}_{winner_name}",
+            "model_label": model_label_str,
             "blend_gru_weight": float(wg),
             "blend_tcn_weight": float(wt),
             "blend_gbr_weight": float(wb),
@@ -1952,6 +1966,146 @@ def _fit_per_fold_physics_models(
         assert pd.Timestamp(koval_f.fit_cutoff) <= pd.Timestamp(vs)
         fold_models.append((crmp_f, koval_f))
     return fold_models
+
+
+def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
+    """Evaluate pre-cutoff H=90 promotion gate strictly from `phase3_cv_h90.csv`.
+
+    Promotes the top `v3_crm_physics` H=90 candidate into `h90_config` ONLY when it
+    strictly beats `joint_v1_baseline_h90` on ALL 4 metrics: Oil WAPE, WC MAE,
+    Oil Winkler, and WC Winkler.
+    """
+    if h90_df is None or len(h90_df) == 0 or "variant" not in h90_df.columns:
+        return {"h90_promoted": False, "h90_promotion_note": "No phase3_cv_h90 results available."}
+
+    base_sub = h90_df[h90_df["variant"].astype(str) == "joint_v1_baseline_h90"]
+    cand_sub = h90_df[
+        ~h90_df["variant"].astype(str).isin(("joint_v1_baseline_h90", "crmp_koval_physics_h90"))
+    ]
+    if len(base_sub) == 0 or len(cand_sub) == 0:
+        return {
+            "h90_promoted": False,
+            "h90_promotion_note": "Missing joint_v1_baseline_h90 or physics candidate row in phase3_cv_h90.csv.",
+        }
+
+    base = base_sub.iloc[0]
+    cand = cand_sub.sort_values("oil_all_pct", ascending=True).iloc[0]
+    v_name = str(cand["variant"])
+    cfg_label = v_name[:-4] if v_name.endswith("_h90") else v_name
+
+    wins_all4 = bool(
+        float(cand["oil_all_pct"]) < float(base["oil_all_pct"])
+        and float(cand["wc_all_pts"]) < float(base["wc_all_pts"])
+        and float(cand["oil_winkler"]) < float(base["oil_winkler"])
+        and float(cand["wc_winkler"]) < float(base["wc_winkler"])
+    )
+    if not wins_all4:
+        note = (
+            f"Retained default config for H=90: {v_name} did not beat joint_v1_baseline_h90 on all 4 "
+            f"pre-cutoff metrics (Oil {float(cand['oil_all_pct']):.2f}% vs {float(base['oil_all_pct']):.2f}%, "
+            f"WC {float(cand['wc_all_pts']):.2f} vs {float(base['wc_all_pts']):.2f} pts, "
+            f"OilWk {float(cand['oil_winkler']):.3f} vs {float(base['oil_winkler']):.3f}, "
+            f"WCWk {float(cand['wc_winkler']):.3f} vs {float(base['wc_winkler']):.3f})."
+        )
+        return {"h90_promoted": False, "h90_promotion_note": note}
+
+    def _bool_val(row: pd.Series, col: str, default: bool = False) -> bool:
+        val = row.get(col, default)
+        if pd.isna(val):
+            return default
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "1", "yes")
+        return bool(val)
+
+    def _str_val(row: pd.Series, col: str, default: str) -> str:
+        val = row.get(col, default)
+        return default if pd.isna(val) else str(val)
+
+    def _float_val(row: pd.Series, col: str, default: float = 0.0) -> float:
+        val = row.get(col, default)
+        return default if pd.isna(val) else float(val)
+
+    h90_fs = _str_val(cand, "feature_set", "v3_crm_physics")
+    h90_dec = _bool_val(cand, "decoupled_targets", False)
+    h90_opr = _str_val(cand, "oil_pruning_preset", "none")
+    h90_wpr = _str_val(cand, "wc_pruning_preset", "none")
+    h90_omono = _bool_val(cand, "oil_monotonic_quantiles", False)
+    h90_wmono = _bool_val(cand, "wc_monotonic_quantiles", False)
+    h90_wreg = _float_val(cand, "wc_physics_reg_weight", 0.0)
+
+    h90_cfg = {
+        "config_label": cfg_label,
+        "feature_set": h90_fs,
+        "decoupled_targets": h90_dec,
+        "oil_pruning_preset": h90_opr,
+        "wc_pruning_preset": h90_wpr,
+        "oil_monotonic_quantiles": h90_omono,
+        "wc_monotonic_quantiles": h90_wmono,
+        "wc_physics_reg_weight": h90_wreg,
+        "source": "phase3_cv_h90.csv",
+    }
+    note = (
+        f"Promoted {cfg_label} for H=90 strictly on pre-cutoff phase3_cv_h90.csv (beat joint_v1_baseline_h90 on all 4 metrics): "
+        f"Oil {float(cand['oil_all_pct']):.2f}% vs {float(base['oil_all_pct']):.2f}%, "
+        f"WC {float(cand['wc_all_pts']):.2f} vs {float(base['wc_all_pts']):.2f} pts, "
+        f"OilWk {float(cand['oil_winkler']):.3f} vs {float(base['oil_winkler']):.3f}, "
+        f"WCWk {float(cand['wc_winkler']):.3f} vs {float(base['wc_winkler']):.3f}."
+    )
+    return {
+        "h90_promoted": True,
+        "h90_config": h90_cfg,
+        "h90_config_label": cfg_label,
+        "h90_feature_set": h90_fs,
+        "h90_decoupled_targets": h90_dec,
+        "h90_oil_pruning_preset": h90_opr,
+        "h90_wc_pruning_preset": h90_wpr,
+        "h90_oil_monotonic_quantiles": h90_omono,
+        "h90_wc_monotonic_quantiles": h90_wmono,
+        "h90_wc_physics_reg_weight": h90_wreg,
+        "h90_promotion_note": note,
+    }
+
+
+def merge_step7b_horizons_df(
+    existing_df: pd.DataFrame,
+    new_df: pd.DataFrame,
+    cfg: PipelineConfig,
+) -> pd.DataFrame:
+    """Replace only horizons present in `new_df` inside `existing_df` and annotate routing columns."""
+    new_h = set(pd.to_numeric(new_df["Horizon (days)"], errors="coerce").dropna().astype(int).tolist())
+    kept = existing_df[
+        ~pd.to_numeric(existing_df["Horizon (days)"], errors="coerce").isin(new_h)
+    ].copy()
+    if len(kept) > 0:
+        if "Config" not in kept.columns:
+            kept.insert(
+                list(kept.columns).index("Scope") + 1 if "Scope" in kept.columns else len(kept.columns),
+                "Config",
+                [resolve_horizon_config(cfg, int(h))["config_label"] for h in kept["Horizon (days)"]],
+            )
+        else:
+            kept["Config"] = [
+                resolve_horizon_config(cfg, int(h))["config_label"] if pd.isna(c) else str(c)
+                for h, c in zip(kept["Horizon (days)"], kept["Config"])
+            ]
+        if "Feature_Set" not in kept.columns:
+            kept.insert(
+                list(kept.columns).index("Config") + 1,
+                "Feature_Set",
+                [resolve_horizon_config(cfg, int(h))["feature_set"] for h in kept["Horizon (days)"]],
+            )
+        else:
+            kept["Feature_Set"] = [
+                resolve_horizon_config(cfg, int(h))["feature_set"] if pd.isna(f) else str(f)
+                for h, f in zip(kept["Horizon (days)"], kept["Feature_Set"])
+            ]
+
+    merged = pd.concat([kept, new_df.copy()], ignore_index=True)
+    scope_order = {"Continuous": 0, "All 5 wells": 1}
+    merged["_h_sort"] = pd.to_numeric(merged["Horizon (days)"], errors="coerce").fillna(9999).astype(int)
+    merged["_s_sort"] = merged["Scope"].astype(str).map(scope_order).fillna(99).astype(int)
+    merged = merged.sort_values(["_h_sort", "_s_sort"]).drop(columns=["_h_sort", "_s_sort"]).reset_index(drop=True)
+    return merged
 
 
 def run_phase3_cv(
@@ -2325,6 +2479,8 @@ def run_phase3_cv(
 
     h90_df = pd.DataFrame(h90_rows)
     atomic_save_csv(h90_df, cfg.paths.tables_dir / "phase3_cv_h90.csv")
+    h90_gate = evaluate_h90_promotion_gate(h90_df)
+    print(f"  -> Phase 3A H=90 Gate: {h90_gate['h90_promotion_note']}", flush=True)
 
     # Save full Phase 3A ablation table
     p3_cv_df = pd.DataFrame(ablation_rows)
@@ -2384,9 +2540,23 @@ def run_phase3_cv(
         warmup_df=None,
         asymmetric=best_asym,
     )
+    model_label_str = f"blend_gru{int(wg*100)}_tcn{int(wt*100)}_gbr{int(wb*100)}_{winner_name}"
+    cv_oof_cal["model_label"] = model_label_str
     cv_oof_path = cfg.paths.models_dir / "cv_oof_predictions.csv"
     atomic_save_csv(cv_oof_cal, cv_oof_path)
     sync_artifact(cv_oof_path, cfg.paths.models_dir, sync_dir)
+
+    oof_val_df = validate_portfolio_mc_calibration(
+        cv_oof_cal,
+        window_days=(30, 90),
+        step_days=7,
+        n_sims=200 if smoke else 500,
+        seed=cfg.calibration.mc_seed,
+        methods=("gaussian_ar1", "gaussian_ar1_bias", "moving_block"),
+        block_days=cfg.calibration.mc_block_days,
+        alpha=cfg.calibration.alpha,
+    )
+    atomic_save_csv(oof_val_df, cfg.paths.tables_dir / "step6_portfolio_mc_oof_validation.csv")
 
     # Stage-1 Uptime CV
     uptime_ds = build_calendar_uptime_dataset(
@@ -2411,7 +2581,7 @@ def run_phase3_cv(
             "target_mode": target_mode,
             "feature_set": win_fs,
             "model_family": cfg.model.model_family,
-            "model_label": f"blend_gru{int(wg*100)}_tcn{int(wt*100)}_gbr{int(wb*100)}_{winner_name}",
+            "model_label": model_label_str,
             "blend_gru_weight": float(wg),
             "blend_tcn_weight": float(wt),
             "blend_gbr_weight": float(wb),
@@ -2434,6 +2604,7 @@ def run_phase3_cv(
             "uptime_naive_model": up_best_naive,
             "phase3a_promotion_note": promo_note,
             "phase3a_top_v3_h90_candidate": top_v3_name,
+            **h90_gate,
             "cv_selection_note": "Selected strictly on expanding pre-cutoff CV (< 2015-06-01).",
         }
     )
@@ -2457,57 +2628,86 @@ def run_horizon_benchmark(
     resume: bool = False,
     sync_dir: Optional[Path] = None,
     inj_df: Optional[pd.DataFrame] = None,
+    horizons_override: Optional[Sequence[int]] = None,
 ) -> pd.DataFrame:
-    """Step 7B: Multi-horizon forecast decay benchmark (7d / 30d / 90d, 15/9-F-5 excluded)."""
+    """Step 7B: Multi-horizon forecast decay benchmark with pre-cutoff horizon routing."""
     device = resolve_device(cfg.model.device)
-    decoupled = bool(cfg.model.decoupled_targets)
-    oil_pr = cfg.model.resolved_oil_pruning() if decoupled else "none"
-    wc_pr = cfg.model.resolved_wc_pruning() if decoupled else "none"
-    oil_mono = cfg.model.resolved_oil_monotonic() if decoupled else False
-    wc_mono = cfg.model.resolved_wc_monotonic() if decoupled else False
-    wc_reg = float(cfg.model.wc_physics_reg_weight)
-    mono_map = {"oil": oil_mono, "wc": wc_mono}
-
-    sig_base = (
-        f"tm={cfg.features.target_mode}|fs={cfg.features.feature_set}|dec={decoupled}|"
-        f"opr={oil_pr}|wpr={wc_pr}|omono={oil_mono}|wmono={wc_mono}|wreg={wc_reg}|"
-        f"seeds={cfg.model.horizon_seeds}|ep={cfg.model.horizon_max_epochs}|"
-        f"w=({cfg.model.blend_gru_weight},{cfg.model.blend_tcn_weight},{cfg.model.blend_gbr_weight})"
+    horizons_to_run = (
+        tuple(int(h) for h in horizons_override)
+        if horizons_override is not None
+        else tuple(int(h) for h in cfg.model.horizons)
     )
+    needs_v3 = any(resolve_horizon_config(cfg, H)["feature_set"] == "v3_crm_physics" for H in horizons_to_run)
 
     crmp_tr = koval_tr = crmp_pre = koval_pre = None
     if inj_df is not None:
         crmp_pre = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.test_cutoff)
         koval_pre = KovalFractionalFlowModel().fit(prod_all, crmp_pre, inj_df, fit_cutoff=cfg.splits.test_cutoff)
-        if cfg.features.feature_set == "v3_crm_physics":
+        if needs_v3:
             crmp_tr = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.val_start)
             koval_tr = KovalFractionalFlowModel().fit(prod_all, crmp_tr, inj_df, fit_cutoff=cfg.splits.val_start)
 
     rows: List[Dict[str, Any]] = []
-    for H in cfg.model.horizons:
-        sig_h = hashlib.sha256(f"{sig_base}|H={H}".encode("utf-8")).hexdigest()[:12]
+    for H in horizons_to_run:
+        h_cfg = resolve_horizon_config(cfg, H)
+        h_label = str(h_cfg["config_label"])
+        h_fs = str(h_cfg["feature_set"])
+        decoupled = bool(h_cfg["decoupled_targets"])
+        oil_pr = str(h_cfg["oil_pruning_preset"])
+        wc_pr = str(h_cfg["wc_pruning_preset"])
+        oil_mono = bool(h_cfg["oil_monotonic_quantiles"])
+        wc_mono = bool(h_cfg["wc_monotonic_quantiles"])
+        wc_reg = float(h_cfg["wc_physics_reg_weight"])
+        wc_drop_tol = float(h_cfg["wc_physics_drop_tol"])
+        mono_map = {"oil": oil_mono, "wc": wc_mono}
+
+        sig_base_h = (
+            f"tm={cfg.features.target_mode}|fs={h_fs}|dec={decoupled}|"
+            f"opr={oil_pr}|wpr={wc_pr}|omono={oil_mono}|wmono={wc_mono}|wreg={wc_reg}|"
+            f"seeds={cfg.model.horizon_seeds}|ep={cfg.model.horizon_max_epochs}|"
+            f"w=({cfg.model.blend_gru_weight},{cfg.model.blend_tcn_weight},{cfg.model.blend_gbr_weight})"
+        )
+        sig_h = hashlib.sha256(f"{sig_base_h}|H={H}".encode("utf-8")).hexdigest()[:12]
         ckpt_path = cfg.paths.models_dir / f"step7b_ckpt_H{H}_{sig_h}.csv"
+        print(
+            f"  [Step 7B] H={H}d -> config={h_label} | fs={h_fs} | decoupled={decoupled} | "
+            f"oil={oil_pr}/mono={oil_mono} | wc={wc_pr}/mono={wc_mono}",
+            flush=True,
+        )
         if resume:
             hydrate_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
             if ckpt_path.exists():
                 cached_df = pd.read_csv(ckpt_path)
+                if "Config" not in cached_df.columns:
+                    cached_df.insert(
+                        list(cached_df.columns).index("Scope") + 1 if "Scope" in cached_df.columns else len(cached_df.columns),
+                        "Config",
+                        h_label,
+                    )
+                if "Feature_Set" not in cached_df.columns:
+                    cached_df.insert(
+                        list(cached_df.columns).index("Config") + 1,
+                        "Feature_Set",
+                        h_fs,
+                    )
                 rows.extend(cached_df.to_dict(orient="records"))
                 print(f"  [resume] Loaded Step 7B horizon H={H}d from {ckpt_path.name}", flush=True)
                 continue
 
+        use_v3_h = h_fs == "v3_crm_physics"
         ds_h = build_horizon_dataset(
             prod_all,
             field_wi_df,
             horizon_days=H,
-            feature_set=cfg.features.feature_set,
+            feature_set=h_fs,
             seq_len=cfg.features.seq_len,
             lag_tolerance_days=cfg.features.lag_tolerance_days,
             min_well_samples=cfg.features.min_well_samples,
             min_on_stream_hrs=cfg.features.min_on_stream_hrs,
             excluded_producers=cfg.features.excluded_producers,
-            inj_df=inj_df if cfg.features.feature_set == "v3_crm_physics" else None,
-            crmp_model=crmp_tr,
-            koval_model=koval_tr,
+            inj_df=inj_df if use_v3_h else None,
+            crmp_model=crmp_tr if use_v3_h else None,
+            koval_model=koval_tr if use_v3_h else None,
         )
         assert "15/9-F-5" not in ds_h.meta["well"].unique(), "15/9-F-5 leaked into horizon benchmark!"
 
@@ -2575,7 +2775,7 @@ def run_horizon_benchmark(
                         early_stop_patience=cfg.model.horizon_early_stop_patience,
                         lr_patience=cfg.model.horizon_lr_patience,
                         wc_physics_reg_weight=wc_reg if t_name == "wc" else 0.0,
-                        wc_physics_drop_tol=cfg.model.wc_physics_drop_tol,
+                        wc_physics_drop_tol=wc_drop_tol,
                         target_kind=t_name,
                     )
                     pr_t, _ = predict_torch_model(mh, xs_t[te_m], st_t[te_m], device)
@@ -2604,7 +2804,7 @@ def run_horizon_benchmark(
                     early_stop_patience=cfg.model.horizon_early_stop_patience,
                     lr_patience=cfg.model.horizon_lr_patience,
                     wc_physics_reg_weight=wc_reg,
-                    wc_physics_drop_tol=cfg.model.wc_physics_drop_tol,
+                    wc_physics_drop_tol=wc_drop_tol,
                     target_kind="joint",
                 )
                 pr_h, _ = predict_torch_model(mh, xs_h[te_m], st_h[te_m], device)
@@ -2654,7 +2854,7 @@ def run_horizon_benchmark(
                             early_stop_patience=cfg.model.horizon_early_stop_patience,
                             lr_patience=cfg.model.horizon_lr_patience,
                             wc_physics_reg_weight=wc_reg if t_name == "wc" else 0.0,
-                            wc_physics_drop_tol=cfg.model.wc_physics_drop_tol,
+                            wc_physics_drop_tol=wc_drop_tol,
                             target_kind=t_name,
                         )
                         pt_t, _ = predict_torch_model(mt, xs_t[te_m], st_t[te_m], device)
@@ -2678,7 +2878,7 @@ def run_horizon_benchmark(
                         early_stop_patience=cfg.model.horizon_early_stop_patience,
                         lr_patience=cfg.model.horizon_lr_patience,
                         wc_physics_reg_weight=wc_reg,
-                        wc_physics_drop_tol=cfg.model.wc_physics_drop_tol,
+                        wc_physics_drop_tol=wc_drop_tol,
                         target_kind="joint",
                     )
                     pt_h, _ = predict_torch_model(mt, xs_h[te_m], st_h[te_m], device)
@@ -2724,6 +2924,8 @@ def run_horizon_benchmark(
             row: Dict[str, Any] = {
                 "Horizon (days)": H,
                 "Scope": scope_name,
+                "Config": h_label,
+                "Feature_Set": h_fs,
                 "Test Rows": int(len(sub_df)),
                 "Oil Naive (%)": on_m,
                 "Oil Q-HistGBR (%)": og_m,

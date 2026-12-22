@@ -48,3 +48,5 @@ phase2_artifacts.zip
 # Phase 3A CV checkpoints & Colab export bundles
 models/phase3_cv_ckpt/
 phase3a_artifacts.zip
+phase2_artifacts/
+phase3a_artifacts/

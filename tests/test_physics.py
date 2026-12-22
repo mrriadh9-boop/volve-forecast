@@ -7,9 +7,14 @@ import pandas as pd
 import pytest
 import torch
 
-from volve.config import ModelConfig
+from volve.cli import _apply_selected_config
+from volve.config import ModelConfig, PipelineConfig, resolve_horizon_config
 from volve.data import build_field_water_injection, prepare_producer_daily
-from volve.evaluation import predict_bundle_quantiles
+from volve.evaluation import (
+    evaluate_h90_promotion_gate,
+    merge_step7b_horizons_df,
+    predict_bundle_quantiles,
+)
 from volve.features import (
     PreCutoffScaler,
     V3_CRM_SEQ_NAMES,
@@ -409,3 +414,128 @@ def test_crmp_parameter_export_and_connectivity_plot(tmp_path):
     fig_path = tmp_path / "crmp_connectivity.png"
     plot_crmp_connectivity(pdf, fig_path, show=False)
     assert fig_path.exists() and fig_path.stat().st_size > 10_000
+
+
+def test_horizon_routing_and_h90_pre_cutoff_promotion_gate():
+    """H=90 routing must obey the strict 4-metric pre-cutoff gate and preserve H=7/30 config."""
+    h90_pass = pd.DataFrame(
+        [
+            {
+                "variant": "crmp_koval_physics_h90",
+                "feature_set": "v3_crm_physics",
+                "oil_all_pct": 39.00,
+                "wc_all_pts": 10.35,
+                "oil_winkler": 3.50,
+                "wc_winkler": 1.10,
+            },
+            {
+                "variant": "joint_v1_baseline_h90",
+                "feature_set": "v1_baseline",
+                "decoupled_targets": False,
+                "oil_pruning_preset": "none",
+                "wc_pruning_preset": "none",
+                "oil_monotonic_quantiles": False,
+                "wc_monotonic_quantiles": False,
+                "oil_all_pct": 36.66,
+                "wc_all_pts": 10.88,
+                "oil_winkler": 2.94,
+                "wc_winkler": 0.83,
+            },
+            {
+                "variant": "joint_v3_crm_physics_h90",
+                "feature_set": "v3_crm_physics",
+                "decoupled_targets": False,
+                "oil_pruning_preset": "none",
+                "wc_pruning_preset": "none",
+                "oil_monotonic_quantiles": False,
+                "wc_monotonic_quantiles": False,
+                "wc_physics_reg_weight": 0.0,
+                "oil_all_pct": 32.62,
+                "wc_all_pts": 8.78,
+                "oil_winkler": 2.81,
+                "wc_winkler": 0.71,
+            },
+        ]
+    )
+    gate_ok = evaluate_h90_promotion_gate(h90_pass)
+    assert gate_ok["h90_promoted"] is True
+    assert gate_ok["h90_feature_set"] == "v3_crm_physics"
+    assert gate_ok["h90_decoupled_targets"] is False
+    assert gate_ok["h90_oil_pruning_preset"] == "none"
+    assert gate_ok["h90_wc_pruning_preset"] == "none"
+    assert gate_ok["h90_oil_monotonic_quantiles"] is False
+    assert gate_ok["h90_wc_monotonic_quantiles"] is False
+
+    # Single-metric regression (WC Winkler worse) must reject promotion
+    h90_fail = h90_pass.copy()
+    h90_fail.loc[h90_fail["variant"] == "joint_v3_crm_physics_h90", "wc_winkler"] = 0.90
+    gate_no = evaluate_h90_promotion_gate(h90_fail)
+    assert gate_no["h90_promoted"] is False
+
+    # Routing check through _apply_selected_config + resolve_horizon_config
+    sel = {
+        "model_label": "blend_gru50_tcn25_gbr25_asym_decoupled_v1",
+        "feature_set": "v1_baseline",
+        "decoupled_targets": True,
+        "oil_pruning_preset": "prune_moderate",
+        "wc_pruning_preset": "none",
+        "oil_monotonic_quantiles": True,
+        "wc_monotonic_quantiles": False,
+        **gate_ok,
+    }
+    cfg = PipelineConfig()
+    _apply_selected_config(cfg, sel)
+
+    for h in (7, 30):
+        hc = resolve_horizon_config(cfg, h)
+        assert hc["config_label"] == "asym_decoupled_v1"
+        assert hc["feature_set"] == "v1_baseline"
+        assert hc["decoupled_targets"] is True
+        assert hc["oil_pruning_preset"] == "prune_moderate"
+        assert hc["wc_pruning_preset"] == "none"
+        assert hc["oil_monotonic_quantiles"] is True
+        assert hc["wc_monotonic_quantiles"] is False
+        assert hc["routed"] is False
+
+    hc90 = resolve_horizon_config(cfg, 90)
+    assert hc90["config_label"] == "joint_v3_crm_physics"
+    assert hc90["feature_set"] == "v3_crm_physics"
+    assert hc90["decoupled_targets"] is False
+    assert hc90["oil_pruning_preset"] == "none"
+    assert hc90["wc_pruning_preset"] == "none"
+    assert hc90["oil_monotonic_quantiles"] is False
+    assert hc90["wc_monotonic_quantiles"] is False
+    assert hc90["routed"] is True
+
+    # Merge targeted H=90 rows cleanly without touching H=7 or H=30
+    existing = pd.DataFrame(
+        [
+            {"Horizon (days)": 7, "Scope": "Continuous", "Oil Blend (%)": 10.0},
+            {"Horizon (days)": 7, "Scope": "All 5 wells", "Oil Blend (%)": 13.8},
+            {"Horizon (days)": 30, "Scope": "Continuous", "Oil Blend (%)": 13.0},
+            {"Horizon (days)": 30, "Scope": "All 5 wells", "Oil Blend (%)": 18.0},
+            {"Horizon (days)": 90, "Scope": "Continuous", "Oil Blend (%)": 25.0},
+            {"Horizon (days)": 90, "Scope": "All 5 wells", "Oil Blend (%)": 30.0},
+        ]
+    )
+    new_h90 = pd.DataFrame(
+        [
+            {"Horizon (days)": 90, "Scope": "Continuous", "Config": "joint_v3_crm_physics", "Feature_Set": "v3_crm_physics", "Oil Blend (%)": 21.0},
+            {"Horizon (days)": 90, "Scope": "All 5 wells", "Config": "joint_v3_crm_physics", "Feature_Set": "v3_crm_physics", "Oil Blend (%)": 25.5},
+        ]
+    )
+    merged = merge_step7b_horizons_df(existing, new_h90, cfg)
+    assert list(merged["Horizon (days)"]) == [7, 7, 30, 30, 90, 90]
+    assert list(merged["Scope"]) == ["Continuous", "All 5 wells"] * 3
+    assert list(merged["Config"]) == [
+        "asym_decoupled_v1", "asym_decoupled_v1",
+        "asym_decoupled_v1", "asym_decoupled_v1",
+        "joint_v3_crm_physics", "joint_v3_crm_physics",
+    ]
+    assert list(merged["Feature_Set"]) == [
+        "v1_baseline", "v1_baseline",
+        "v1_baseline", "v1_baseline",
+        "v3_crm_physics", "v3_crm_physics",
+    ]
+    assert float(merged.loc[(merged["Horizon (days)"] == 90) & (merged["Scope"] == "All 5 wells"), "Oil Blend (%)"].iloc[0]) == 25.5
+    assert float(merged.loc[(merged["Horizon (days)"] == 30) & (merged["Scope"] == "All 5 wells"), "Oil Blend (%)"].iloc[0]) == 18.0
