@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
 import numpy as np
@@ -277,7 +277,7 @@ def plot_step7b_horizons(
 
     axes[1].plot(h_all["Horizon (days)"], h_all["WC Naive (pts)"], "o:", color="gray", linewidth=1.8, label="Naive (All 5)")
     axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-HistGBR (pts)"], "s-.", color="#7e22ce", linewidth=1.6, label="Q-HistGBR (All 5)")
-    axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-GRU (pts)"], "o-", color="#0d9488", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
+    axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-GRU (%)"] if "WC Q-GRU (%)" in h_all.columns else h_all["WC Q-GRU (pts)"], "o-", color="#0d9488", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
     if "WC Blend (pts)" in h_all.columns:
         axes[1].plot(h_all["Horizon (days)"], h_all["WC Blend (pts)"], "^-", color="#1d4ed8", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
     axes[1].plot(h_con["Horizon (days)"], h_con["WC Q-GRU (pts)"], "D--", color="#0284c7", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
@@ -289,6 +289,133 @@ def plot_step7b_horizons(
     axes[1].legend(loc="best", fontsize=8.5)
 
     plt.tight_layout()
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_step6_portfolio_cumulative_mc(
+    sim_bundle: Dict[str, Any],
+    oof_val_df: Optional[pd.DataFrame],
+    out_path: Path,
+    show: bool = False,
+    blind_val_df: Optional[pd.DataFrame] = None,
+) -> None:
+    """3-panel diagnostic figure for correlated portfolio cumulative oil P90 / P50 / P10."""
+    plt = _get_plt(show)
+    from matplotlib.gridspec import GridSpec
+
+    fig = plt.figure(figsize=(15.0, 9.5))
+    gs = GridSpec(2, 2, figure=fig, height_ratios=[1.15, 1.0], hspace=0.33, wspace=0.25)
+
+    # Top panel: cumulative portfolio trajectory
+    ax_top = fig.add_subplot(gs[0, :])
+    dates = sim_bundle["dates"]
+    ax_top.fill_between(
+        dates,
+        sim_bundle["cum_p90_mc"],
+        sim_bundle["cum_p10_mc"],
+        color="#2563eb",
+        alpha=0.22,
+        label=f"Correlated MC P90–P10 ({sim_bundle['p90_mc_total_ksm3']:.1f}–{sim_bundle['p10_mc_total_ksm3']:.1f} kSm³)",
+    )
+    ax_top.plot(dates, sim_bundle["cum_p50_mc"], color="#1d4ed8", linewidth=2.0, label=f"MC P50 ({sim_bundle['p50_mc_total_ksm3']:.1f} kSm³)")
+    ax_top.plot(dates, sim_bundle["cum_actual"], color="black", linewidth=2.0, label=f"Actual ({sim_bundle['actual_total_ksm3']:.1f} kSm³)")
+    ax_top.plot(
+        dates,
+        sim_bundle["cum_naive_p90"],
+        color="#6b7280",
+        linestyle="--",
+        linewidth=1.3,
+        label=f"Naive Daily Sum P90–P10 ({sim_bundle['naive_p90_total_ksm3']:.1f}–{sim_bundle['naive_p10_total_ksm3']:.1f} kSm³)",
+    )
+    ax_top.plot(dates, sim_bundle["cum_naive_p10"], color="#6b7280", linestyle="--", linewidth=1.3)
+    ax_top.set_title(
+        f"Portfolio Cumulative Active-Day Oil — Correlated Simulation ({sim_bundle['method']}) vs. Naive Daily Sum",
+        fontsize=12,
+        fontweight="bold",
+    )
+    ax_top.set_ylabel("Cumulative Field Oil (kSm³)")
+    ax_top.grid(alpha=0.25)
+    ax_top.legend(loc="upper left", fontsize=8.8)
+
+    # Bottom-left panel: final cumulative histogram
+    ax_hist = fig.add_subplot(gs[1, 0])
+    draws = sim_bundle["final_portfolio_draws"]
+    ax_hist.hist(draws, bins=38, color="#3b82f6", alpha=0.55, edgecolor="#1e3a8a", linewidth=0.4)
+    ax_hist.axvline(sim_bundle["p90_mc_total_ksm3"], color="#1d4ed8", linestyle="--", linewidth=1.6, label=f"P90_mc = {sim_bundle['p90_mc_total_ksm3']:.1f}")
+    ax_hist.axvline(sim_bundle["p50_mc_total_ksm3"], color="#1e40af", linestyle="-", linewidth=1.8, label=f"P50_mc = {sim_bundle['p50_mc_total_ksm3']:.1f}")
+    ax_hist.axvline(sim_bundle["p10_mc_total_ksm3"], color="#1d4ed8", linestyle="--", linewidth=1.6, label=f"P10_mc = {sim_bundle['p10_mc_total_ksm3']:.1f}")
+    ax_hist.axvline(sim_bundle["actual_total_ksm3"], color="black", linestyle="-", linewidth=2.2, label=f"Actual = {sim_bundle['actual_total_ksm3']:.1f}")
+    ax_hist.axvline(sim_bundle["naive_p90_total_ksm3"], color="#6b7280", linestyle=":", linewidth=1.4, label="Naive Sum P90/P10")
+    ax_hist.axvline(sim_bundle["naive_p10_total_ksm3"], color="#6b7280", linestyle=":", linewidth=1.4)
+    ax_hist.set_title("Final Portfolio Cumulative Distribution (kSm³)", fontsize=10.5, fontweight="bold")
+    ax_hist.set_xlabel("Total Active-Day Oil (kSm³)")
+    ax_hist.set_ylabel("Simulated Paths")
+    ax_hist.grid(alpha=0.25)
+    ax_hist.legend(loc="best", fontsize=7.8)
+
+    # Bottom-right panel: pre-cutoff OOF residual correlation heatmap
+    ax_hm = fig.add_subplot(gs[1, 1])
+    cm = sim_bundle["corr_model"]
+    corr = cm.corr_matrix
+    wells = [w.replace("15/9-", "") for w in cm.well_names]
+    im = ax_hm.imshow(corr, cmap="coolwarm", vmin=-1.0, vmax=1.0)
+    ax_hm.set_xticks(range(len(wells)))
+    ax_hm.set_xticklabels(wells, rotation=25, ha="right", fontsize=8.5)
+    ax_hm.set_yticks(range(len(wells)))
+    ax_hm.set_yticklabels(wells, fontsize=8.5)
+    for i in range(len(wells)):
+        for j in range(len(wells)):
+            if i == j:
+                phi = cm.phi_per_well[cm.well_names[i]]
+                if sim_bundle["method"] == "gaussian_ar1_bias" and cm.gamma_per_well:
+                    gam = cm.gamma_per_well.get(cm.well_names[i], cm.pooled_gamma)
+                    txt = f"φ={phi:.2f}\nγ={gam:.2f}"
+                else:
+                    txt = f"φ={phi:.2f}"
+                color = "white"
+            else:
+                txt = f"{corr[i, j]:+.2f}"
+                color = "black" if abs(corr[i, j]) < 0.6 else "white"
+            ax_hm.text(j, i, txt, ha="center", va="center", fontsize=7.6, color=color, fontweight="bold" if i == j else "normal")
+    fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Cross-Well Residual Corr")
+    title_extra = f", pooled γ={cm.pooled_gamma:.2f}" if sim_bundle["method"] == "gaussian_ar1_bias" else ""
+    ax_hm.set_title(
+        f"Pre-Cutoff OOF Residual Corr & AR(1) φ{title_extra}\n({cm.oof_min_date} .. {cm.oof_max_date}, N={cm.n_oof_rows})",
+        fontsize=9.8,
+        fontweight="bold",
+    )
+
+    lines: List[str] = []
+    if oof_val_df is not None and len(oof_val_df) > 0:
+        sub = oof_val_df[oof_val_df["Method"] == sim_bundle["method"]]
+        if len(sub) > 0:
+            lines.append("OOF Rolling 80% Cov (Pre-Cutoff):")
+            for _, row in sub.sort_values("Window (days)").iterrows():
+                lines.append(
+                    f"  {int(row['Window (days)'])}d (n={int(row['N Windows'])}): "
+                    f"MC {row['MC Cov 80 (%)']:.0f}% vs Naive {row['Naive Cov 80 (%)']:.0f}%"
+                )
+    if blind_val_df is not None and len(blind_val_df) > 0:
+        sub_b = blind_val_df[blind_val_df["Method"] == sim_bundle["method"]]
+        if len(sub_b) > 0:
+            lines.append("Blind-Test Rolling 80% Cov:")
+            for _, row in sub_b.sort_values("Window (days)").iterrows():
+                lines.append(
+                    f"  {int(row['Window (days)'])}d (n={int(row['N Windows'])}): "
+                    f"MC {row['MC Cov 80 (%)']:.0f}% vs Naive {row['Naive Cov 80 (%)']:.0f}%"
+                )
+    if lines:
+        fig.text(
+            0.52,
+            0.005,
+            "\n".join(lines),
+            fontsize=8.0,
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1"),
+        )
+
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()

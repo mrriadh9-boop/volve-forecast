@@ -6,7 +6,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volve.calibration import SM3_TO_BBL, apply_causal_cqr_aci, compute_cumulative_oil
+from volve.calibration import (
+    SM3_TO_BBL,
+    apply_causal_cqr_aci,
+    compute_cumulative_oil,
+    evaluate_blind_rolling_portfolio_mc,
+    fit_residual_correlation_model,
+    simulate_correlated_cumulative_oil,
+    validate_portfolio_mc_calibration,
+)
 
 
 def _make_synthetic_preds(start: str, n_days: int, well: str = "15/9-F-11", seed: int = 0) -> pd.DataFrame:
@@ -146,3 +154,169 @@ def test_cumulative_oil_rollup_and_units():
     assert np.isclose(tot["Actual (kbbl)"], tot["Actual (kSm3)"] * SM3_TO_BBL)
     assert np.isclose(tot["P50 (kSm3)"], wells["P50 (kSm3)"].sum())
     assert tot["Sum P90_cqr (kSm3)*"] <= tot["P50 (kSm3)"] <= tot["Sum P10_cqr (kSm3)*"]
+
+
+def _make_multiwell_mc_frames(seed: int = 123):
+    rng = np.random.default_rng(seed)
+    wells = ["15/9-F-11", "15/9-F-12", "15/9-F-14"]
+    oof_parts, te_parts = [], []
+    for wi, w in enumerate(wells):
+        oof_d = pd.date_range("2014-12-01", "2015-05-31", freq="D")
+        n_o = len(oof_d)
+        base = 1000.0 - 200.0 * wi
+        err = np.zeros(n_o)
+        for t in range(1, n_o):
+            err[t] = 0.55 * err[t - 1] + rng.normal(0.0, 0.08)
+        mid_o = np.full(n_o, base)
+        oof_parts.append(
+            pd.DataFrame(
+                {
+                    "well": w,
+                    "regime": "Continuous",
+                    "target_date": oof_d,
+                    "lag_date": oof_d - pd.Timedelta(days=30),
+                    "oil_actual": mid_o * np.exp(err),
+                    "oil_P90_cal": mid_o * np.exp(-0.22),
+                    "oil_P50_mid": mid_o,
+                    "oil_P10_cal": mid_o * np.exp(0.22),
+                    "wc_actual": 0.4,
+                    "wc_P90_cal": 0.35,
+                    "wc_P50_mid": 0.4,
+                    "wc_P10_cal": 0.45,
+                }
+            )
+        )
+        te_d = pd.date_range("2015-06-01", periods=150, freq="D")
+        n_t = len(te_d)
+        mid_t = np.full(n_t, base * 0.9)
+        te_parts.append(
+            pd.DataFrame(
+                {
+                    "well": w,
+                    "regime": "Continuous",
+                    "target_date": te_d,
+                    "lag_date": te_d - pd.Timedelta(days=30),
+                    "oil_actual": mid_t * np.exp(rng.normal(0.0, 0.09, size=n_t)),
+                    "oil_P90_cal": mid_t * np.exp(-0.22),
+                    "oil_P50_mid": mid_t,
+                    "oil_P10_cal": mid_t * np.exp(0.22),
+                }
+            )
+        )
+    return pd.concat(oof_parts, ignore_index=True), pd.concat(te_parts, ignore_index=True)
+
+
+@pytest.mark.parametrize("method", ["gaussian_ar1", "gaussian_ar1_bias", "moving_block"])
+def test_portfolio_mc_narrower_ordered_and_deterministic(method):
+    oof_df, te_df = _make_multiwell_mc_frames()
+    s1, b1 = simulate_correlated_cumulative_oil(te_df, oof_df, n_sims=400, seed=42, method=method, block_days=14)
+    s2, b2 = simulate_correlated_cumulative_oil(te_df, oof_df, n_sims=400, seed=42, method=method, block_days=14)
+
+    assert (s1["P90_mc (kSm3)"] <= s1["P50_mc (kSm3)"]).all()
+    assert (s1["P50_mc (kSm3)"] <= s1["P10_mc (kSm3)"]).all()
+    tot = s1.iloc[-1]
+    assert tot["MC_Width (kSm3)"] < tot["Naive_Width (kSm3)"]
+    assert tot["Width_Reduction (%)"] > 0.0
+
+    np.testing.assert_array_equal(s1["P90_mc (kSm3)"].to_numpy(), s2["P90_mc (kSm3)"].to_numpy())
+    np.testing.assert_array_equal(s1["P50_mc (kSm3)"].to_numpy(), s2["P50_mc (kSm3)"].to_numpy())
+    np.testing.assert_array_equal(s1["P10_mc (kSm3)"].to_numpy(), s2["P10_mc (kSm3)"].to_numpy())
+    np.testing.assert_array_equal(b1["final_portfolio_draws"], b2["final_portfolio_draws"])
+
+
+@pytest.mark.parametrize("method", ["gaussian_ar1", "gaussian_ar1_bias", "moving_block"])
+def test_portfolio_mc_no_lognormal_mean_inflation(method):
+    """Ensure Jensen centering keeps P50_mc within 3% of P50_daily_sum even under elevated skewed volatility."""
+    rng = np.random.default_rng(77)
+    wells = ["15/9-F-11", "15/9-F-12", "15/9-F-1 C"]
+    oof_parts, te_parts = [], []
+    for wi, w in enumerate(wells):
+        oof_d = pd.date_range("2014-09-01", "2015-05-31", freq="D")
+        base = 1000.0 - 250.0 * wi
+        sig_lo, sig_hi = (0.45, 0.55) if wi == 2 else (0.28, 0.35)
+        e = np.zeros(len(oof_d))
+        for t in range(1, len(oof_d)):
+            e[t] = 0.70 * e[t - 1] + rng.normal(0.0, 0.20)
+        oof_parts.append(
+            pd.DataFrame(
+                {
+                    "well": w,
+                    "regime": "Cyclic" if wi == 2 else "Continuous",
+                    "target_date": oof_d,
+                    "lag_date": oof_d - pd.Timedelta(days=30),
+                    "oil_actual": np.full(len(oof_d), base) * np.exp(e),
+                    "oil_P90_cal": np.full(len(oof_d), base * np.exp(-1.28155 * sig_lo)),
+                    "oil_P50_mid": np.full(len(oof_d), base),
+                    "oil_P10_cal": np.full(len(oof_d), base * np.exp(1.28155 * sig_hi)),
+                }
+            )
+        )
+        te_d = pd.date_range("2015-06-01", periods=360, freq="D")
+        te_parts.append(
+            pd.DataFrame(
+                {
+                    "well": w,
+                    "regime": "Cyclic" if wi == 2 else "Continuous",
+                    "target_date": te_d,
+                    "lag_date": te_d - pd.Timedelta(days=30),
+                    "oil_actual": np.full(len(te_d), base * 0.95),
+                    "oil_P90_cal": np.full(len(te_d), base * np.exp(-1.28155 * sig_lo)),
+                    "oil_P50_mid": np.full(len(te_d), base),
+                    "oil_P10_cal": np.full(len(te_d), base * np.exp(1.28155 * sig_hi)),
+                }
+            )
+        )
+    oof_df = pd.concat(oof_parts, ignore_index=True)
+    te_df = pd.concat(te_parts, ignore_index=True)
+    sum_df, _ = simulate_correlated_cumulative_oil(te_df, oof_df, n_sims=1500, seed=42, method=method, block_days=14)
+    rel_drift = (sum_df["P50_mc (kSm3)"] - sum_df["P50_daily_sum (kSm3)"]).abs() / sum_df["P50_daily_sum (kSm3)"]
+    assert (rel_drift < 0.03).all(), f"Lognormal mean inflation detected for {method}: {rel_drift.to_dict()}"
+
+
+def test_portfolio_mc_zero_post_cutoff_residual_leakage():
+    oof_df, te_df = _make_multiwell_mc_frames()
+
+    # Reject overlapping OOF dates
+    bad_oof = pd.concat([oof_df, te_df.iloc[:5]], ignore_index=True)
+    with pytest.raises(ValueError, match="Post-cutoff residual leakage"):
+        simulate_correlated_cumulative_oil(te_df, bad_oof, n_sims=100, seed=42)
+    with pytest.raises(ValueError, match="Post-cutoff residual leakage"):
+        evaluate_blind_rolling_portfolio_mc(te_df, bad_oof, n_sims=100, seed=42)
+
+    # Mutating post-cutoff actuals must NOT change fitted correlation/gamma model or MC quantiles
+    te_mut = te_df.copy()
+    te_mut["oil_actual"] = te_mut["oil_actual"] * 10.0 + 5000.0
+
+    cm1 = fit_residual_correlation_model(oof_df, cutoff_date="2015-06-01")
+    assert cm1.oof_max_date < "2015-06-01"
+    for method in ("gaussian_ar1", "gaussian_ar1_bias"):
+        s1, _ = simulate_correlated_cumulative_oil(te_df, oof_df, n_sims=300, seed=42, method=method)
+        s2, _ = simulate_correlated_cumulative_oil(te_mut, oof_df, n_sims=300, seed=42, method=method)
+        for col in ("P90_mc (kSm3)", "P50_mc (kSm3)", "P10_mc (kSm3)", "Phi_AR1", "Gamma_Bias"):
+            np.testing.assert_array_equal(s1[col].to_numpy(), s2[col].to_numpy())
+
+    blind_df = evaluate_blind_rolling_portfolio_mc(
+        te_df, oof_df, window_days=(30, 90), step_days=14, n_sims=150, seed=42
+    )
+    assert len(blind_df) == 6
+    assert set(blind_df["Method"].unique()) == {"gaussian_ar1", "gaussian_ar1_bias", "moving_block"}
+    assert blind_df["MC Cov 80 (%)"].between(0.0, 100.0).all()
+
+
+def test_portfolio_mc_rolling_oof_validation():
+    oof_df, _ = _make_multiwell_mc_frames()
+    val_df = validate_portfolio_mc_calibration(
+        oof_df,
+        window_days=(30, 90),
+        step_days=14,
+        n_sims=150,
+        seed=42,
+        methods=("gaussian_ar1", "gaussian_ar1_bias", "moving_block"),
+        block_days=14,
+    )
+    assert len(val_df) == 6
+    assert set(val_df["Window (days)"].unique()) == {30, 90}
+    assert set(val_df["Method"].unique()) == {"gaussian_ar1", "gaussian_ar1_bias", "moving_block"}
+    assert val_df["MC Cov 80 (%)"].between(0.0, 100.0).all()
+    assert (val_df["MC Mean Width (kSm3)"] > 0.0).all()
+    assert "Mean P50 Drift (%)" in val_df.columns

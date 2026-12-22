@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
 SM3_TO_BBL = 6.28981077
+Z_90 = 1.2815515655446004  # norm.ppf(0.90)
 
 
 def conformal_quantile(scores: np.ndarray, alpha_eff: float) -> float:
@@ -428,3 +430,704 @@ def compute_cumulative_oil(
         ]
     )
     return pd.concat([cum_df, tot_row], ignore_index=True)
+
+
+# ============================================================================
+# Workstream 2C — Correlated Portfolio Cumulative P90 / P50 / P10
+# ============================================================================
+
+
+def _project_psd_cov(mat: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """Symmetrize and project matrix to positive semi-definite cone."""
+    sym = 0.5 * (mat + mat.T)
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    eigvals = np.maximum(eigvals, eps)
+    proj = (eigvecs * eigvals) @ eigvecs.T
+    return 0.5 * (proj + proj.T)
+
+
+def _project_psd_corr(mat: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+    """Project a symmetric matrix to a valid strictly PSD correlation matrix (unit diagonal)."""
+    proj = _project_psd_cov(mat, eps=eps)
+    d = np.sqrt(np.maximum(np.diag(proj), 1e-12))
+    corr = proj / np.outer(d, d)
+    corr = 0.5 * (corr + corr.T)
+    np.fill_diagonal(corr, 1.0)
+    return corr
+
+
+def _extract_log_scales(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract (mid_log, sig_lo, sig_hi) from calibrated (preferred) or raw oil quantile bands."""
+    lo_col = "oil_P90_cal" if "oil_P90_cal" in df.columns else "oil_P90_low"
+    hi_col = "oil_P10_cal" if "oil_P10_cal" in df.columns else "oil_P10_high"
+    mid_log = np.log(df["oil_P50_mid"].clip(lower=1.0).to_numpy(dtype=np.float64))
+    lo_log = np.log(df[lo_col].clip(lower=1.0).to_numpy(dtype=np.float64))
+    hi_log = np.log(df[hi_col].clip(lower=1.0).to_numpy(dtype=np.float64))
+    sig_lo = np.maximum((mid_log - lo_log) / Z_90, 0.02)
+    sig_hi = np.maximum((hi_log - mid_log) / Z_90, 0.02)
+    return mid_log, sig_lo, sig_hi
+
+
+def _split_lognormal_log_shift(sig_lo: np.ndarray, sig_hi: np.ndarray) -> np.ndarray:
+    """Exact log(E[exp(sig_hi*Z*I(Z>=0) + sig_lo*Z*I(Z<0))]) for Z ~ N(0, 1).
+
+    Reduces to 0.5 * sigma^2 when sig_lo == sig_hi == sigma, eliminating upward Jensen drift
+    when summing daily lognormal forecasts across long multi-month horizons.
+    """
+    from scipy.stats import norm
+
+    sl = np.asarray(sig_lo, dtype=np.float64)
+    sh = np.asarray(sig_hi, dtype=np.float64)
+    mean_mult = np.exp(0.5 * sh * sh) * norm.cdf(sh) + np.exp(0.5 * sl * sl) * norm.cdf(-sl)
+    return np.log(np.maximum(mean_mult, 1e-12))
+
+
+@dataclass
+class ResidualCorrelationModel:
+    """Pre-cutoff OOF standardized residual autocorrelation & cross-well correlation model."""
+
+    well_names: List[str]
+    phi_per_well: Dict[str, float]
+    corr_matrix: np.ndarray
+    chol_init: np.ndarray
+    chol_innov: np.ndarray
+    z_panel_filled: np.ndarray
+    oof_min_date: str
+    oof_max_date: str
+    n_oof_rows: int
+    block_days: int = 14
+    gamma_per_well: Dict[str, float] = field(default_factory=dict)
+    pooled_gamma: float = 0.0
+
+
+def fit_residual_correlation_model(
+    oof_df: pd.DataFrame,
+    cutoff_date: Optional[str] = None,
+    shrinkage: float = 0.15,
+    min_pairs: int = 10,
+    block_days: int = 14,
+    seed: int = 42,
+    bias_block_days: int = 90,
+    max_gamma: float = 0.25,
+) -> ResidualCorrelationModel:
+    """Estimate shrunk per-well AR(1) phi and cross-well residual correlation strictly pre-cutoff."""
+    if len(oof_df) == 0:
+        raise ValueError("oof_df is empty; cannot fit residual correlation model.")
+    df = oof_df.copy()
+    df["target_date"] = pd.to_datetime(df["target_date"])
+    oof_min = df["target_date"].min()
+    oof_max = df["target_date"].max()
+    if cutoff_date is not None:
+        cutoff_ts = pd.Timestamp(cutoff_date)
+        if oof_max >= cutoff_ts:
+            raise ValueError(
+                f"Post-cutoff residual leakage detected: oof max target_date ({oof_max}) "
+                f">= cutoff ({cutoff_ts})."
+            )
+
+    mid_log, sig_lo, sig_hi = _extract_log_scales(df)
+    y_log = np.log(df["oil_actual"].clip(lower=1.0).to_numpy(dtype=np.float64))
+    diff = y_log - mid_log
+    z_vals = np.where(diff >= 0.0, diff / sig_hi, diff / sig_lo)
+    z_vals = np.clip(z_vals, -4.0, 4.0)
+    df["_z"] = z_vals
+
+    wells = sorted(df["well"].astype(str).unique().tolist())
+    n_wells = len(wells)
+    cal_idx = pd.date_range(oof_min, oof_max, freq="D")
+    panel = (
+        df.pivot_table(index="target_date", columns="well", values="_z", aggfunc="mean")
+        .reindex(index=cal_idx, columns=wells)
+    )
+    z_mat = panel.to_numpy(dtype=np.float64)
+
+    # Estimate raw lag-1 AR(1) autocorrelation per well with empirical-Bayes shrinkage
+    raw_phis: List[Optional[float]] = []
+    n_pair_list: List[int] = []
+    for wi in range(n_wells):
+        col = z_mat[:, wi]
+        ok = np.isfinite(col[:-1]) & np.isfinite(col[1:])
+        n_ok = int(ok.sum())
+        n_pair_list.append(n_ok)
+        if n_ok >= 5:
+            x0, x1 = col[:-1][ok], col[1:][ok]
+            s0, s1 = float(np.std(x0)), float(np.std(x1))
+            if s0 > 1e-6 and s1 > 1e-6:
+                r = float(np.corrcoef(x0, x1)[0, 1])
+                raw_phis.append(float(np.clip(r, 0.0, 0.95)) if np.isfinite(r) else None)
+            else:
+                raw_phis.append(None)
+        else:
+            raw_phis.append(None)
+
+    valid_phis = [p for p in raw_phis if p is not None]
+    pooled_phi = float(np.mean(valid_phis)) if valid_phis else 0.5
+    phi_vec = np.zeros(n_wells, dtype=np.float64)
+    for wi in range(n_wells):
+        n_ok = n_pair_list[wi]
+        p_raw = raw_phis[wi]
+        if p_raw is None:
+            phi_vec[wi] = pooled_phi
+        else:
+            wt = n_ok / (n_ok + 25.0)
+            phi_vec[wi] = float(np.clip(wt * p_raw + (1.0 - wt) * pooled_phi, 0.0, 0.95))
+
+    # Pairwise cross-well correlation matrix with shrinkage toward Identity
+    corr_raw = np.eye(n_wells, dtype=np.float64)
+    for i in range(n_wells):
+        for j in range(i + 1, n_wells):
+            ok = np.isfinite(z_mat[:, i]) & np.isfinite(z_mat[:, j])
+            if int(ok.sum()) >= min_pairs:
+                xi, xj = z_mat[ok, i], z_mat[ok, j]
+                if float(np.std(xi)) > 1e-6 and float(np.std(xj)) > 1e-6:
+                    r = float(np.corrcoef(xi, xj)[0, 1])
+                    if np.isfinite(r):
+                        corr_raw[i, j] = corr_raw[j, i] = float(np.clip(r, -0.95, 0.95))
+    corr_shrunk = (1.0 - shrinkage) * corr_raw + shrinkage * np.eye(n_wells, dtype=np.float64)
+    corr_mat = _project_psd_corr(corr_shrunk)
+
+    # Analytical stationary VAR(1) innovation covariance: Sigma_eta_ij = R_ij * (1 - phi_i * phi_j)
+    sigma_eta = corr_mat * (1.0 - np.outer(phi_vec, phi_vec))
+    sigma_eta = _project_psd_cov(sigma_eta, eps=1e-5)
+    chol_init = np.linalg.cholesky(corr_mat)
+    chol_innov = np.linalg.cholesky(sigma_eta)
+
+    # Build gap-filled standardized residual panel for moving-block bootstrap (purely pre-cutoff)
+    rng = np.random.default_rng(seed)
+    z_filled = z_mat.copy()
+    t_len = z_filled.shape[0]
+    if t_len > 0:
+        cur = rng.standard_normal(n_wells) @ chol_init.T
+        for t in range(t_len):
+            miss = ~np.isfinite(z_filled[t])
+            if t > 0:
+                eps = rng.standard_normal(n_wells) @ chol_innov.T
+                cur = phi_vec * cur + eps
+            if miss.any():
+                z_filled[t, miss] = cur[miss]
+            cur[~miss] = z_filled[t, ~miss]
+        # Center & rescale each well to unit variance so MBB matches calibrated CQR marginal scale
+        for wi in range(n_wells):
+            col = z_filled[:, wi]
+            mu = float(np.mean(col))
+            sd = float(np.std(col))
+            if sd > 1e-6:
+                z_filled[:, wi] = np.clip((col - mu) / sd, -4.0, 4.0)
+            else:
+                z_filled[:, wi] = 0.0
+
+    # Estimate strictly pre-cutoff multi-quarter persistent bias variance fraction (gamma)
+    # from non-overlapping `bias_block_days` blocks in OOF (excess block-mean variance over pure AR(1)).
+    df["_blk"] = ((df["target_date"] - oof_min).dt.days // max(int(bias_block_days), 30)).astype(int)
+    raw_gammas: Dict[str, float] = {}
+    block_counts: Dict[str, int] = {}
+    for wi, w in enumerate(wells):
+        gw = df[df["well"].astype(str) == w]
+        phi_w = float(phi_vec[wi])
+        b_means: List[float] = []
+        v_ar1s: List[float] = []
+        for _, gb in gw.groupby("_blk"):
+            if len(gb) < 15:
+                continue
+            b_means.append(float(gb["_z"].mean()))
+            days = (gb["target_date"] - gb["target_date"].min()).dt.days.to_numpy(dtype=np.float64)
+            v_ar1 = float(np.mean(phi_w ** np.abs(days[:, None] - days[None, :])))
+            v_ar1s.append(v_ar1)
+        if len(b_means) >= 2:
+            obs_v = float(np.mean(np.square(b_means)))
+            exp_v = float(np.mean(v_ar1s))
+            g_raw = (obs_v - exp_v) / max(1.0 - exp_v, 0.10)
+            raw_gammas[w] = float(np.clip(g_raw, 0.0, max_gamma))
+            block_counts[w] = len(b_means)
+
+    pooled_gamma = float(np.mean(list(raw_gammas.values()))) if raw_gammas else 0.0
+    gamma_per_well: Dict[str, float] = {}
+    for w in wells:
+        n_b = block_counts.get(w, 0)
+        wt_b = n_b / (n_b + 3.0) if n_b > 0 else 0.0
+        g_shrunk = wt_b * raw_gammas.get(w, pooled_gamma) + (1.0 - wt_b) * pooled_gamma
+        gamma_per_well[w] = float(np.clip(g_shrunk, 0.0, max_gamma))
+
+    return ResidualCorrelationModel(
+        well_names=wells,
+        phi_per_well={w: float(phi_vec[i]) for i, w in enumerate(wells)},
+        corr_matrix=corr_mat,
+        chol_init=chol_init,
+        chol_innov=chol_innov,
+        z_panel_filled=z_filled,
+        oof_min_date=oof_min.strftime("%Y-%m-%d"),
+        oof_max_date=oof_max.strftime("%Y-%m-%d"),
+        n_oof_rows=int(len(df)),
+        block_days=int(block_days),
+        gamma_per_well=gamma_per_well,
+        pooled_gamma=pooled_gamma,
+    )
+
+
+def _align_corr_model_to_wells(
+    corr_model: ResidualCorrelationModel,
+    target_wells: List[str],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract (phi_vec, chol_init, chol_innov, z_panel_aligned) for arbitrary target well list."""
+    n_t = len(target_wells)
+    if target_wells == corr_model.well_names:
+        phi_vec = np.array([corr_model.phi_per_well[w] for w in target_wells], dtype=np.float64)
+        return phi_vec, corr_model.chol_init, corr_model.chol_innov, corr_model.z_panel_filled
+
+    idx_map = {w: i for i, w in enumerate(corr_model.well_names)}
+    mean_phi = float(np.mean(list(corr_model.phi_per_well.values()))) if corr_model.phi_per_well else 0.5
+    phi_vec = np.array([corr_model.phi_per_well.get(w, mean_phi) for w in target_wells], dtype=np.float64)
+    corr_sub = np.eye(n_t, dtype=np.float64)
+    t_oof = corr_model.z_panel_filled.shape[0]
+    z_sub = np.zeros((t_oof, n_t), dtype=np.float64)
+    for i, wi in enumerate(target_wells):
+        if wi in idx_map:
+            z_sub[:, i] = corr_model.z_panel_filled[:, idx_map[wi]]
+            for j, wj in enumerate(target_wells):
+                if wj in idx_map:
+                    corr_sub[i, j] = corr_model.corr_matrix[idx_map[wi], idx_map[wj]]
+    corr_sub = _project_psd_corr(corr_sub)
+    sigma_eta = _project_psd_cov(corr_sub * (1.0 - np.outer(phi_vec, phi_vec)), eps=1e-5)
+    return phi_vec, np.linalg.cholesky(corr_sub), np.linalg.cholesky(sigma_eta), z_sub
+
+
+def simulate_correlated_cumulative_oil(
+    pred_df: pd.DataFrame,
+    oof_df: pd.DataFrame,
+    n_sims: int = 2000,
+    seed: int = 42,
+    method: str = "gaussian_ar1",
+    block_days: int = 14,
+    scale_factor: float = 1.0,
+    sm3_to_bbl: float = SM3_TO_BBL,
+    corr_model: Optional[ResidualCorrelationModel] = None,
+    allow_in_sample_validation: bool = False,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Simulate correlated multi-well cumulative oil distributions strictly from pre-cutoff OOF residuals.
+
+    Supports:
+      - `method="gaussian_ar1"`: Jensen-centered stationary cross-well VAR(1) Gaussian-copula log residuals
+      - `method="gaussian_ar1_bias"`: transient-centered VAR(1) + correlated well-level persistent bias factor
+        estimated strictly from pre-cutoff OOF 90-day blocks (captures multi-quarter drift without inflating P50)
+      - `method="moving_block"`: empirically centered joint multi-well circular moving-block bootstrap
+    """
+    if method not in {"gaussian_ar1", "gaussian_ar1_bias", "moving_block"}:
+        raise ValueError(
+            f"Unsupported MC method: {method!r}. Use 'gaussian_ar1', 'gaussian_ar1_bias', or 'moving_block'."
+        )
+
+    df = pred_df.copy()
+    df["target_date"] = pd.to_datetime(df["target_date"])
+    oof_dates = pd.to_datetime(oof_df["target_date"])
+    if not allow_in_sample_validation and oof_dates.max() >= df["target_date"].min():
+        raise ValueError(
+            f"Post-cutoff residual leakage detected: oof max target_date ({oof_dates.max()}) "
+            f">= pred min target_date ({df['target_date'].min()})."
+        )
+
+    if corr_model is None:
+        cutoff_str = None if allow_in_sample_validation else df["target_date"].min().strftime("%Y-%m-%d")
+        corr_model = fit_residual_correlation_model(
+            oof_df,
+            cutoff_date=cutoff_str,
+            block_days=block_days,
+            seed=seed,
+        )
+
+    wells = sorted(df["well"].astype(str).unique().tolist())
+    w_to_i = {w: i for i, w in enumerate(wells)}
+    n_w = len(wells)
+    phi_vec, chol_init, chol_innov, z_panel = _align_corr_model_to_wells(corr_model, wells)
+    r_sub = chol_init @ chol_init.T
+    if method == "gaussian_ar1_bias":
+        gam_vec = np.array(
+            [corr_model.gamma_per_well.get(w, corr_model.pooled_gamma) for w in wells],
+            dtype=np.float64,
+        )
+    else:
+        gam_vec = np.zeros(n_w, dtype=np.float64)
+
+    d_min = df["target_date"].min()
+    d_max = df["target_date"].max()
+    cal_dates = pd.date_range(d_min, d_max, freq="D")
+    t_len = len(cal_dates)
+
+    rng = np.random.default_rng(seed)
+    z_sim = np.empty((n_sims, t_len, n_w), dtype=np.float64)
+    b_sim: Optional[np.ndarray] = None
+    if method == "gaussian_ar1":
+        cur = rng.standard_normal((n_sims, n_w)) @ chol_init.T
+        z_sim[:, 0, :] = cur
+        for t in range(1, t_len):
+            eps = rng.standard_normal((n_sims, n_w)) @ chol_innov.T
+            cur = cur * phi_vec + eps
+            z_sim[:, t, :] = cur
+    elif method == "gaussian_ar1_bias":
+        phi_u = np.clip((phi_vec - gam_vec) / np.maximum(1.0 - gam_vec, 0.10), 0.0, 0.95)
+        sigma_eta_u = _project_psd_cov(r_sub * (1.0 - np.outer(phi_u, phi_u)), eps=1e-5)
+        chol_innov_u = np.linalg.cholesky(sigma_eta_u)
+        r_bias = _project_psd_corr(0.5 * r_sub + 0.5 * np.eye(n_w, dtype=np.float64))
+        chol_bias = np.linalg.cholesky(r_bias)
+        b_sim = np.clip(rng.standard_normal((n_sims, n_w)) @ chol_bias.T, -3.5, 3.5)
+        cur = rng.standard_normal((n_sims, n_w)) @ chol_init.T
+        z_sim[:, 0, :] = cur
+        for t in range(1, t_len):
+            eps = rng.standard_normal((n_sims, n_w)) @ chol_innov_u.T
+            cur = cur * phi_u + eps
+            z_sim[:, t, :] = cur
+    else:
+        t_oof = z_panel.shape[0]
+        if t_oof < 2:
+            z_sim[:] = rng.standard_normal((n_sims, t_len, n_w)) @ chol_init.T
+        else:
+            b_len = max(1, min(int(block_days), t_oof))
+            n_blocks = int(np.ceil(t_len / b_len))
+            for s in range(n_sims):
+                starts = rng.integers(0, t_oof, size=n_blocks)
+                pos = 0
+                for st in starts:
+                    take = min(b_len, t_len - pos)
+                    idx_b = (np.arange(take) + int(st)) % t_oof
+                    z_sim[s, pos : pos + take, :] = z_panel[idx_b]
+                    pos += take
+                    if pos >= t_len:
+                        break
+
+    z_sim = np.clip(z_sim, -4.0, 4.0)
+
+    mid_log, sig_lo, sig_hi = _extract_log_scales(df)
+    t_idx = (df["target_date"] - d_min).dt.days.to_numpy(dtype=np.int64)
+    w_idx = df["well"].astype(str).map(w_to_i).to_numpy(dtype=np.int64)
+
+    lo_col = "oil_P90_cal" if "oil_P90_cal" in df.columns else "oil_P90_low"
+    hi_col = "oil_P10_cal" if "oil_P10_cal" in df.columns else "oil_P10_high"
+
+    # Accumulate per-well total draws (n_sims, W) and daily portfolio sums (n_sims, T)
+    well_totals = np.zeros((n_sims, n_w), dtype=np.float64)
+    field_daily_sim = np.zeros((n_sims, t_len), dtype=np.float64)
+    for wi, w in enumerate(wells):
+        mask = w_idx == wi
+        if not mask.any():
+            continue
+        ti = t_idx[mask]
+        ml = mid_log[mask][None, :]
+        sl_1d = sig_lo[mask]
+        sh_1d = sig_hi[mask]
+        sl = sl_1d[None, :]
+        sh = sh_1d[None, :]
+        zw = z_sim[:, ti, wi]
+
+        if method == "gaussian_ar1":
+            sigma = np.where(zw >= 0.0, sh, sl)
+            shift = _split_lognormal_log_shift(scale_factor * sl_1d, scale_factor * sh_1d)[None, :]
+            log_y = np.clip(ml - shift + scale_factor * sigma * zw, ml - 3.5, ml + 2.5)
+        elif method == "gaussian_ar1_bias" and b_sim is not None:
+            su = float(np.sqrt(max(1.0 - gam_vec[wi], 0.0)))
+            sb = float(np.sqrt(max(gam_vec[wi], 0.0)))
+            bw = b_sim[:, wi : wi + 1]
+            sig_u = np.where(zw >= 0.0, su * sh, su * sl)
+            sig_b = np.where(bw >= 0.0, sb * sh, sb * sl)
+            # Center daily transient multiplier so E[exp(transient)] == 1.0, leaving persistent factor median=1.0
+            shift_u = _split_lognormal_log_shift(scale_factor * su * sl_1d, scale_factor * su * sh_1d)[None, :]
+            log_y = np.clip(ml - shift_u + scale_factor * (sig_u * zw + sig_b * bw), ml - 3.5, ml + 2.5)
+        else:
+            sigma = np.where(zw >= 0.0, sh, sl)
+            if z_panel.shape[0] >= 2:
+                z_col = np.clip(z_panel[:, wi], -4.0, 4.0)
+                sig_emp = np.where(z_col[:, None] >= 0.0, sh, sl)
+                shift_emp = np.log(np.maximum(np.mean(np.exp(scale_factor * sig_emp * z_col[:, None]), axis=0), 1e-12))[None, :]
+            else:
+                shift_emp = _split_lognormal_log_shift(scale_factor * sl_1d, scale_factor * sh_1d)[None, :]
+            log_y = np.clip(ml - shift_emp + scale_factor * sigma * zw, ml - 3.5, ml + 2.5)
+
+        y_ksm3 = np.exp(log_y) / 1e3
+        well_totals[:, wi] = y_ksm3.sum(axis=1)
+        np.add.at(field_daily_sim, (slice(None), ti), y_ksm3)
+
+    field_totals = field_daily_sim.sum(axis=1)
+    cum_field_sim = np.cumsum(field_daily_sim, axis=1)
+    cum_p90_mc = np.quantile(cum_field_sim, 0.10, axis=0)
+    cum_p50_mc = np.quantile(cum_field_sim, 0.50, axis=0)
+    cum_p10_mc = np.quantile(cum_field_sim, 0.90, axis=0)
+
+    # Daily actual and naive perfectly-correlated cumulative curves
+    daily_act = np.zeros(t_len, dtype=np.float64)
+    daily_nlo = np.zeros(t_len, dtype=np.float64)
+    daily_nhi = np.zeros(t_len, dtype=np.float64)
+    np.add.at(daily_act, t_idx, df["oil_actual"].to_numpy(dtype=np.float64) / 1e3)
+    np.add.at(daily_nlo, t_idx, df[lo_col].to_numpy(dtype=np.float64) / 1e3)
+    np.add.at(daily_nhi, t_idx, df[hi_col].to_numpy(dtype=np.float64) / 1e3)
+
+    order = (
+        df.groupby("well")["oil_actual"]
+        .mean()
+        .sort_values(ascending=False)
+        .index.tolist()
+    )
+    rows = []
+    for w in order:
+        g = df[df["well"] == w]
+        wi = w_to_i[str(w)]
+        reg = str(g["regime"].iloc[0]) if "regime" in g.columns else "Continuous"
+        act_k = float(g["oil_actual"].sum() / 1e3)
+        p50_sum_k = float(g["oil_P50_mid"].sum() / 1e3)
+        nlo_k = float(g[lo_col].sum() / 1e3)
+        nhi_k = float(g[hi_col].sum() / 1e3)
+        n_wid = nhi_k - nlo_k
+        draws = well_totals[:, wi]
+        p90_mc = float(np.quantile(draws, 0.10))
+        p50_mc = float(np.quantile(draws, 0.50))
+        p10_mc = float(np.quantile(draws, 0.90))
+        mc_wid = p10_mc - p90_mc
+        rows.append(
+            {
+                "Well": str(w),
+                "Regime": reg,
+                "Test Days": int(len(g)),
+                "Actual (kSm3)": act_k,
+                "Actual (kbbl)": act_k * sm3_to_bbl,
+                "P50_daily_sum (kSm3)": p50_sum_k,
+                "Sum_P90_cqr (kSm3)": nlo_k,
+                "Sum_P10_cqr (kSm3)": nhi_k,
+                "Naive_Width (kSm3)": n_wid,
+                "P90_mc (kSm3)": p90_mc,
+                "P50_mc (kSm3)": p50_mc,
+                "P10_mc (kSm3)": p10_mc,
+                "P90_mc (kbbl)": p90_mc * sm3_to_bbl,
+                "P50_mc (kbbl)": p50_mc * sm3_to_bbl,
+                "P10_mc (kbbl)": p10_mc * sm3_to_bbl,
+                "MC_Width (kSm3)": mc_wid,
+                "Width_Reduction (%)": (1.0 - mc_wid / max(n_wid, 1e-9)) * 100.0,
+                "Actual_In_MC_Band": bool(p90_mc <= act_k <= p10_mc),
+                "P50_Drift (%)": (p50_mc - p50_sum_k) / max(p50_sum_k, 1e-9) * 100.0,
+                "Method": method,
+                "Phi_AR1": float(phi_vec[wi]),
+                "Gamma_Bias": float(gam_vec[wi]),
+            }
+        )
+
+    tot_act = float(daily_act.sum())
+    tot_p50_sum = float(df["oil_P50_mid"].sum() / 1e3)
+    tot_nlo = float(daily_nlo.sum())
+    tot_nhi = float(daily_nhi.sum())
+    tot_n_wid = tot_nhi - tot_nlo
+    tot_p90_mc = float(np.quantile(field_totals, 0.10))
+    tot_p50_mc = float(np.quantile(field_totals, 0.50))
+    tot_p10_mc = float(np.quantile(field_totals, 0.90))
+    tot_mc_wid = tot_p10_mc - tot_p90_mc
+    tot_row = {
+        "Well": f"FIELD TOTAL ({len(order)} wells)",
+        "Regime": "All",
+        "Test Days": int(len(df)),
+        "Actual (kSm3)": tot_act,
+        "Actual (kbbl)": tot_act * sm3_to_bbl,
+        "P50_daily_sum (kSm3)": tot_p50_sum,
+        "Sum_P90_cqr (kSm3)": tot_nlo,
+        "Sum_P10_cqr (kSm3)": tot_nhi,
+        "Naive_Width (kSm3)": tot_n_wid,
+        "P90_mc (kSm3)": tot_p90_mc,
+        "P50_mc (kSm3)": tot_p50_mc,
+        "P10_mc (kSm3)": tot_p10_mc,
+        "P90_mc (kbbl)": tot_p90_mc * sm3_to_bbl,
+        "P50_mc (kbbl)": tot_p50_mc * sm3_to_bbl,
+        "P10_mc (kbbl)": tot_p10_mc * sm3_to_bbl,
+        "MC_Width (kSm3)": tot_mc_wid,
+        "Width_Reduction (%)": (1.0 - tot_mc_wid / max(tot_n_wid, 1e-9)) * 100.0,
+        "Actual_In_MC_Band": bool(tot_p90_mc <= tot_act <= tot_p10_mc),
+        "P50_Drift (%)": (tot_p50_mc - tot_p50_sum) / max(tot_p50_sum, 1e-9) * 100.0,
+        "Method": method,
+        "Phi_AR1": float(np.mean(phi_vec)),
+        "Gamma_Bias": float(np.mean(gam_vec)),
+    }
+    summary_df = pd.concat([pd.DataFrame(rows), pd.DataFrame([tot_row])], ignore_index=True)
+
+    sim_bundle: Dict[str, Any] = {
+        "dates": cal_dates,
+        "cum_actual": np.cumsum(daily_act),
+        "cum_p90_mc": cum_p90_mc,
+        "cum_p50_mc": cum_p50_mc,
+        "cum_p10_mc": cum_p10_mc,
+        "cum_naive_p90": np.cumsum(daily_nlo),
+        "cum_naive_p10": np.cumsum(daily_nhi),
+        "final_portfolio_draws": field_totals,
+        "actual_total_ksm3": tot_act,
+        "p90_mc_total_ksm3": tot_p90_mc,
+        "p50_mc_total_ksm3": tot_p50_mc,
+        "p10_mc_total_ksm3": tot_p10_mc,
+        "naive_p90_total_ksm3": tot_nlo,
+        "naive_p10_total_ksm3": tot_nhi,
+        "method": method,
+        "corr_model": corr_model,
+    }
+    return summary_df, sim_bundle
+
+
+def validate_portfolio_mc_calibration(
+    oof_df: pd.DataFrame,
+    window_days: Sequence[int] = (30, 90),
+    step_days: int = 7,
+    n_sims: int = 500,
+    seed: int = 42,
+    methods: Sequence[str] = ("gaussian_ar1", "gaussian_ar1_bias", "moving_block"),
+    block_days: int = 14,
+    alpha: float = 0.20,
+) -> pd.DataFrame:
+    """Validate empirical 80% coverage of correlated portfolio MC on pre-cutoff rolling cumulative windows."""
+    df = oof_df.copy()
+    df["target_date"] = pd.to_datetime(df["target_date"])
+    d_min = df["target_date"].min()
+    d_max = df["target_date"].max()
+
+    rows = []
+    for method in methods:
+        for w_days in window_days:
+            w_end_max = d_max - pd.Timedelta(days=int(w_days) - 1)
+            if w_end_max < d_min:
+                continue
+            starts = pd.date_range(d_min, w_end_max, freq=f"{int(step_days)}D")
+            mc_covs, mc_widths, mc_wks, mc_drifts = [], [], [], []
+            nai_covs, nai_widths = [], []
+            for wi, st in enumerate(starts):
+                en = st + pd.Timedelta(days=int(w_days) - 1)
+                win_mask = (df["target_date"] >= st) & (df["target_date"] <= en)
+                win_df = df.loc[win_mask]
+                if len(win_df) < 15:
+                    continue
+                lwo_df = df.loc[~win_mask]
+                fit_src = lwo_df if len(lwo_df) >= 40 else df
+                cm = fit_residual_correlation_model(
+                    fit_src,
+                    block_days=block_days,
+                    seed=seed + wi,
+                )
+                sum_df, _ = simulate_correlated_cumulative_oil(
+                    win_df,
+                    fit_src,
+                    n_sims=n_sims,
+                    seed=seed + wi,
+                    method=method,
+                    block_days=block_days,
+                    corr_model=cm,
+                    allow_in_sample_validation=True,
+                )
+                tot = sum_df.iloc[-1]
+                act = float(tot["Actual (kSm3)"])
+                p90 = float(tot["P90_mc (kSm3)"])
+                p10 = float(tot["P10_mc (kSm3)"])
+                nlo = float(tot["Sum_P90_cqr (kSm3)"])
+                nhi = float(tot["Sum_P10_cqr (kSm3)"])
+
+                mc_covs.append(1.0 if p90 <= act <= p10 else 0.0)
+                mc_widths.append(p10 - p90)
+                mc_drifts.append(float(tot["P50_Drift (%)"]))
+                below = max(p90 - act, 0.0)
+                above = max(act - p10, 0.0)
+                mc_wks.append((p10 - p90) + (2.0 / alpha) * (below + above))
+                nai_covs.append(1.0 if nlo <= act <= nhi else 0.0)
+                nai_widths.append(nhi - nlo)
+
+            if not mc_covs:
+                continue
+            rows.append(
+                {
+                    "Method": method,
+                    "Window (days)": int(w_days),
+                    "N Windows": int(len(mc_covs)),
+                    "MC Cov 80 (%)": float(np.mean(mc_covs) * 100.0),
+                    "MC Mean Width (kSm3)": float(np.mean(mc_widths)),
+                    "MC Winkler (kSm3)": float(np.mean(mc_wks)),
+                    "Mean P50 Drift (%)": float(np.mean(mc_drifts)),
+                    "Naive Cov 80 (%)": float(np.mean(nai_covs) * 100.0),
+                    "Naive Mean Width (kSm3)": float(np.mean(nai_widths)),
+                    "Target Cov (%)": (1.0 - alpha) * 100.0,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def evaluate_blind_rolling_portfolio_mc(
+    pred_df: pd.DataFrame,
+    oof_df: pd.DataFrame,
+    window_days: Sequence[int] = (30, 90),
+    step_days: int = 7,
+    n_sims: int = 500,
+    seed: int = 42,
+    methods: Sequence[str] = ("gaussian_ar1", "gaussian_ar1_bias", "moving_block"),
+    block_days: int = 14,
+    alpha: float = 0.20,
+) -> pd.DataFrame:
+    """Evaluate pre-cutoff-fitted Portfolio MC strictly out-of-sample on blind-test rolling windows."""
+    te_df = pred_df.copy()
+    te_df["target_date"] = pd.to_datetime(te_df["target_date"])
+    oof_dates = pd.to_datetime(oof_df["target_date"])
+    if oof_dates.max() >= te_df["target_date"].min():
+        raise ValueError(
+            f"Post-cutoff residual leakage detected: oof max target_date ({oof_dates.max()}) "
+            f">= blind-test min target_date ({te_df['target_date'].min()})."
+        )
+
+    cutoff_str = te_df["target_date"].min().strftime("%Y-%m-%d")
+    cm = fit_residual_correlation_model(
+        oof_df,
+        cutoff_date=cutoff_str,
+        block_days=block_days,
+        seed=seed,
+    )
+    d_min = te_df["target_date"].min()
+    d_max = te_df["target_date"].max()
+
+    rows = []
+    for method in methods:
+        for w_days in window_days:
+            w_end_max = d_max - pd.Timedelta(days=int(w_days) - 1)
+            if w_end_max < d_min:
+                continue
+            starts = pd.date_range(d_min, w_end_max, freq=f"{int(step_days)}D")
+            mc_covs, mc_widths, mc_wks, mc_drifts = [], [], [], []
+            nai_covs, nai_widths = [], []
+            for wi, st in enumerate(starts):
+                en = st + pd.Timedelta(days=int(w_days) - 1)
+                win_df = te_df.loc[(te_df["target_date"] >= st) & (te_df["target_date"] <= en)]
+                if len(win_df) < 15:
+                    continue
+                sum_df, _ = simulate_correlated_cumulative_oil(
+                    win_df,
+                    oof_df,
+                    n_sims=n_sims,
+                    seed=seed + wi,
+                    method=method,
+                    block_days=block_days,
+                    corr_model=cm,
+                )
+                tot = sum_df.iloc[-1]
+                act = float(tot["Actual (kSm3)"])
+                p90 = float(tot["P90_mc (kSm3)"])
+                p10 = float(tot["P10_mc (kSm3)"])
+                nlo = float(tot["Sum_P90_cqr (kSm3)"])
+                nhi = float(tot["Sum_P10_cqr (kSm3)"])
+                mc_covs.append(1.0 if p90 <= act <= p10 else 0.0)
+                mc_widths.append(p10 - p90)
+                mc_drifts.append(float(tot["P50_Drift (%)"]))
+                below = max(p90 - act, 0.0)
+                above = max(act - p10, 0.0)
+                mc_wks.append((p10 - p90) + (2.0 / alpha) * (below + above))
+                nai_covs.append(1.0 if nlo <= act <= nhi else 0.0)
+                nai_widths.append(nhi - nlo)
+
+            if not mc_covs:
+                continue
+            rows.append(
+                {
+                    "Method": method,
+                    "Window (days)": int(w_days),
+                    "N Windows": int(len(mc_covs)),
+                    "MC Cov 80 (%)": float(np.mean(mc_covs) * 100.0),
+                    "MC Mean Width (kSm3)": float(np.mean(mc_widths)),
+                    "MC Winkler (kSm3)": float(np.mean(mc_wks)),
+                    "Mean P50 Drift (%)": float(np.mean(mc_drifts)),
+                    "Naive Cov 80 (%)": float(np.mean(nai_covs) * 100.0),
+                    "Naive Mean Width (kSm3)": float(np.mean(nai_widths)),
+                    "Target Cov (%)": (1.0 - alpha) * 100.0,
+                }
+            )
+    return pd.DataFrame(rows)

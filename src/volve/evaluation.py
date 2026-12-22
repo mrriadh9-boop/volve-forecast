@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import joblib
 import numpy as np
 import pandas as pd
 import torch
@@ -17,8 +22,10 @@ from volve.features import (
     HorizonDataset,
     PreCutoffScaler,
     build_horizon_dataset,
+    build_target_feature_slices,
     invert_predictions,
     make_targets,
+    slice_features_for_target,
 )
 from volve.models import (
     MultiWellGRU,
@@ -27,10 +34,145 @@ from volve.models import (
     QuantileMultiWellGRU,
     QuantileMultiWellTCN,
     RollingCausalDCABaseline,
+    SingleTargetQuantileGRU,
+    SingleTargetQuantileTCN,
     blend_quantile_predictions,
     predict_torch_model,
+    save_torch_checkpoint,
     train_torch_model,
 )
+from volve.uptime import build_calendar_uptime_dataset, run_uptime_pre_cutoff_cv
+
+
+def atomic_write_json(obj: Any, path: Path | str) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2)
+    os.replace(tmp, p)
+
+
+def atomic_save_csv(df: pd.DataFrame, path: Path | str) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, p)
+
+
+def atomic_save_joblib(obj: Any, path: Path | str) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
+    joblib.dump(obj, tmp)
+    os.replace(tmp, p)
+
+
+def atomic_save_torch_checkpoint(
+    model: nn.Module,
+    path: Path | str,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
+    save_torch_checkpoint(model, tmp, metadata=metadata)
+    os.replace(tmp, p)
+
+
+def sync_artifact(local_path: Path, base_dir: Path, sync_dir: Optional[Path]) -> None:
+    """Mirror a local artifact atomically to `sync_dir` preserving relative path."""
+    if sync_dir is None or not local_path.exists():
+        return
+    try:
+        rel = local_path.resolve().relative_to(base_dir.resolve())
+    except ValueError:
+        rel = Path(local_path.name)
+    dst = Path(sync_dir) / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + f".tmp.{os.getpid()}")
+    shutil.copy2(local_path, tmp)
+    os.replace(tmp, dst)
+
+
+def hydrate_artifact(local_path: Path, base_dir: Path, sync_dir: Optional[Path]) -> bool:
+    """Restore a missing local checkpoint from `sync_dir` if available."""
+    if local_path.exists() or sync_dir is None:
+        return False
+    try:
+        rel = local_path.resolve().relative_to(base_dir.resolve())
+    except ValueError:
+        rel = Path(local_path.name)
+    src = Path(sync_dir) / rel
+    if not src.exists():
+        return False
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = local_path.with_suffix(local_path.suffix + f".tmp.{os.getpid()}")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, local_path)
+    return True
+
+
+def predict_bundle_quantiles(
+    artifacts: Dict[str, Any],
+    X_seq: np.ndarray,
+    static_all: np.ndarray,
+    X_tab: pd.DataFrame,
+    seq_names: List[str],
+    static_names: List[str],
+    n_wells_oh: int,
+    blend_weights: Tuple[float, float, float],
+    device: torch.device,
+    decoupled_targets: bool = False,
+    pruning_preset: str = "none",
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
+    """Unified inference for both joint (v0.2.0) and decoupled+pruned (v0.3.0) model bundles.
+
+    Returns `(final_raw, gru_ens_raw, tcn_ens_raw_or_None, gbr_raw)`, each `(N, 2, Q)`.
+    """
+    wg, wt, wb = blend_weights
+    if decoupled_targets:
+        slices = build_target_feature_slices(
+            seq_names, static_names, n_wells_oh=n_wells_oh, tab_cols=list(X_tab.columns), pruning_preset=pruning_preset
+        )
+        xs_o, st_o, _ = slice_features_for_target(X_seq, static_all, X_tab, slices["oil"])
+        xs_w, st_w, _ = slice_features_for_target(X_seq, static_all, X_tab, slices["wc"])
+
+        gru_o_list = [predict_torch_model(m, xs_o, st_o, device)[0] for m in artifacts["gru_oil_models"]]
+        gru_w_list = [predict_torch_model(m, xs_w, st_w, device)[0] for m in artifacts["gru_wc_models"]]
+        gru_o = np.sort(np.mean(gru_o_list, axis=0), axis=-1)
+        gru_w = np.sort(np.mean(gru_w_list, axis=0), axis=-1)
+        gru_ens = np.stack([gru_o, gru_w], axis=1)
+
+        tcn_ens: Optional[np.ndarray] = None
+        if wt > 0.0 and artifacts.get("tcn_oil_models") and artifacts.get("tcn_wc_models"):
+            tcn_o_list = [predict_torch_model(m, xs_o, st_o, device)[0] for m in artifacts["tcn_oil_models"]]
+            tcn_w_list = [predict_torch_model(m, xs_w, st_w, device)[0] for m in artifacts["tcn_wc_models"]]
+            tcn_o = np.sort(np.mean(tcn_o_list, axis=0), axis=-1)
+            tcn_w = np.sort(np.mean(tcn_w_list, axis=0), axis=-1)
+            tcn_ens = np.stack([tcn_o, tcn_w], axis=1)
+    else:
+        gru_ens = np.sort(
+            np.mean([predict_torch_model(m, X_seq, static_all, device)[0] for m in artifacts["gru_models"]], axis=0),
+            axis=-1,
+        )
+        tcn_ens = None
+        if wt > 0.0 and artifacts.get("tcn_models"):
+            tcn_ens = np.sort(
+                np.mean([predict_torch_model(m, X_seq, static_all, device)[0] for m in artifacts["tcn_models"]], axis=0),
+                axis=-1,
+            )
+
+    gbr_raw = artifacts["gbr_model"].predict(X_tab)
+
+    if wt > 0.0 and tcn_ens is not None:
+        final_raw = blend_quantile_predictions([gru_ens, tcn_ens, gbr_raw], [wg, wt, wb])
+    elif wb > 0.0:
+        final_raw = blend_quantile_predictions([gru_ens, gbr_raw], [wg, wb])
+    else:
+        final_raw = gru_ens
+    return final_raw, gru_ens, tcn_ens, gbr_raw
 
 
 def winkler_interval_score(
@@ -1061,6 +1203,12 @@ def run_blend_permutation_importance(
     device: torch.device,
     n_repeats: int = 5,
     seed: int = 42,
+    decoupled_targets: bool = False,
+    pruning_preset: str = "none",
+    gru_oil_models: Optional[Sequence[nn.Module]] = None,
+    gru_wc_models: Optional[Sequence[nn.Module]] = None,
+    tcn_oil_models: Optional[Sequence[nn.Module]] = None,
+    tcn_wc_models: Optional[Sequence[nn.Module]] = None,
 ) -> pd.DataFrame:
     """Step 7A (Blend): Within-well grouped permutation importance on the full CV-selected blend."""
     wg, wt, wb = blend_weights
@@ -1079,21 +1227,46 @@ def run_blend_permutation_importance(
         tab_names=list(X_tab_te.columns),
     )
 
+    bundle = {
+        "gru_models": gru_models,
+        "tcn_models": tcn_models,
+        "gru_oil_models": gru_oil_models or [],
+        "gru_wc_models": gru_wc_models or [],
+        "tcn_oil_models": tcn_oil_models or [],
+        "tcn_wc_models": tcn_wc_models or [],
+        "gbr_model": gbr_model,
+    }
+
     def _eval_blend(xs: np.ndarray, st: np.ndarray, xt: pd.DataFrame) -> Tuple[float, float]:
-        preds_list: List[np.ndarray] = []
-        weights_use: List[float] = []
-        if wg > 0.0 and gru_models:
-            gru_ens = np.sort(np.mean([predict_torch_model(m, xs, st, device)[0] for m in gru_models], axis=0), axis=-1)
-            preds_list.append(gru_ens)
-            weights_use.append(wg)
-        if wt > 0.0 and tcn_models:
-            tcn_ens = np.sort(np.mean([predict_torch_model(m, xs, st, device)[0] for m in tcn_models], axis=0), axis=-1)
-            preds_list.append(tcn_ens)
-            weights_use.append(wt)
-        if wb > 0.0 and gbr_model is not None:
-            preds_list.append(gbr_model.predict(xt))
-            weights_use.append(wb)
-        blended = blend_quantile_predictions(preds_list, weights_use)
+        if decoupled_targets:
+            blended, _, _, _ = predict_bundle_quantiles(
+                bundle,
+                xs,
+                st,
+                xt,
+                dataset.seq_feature_names,
+                dataset.static_feature_names,
+                len(scaler.well_names),
+                blend_weights,
+                device,
+                decoupled_targets=True,
+                pruning_preset=pruning_preset,
+            )
+        else:
+            preds_list: List[np.ndarray] = []
+            weights_use: List[float] = []
+            if wg > 0.0 and gru_models:
+                gru_ens = np.sort(np.mean([predict_torch_model(m, xs, st, device)[0] for m in gru_models], axis=0), axis=-1)
+                preds_list.append(gru_ens)
+                weights_use.append(wg)
+            if wt > 0.0 and tcn_models:
+                tcn_ens = np.sort(np.mean([predict_torch_model(m, xs, st, device)[0] for m in tcn_models], axis=0), axis=-1)
+                preds_list.append(tcn_ens)
+                weights_use.append(wt)
+            if wb > 0.0 and gbr_model is not None:
+                preds_list.append(gbr_model.predict(xt))
+                weights_use.append(wb)
+            blended = blend_quantile_predictions(preds_list, weights_use)
         oil_q, wc_q = invert_predictions(blended, meta_te, target_mode=target_mode)
         p_oil = oil_q[:, 1]
         p_wc = wc_q[:, 1]
@@ -1154,12 +1327,17 @@ def run_permutation_importance(
     device: torch.device,
     n_repeats: int = 5,
     seed: int = 42,
+    decoupled_targets: bool = False,
+    pruning_preset: str = "none",
+    gru_oil_models: Optional[Sequence[nn.Module]] = None,
+    gru_wc_models: Optional[Sequence[nn.Module]] = None,
 ) -> pd.DataFrame:
     """Step 7A: Within-well grouped permutation importance on the flagship P50 ensemble."""
     X_seq_all, static_all, _, _ = scaler.transform(dataset)
     meta_te = dataset.meta.loc[te_mask].copy().reset_index(drop=True)
     X_seq_te = X_seq_all[te_mask].copy()
     static_te = static_all[te_mask].copy()
+    X_tab_te = dataset.X_tab.loc[te_mask].copy().reset_index(drop=True)
     wells_te = meta_te["well"].to_numpy()
     well_indices = {w: np.where(wells_te == w)[0] for w in meta_te["well"].unique()}
 
@@ -1170,8 +1348,22 @@ def run_permutation_importance(
     )
 
     def _eval_ensemble(xs: np.ndarray, st: np.ndarray) -> Tuple[float, float]:
-        raw_preds = [predict_torch_model(m, xs, st, device)[0] for m in models]
-        ens = np.sort(np.mean(raw_preds, axis=0), axis=-1)
+        if decoupled_targets and gru_oil_models and gru_wc_models:
+            slices = build_target_feature_slices(
+                dataset.seq_feature_names,
+                dataset.static_feature_names,
+                len(scaler.well_names),
+                list(X_tab_te.columns),
+                pruning_preset=pruning_preset,
+            )
+            xs_o, st_o, _ = slice_features_for_target(xs, st, X_tab_te, slices["oil"])
+            xs_w, st_w, _ = slice_features_for_target(xs, st, X_tab_te, slices["wc"])
+            eo = np.sort(np.mean([predict_torch_model(m, xs_o, st_o, device)[0] for m in gru_oil_models], axis=0), axis=-1)
+            ew = np.sort(np.mean([predict_torch_model(m, xs_w, st_w, device)[0] for m in gru_wc_models], axis=0), axis=-1)
+            ens = np.stack([eo, ew], axis=1)
+        else:
+            raw_preds = [predict_torch_model(m, xs, st, device)[0] for m in models]
+            ens = np.sort(np.mean(raw_preds, axis=0), axis=-1)
         oil_q, wc_q = invert_predictions(ens, meta_te, target_mode=target_mode)
         p_oil = oil_q[:, 1]
         p_wc = wc_q[:, 1]
@@ -1219,16 +1411,519 @@ def run_permutation_importance(
     return pd.DataFrame(rows).sort_values("Delta Oil Err (%)", ascending=False).reset_index(drop=True)
 
 
+def _run_cv_neural_variant(
+    dataset: HorizonDataset,
+    folds: List[Dict[str, Any]],
+    cfg: PipelineConfig,
+    device: torch.device,
+    target_mode: str,
+    model_type: str,
+    seeds: Sequence[int] = (42, 43, 44),
+    decoupled_targets: bool = False,
+    pruning_preset: str = "none",
+    monotonic_quantiles: bool = False,
+    max_epochs: int = 45,
+    early_stop_patience: int = 10,
+    lr_patience: int = 4,
+) -> List[Dict[str, Any]]:
+    """Run CV for joint or decoupled/pruned/monotonic GRU, TCN, or GBR model families."""
+    Y_all = make_targets(dataset.meta, target_mode=target_mode)
+    results = []
+    for f in folds:
+        scaler = PreCutoffScaler().fit(
+            dataset,
+            fit_mask=f["inner_tr"] if model_type != "gbr" else f["outer_tr"],
+            regime_mask=f["outer_tr"],
+            cutoff_date=f["val_start"],
+            shutin_threshold=cfg.features.regime_shutin_threshold,
+        )
+        X_seq, static_all, w_all, regimes = scaler.transform(dataset)
+        meta_va = dataset.meta.loc[f["val_m"]].reset_index(drop=True)
+        reg_va = regimes.loc[f["val_m"]].reset_index(drop=True)
+        slices = build_target_feature_slices(
+            dataset.seq_feature_names,
+            dataset.static_feature_names,
+            n_wells_oh=len(scaler.well_names),
+            tab_cols=list(dataset.X_tab.columns),
+            pruning_preset=pruning_preset if decoupled_targets else "none",
+        )
+
+        if model_type == "gbr":
+            gbr = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=42)
+            gbr.fit(
+                dataset.X_tab.loc[f["outer_tr"]],
+                Y_all[f["outer_tr"]],
+                sample_weight=w_all[f["outer_tr"]],
+                oil_feature_cols=slices["oil"].tab_cols if decoupled_targets else None,
+                wc_feature_cols=slices["wc"].tab_cols if decoupled_targets else None,
+            )
+            pred_q = gbr.predict(dataset.X_tab.loc[f["val_m"]])
+        elif model_type in {"gru", "tcn"} and not decoupled_targets:
+            seed_preds = []
+            for sd in seeds:
+                if model_type == "gru":
+                    m: nn.Module = QuantileMultiWellGRU(
+                        X_seq.shape[2],
+                        static_all.shape[1],
+                        hidden=cfg.model.hidden_size,
+                        num_layers=cfg.model.num_layers,
+                        n_q=len(cfg.model.quantiles),
+                        gru_dropout=cfg.model.gru_dropout,
+                        head_dropout=cfg.model.head_dropout,
+                    )
+                else:
+                    m = QuantileMultiWellTCN(
+                        X_seq.shape[2],
+                        static_all.shape[1],
+                        hidden=48,
+                        dilations=(1, 2, 4),
+                        n_q=len(cfg.model.quantiles),
+                        dropout=0.2,
+                        head_dropout=0.15,
+                    )
+                m, _ = train_torch_model(
+                    m,
+                    X_seq[f["inner_tr"]],
+                    static_all[f["inner_tr"]],
+                    Y_all[f["inner_tr"]],
+                    w_all[f["inner_tr"]],
+                    X_seq[f["inner_es"]],
+                    static_all[f["inner_es"]],
+                    Y_all[f["inner_es"]],
+                    cfg.model,
+                    device=device,
+                    is_quantile=True,
+                    seed=sd,
+                    max_epochs=max_epochs,
+                    early_stop_patience=early_stop_patience,
+                    lr_patience=lr_patience,
+                )
+                p_va, _ = predict_torch_model(m, X_seq[f["val_m"]], static_all[f["val_m"]], device)
+                seed_preds.append(p_va)
+            pred_q = np.sort(np.mean(seed_preds, axis=0), axis=-1)
+        elif model_type in {"gru", "tcn"} and decoupled_targets:
+            target_preds = []
+            for t_name, t_col in (("oil", 0), ("wc", 1)):
+                xs_t, st_t, _ = slice_features_for_target(X_seq, static_all, dataset.X_tab, slices[t_name])
+                seed_preds = []
+                for sd in seeds:
+                    if model_type == "gru":
+                        m = SingleTargetQuantileGRU(
+                            xs_t.shape[2],
+                            st_t.shape[1],
+                            hidden=cfg.model.hidden_size,
+                            num_layers=cfg.model.num_layers,
+                            n_q=len(cfg.model.quantiles),
+                            gru_dropout=cfg.model.gru_dropout,
+                            head_dropout=cfg.model.head_dropout,
+                            monotonic_quantiles=monotonic_quantiles,
+                        )
+                    else:
+                        m = SingleTargetQuantileTCN(
+                            xs_t.shape[2],
+                            st_t.shape[1],
+                            hidden=48,
+                            dilations=(1, 2, 4),
+                            n_q=len(cfg.model.quantiles),
+                            dropout=0.2,
+                            head_dropout=0.15,
+                            monotonic_quantiles=monotonic_quantiles,
+                        )
+                    m, _ = train_torch_model(
+                        m,
+                        xs_t[f["inner_tr"]],
+                        st_t[f["inner_tr"]],
+                        Y_all[f["inner_tr"], t_col],
+                        w_all[f["inner_tr"]],
+                        xs_t[f["inner_es"]],
+                        st_t[f["inner_es"]],
+                        Y_all[f["inner_es"], t_col],
+                        cfg.model,
+                        device=device,
+                        is_quantile=True,
+                        seed=sd + (1000 if t_name == "wc" else 0),
+                        max_epochs=max_epochs,
+                        early_stop_patience=early_stop_patience,
+                        lr_patience=lr_patience,
+                    )
+                    p_va, _ = predict_torch_model(m, xs_t[f["val_m"]], st_t[f["val_m"]], device)
+                    seed_preds.append(p_va)
+                p_mean = np.mean(seed_preds, axis=0)
+                if not monotonic_quantiles:
+                    p_mean = np.sort(p_mean, axis=-1)
+                target_preds.append(p_mean)
+            pred_q = np.stack(target_preds, axis=1).astype(np.float32)
+        else:
+            raise ValueError(f"Unknown model_type: {model_type}")
+
+        results.append(
+            {
+                "fold": f["fold"],
+                "val_start": f["val_start"],
+                "val_end": f["val_end"],
+                "meta_va": meta_va,
+                "reg_va": reg_va,
+                "pred_q_raw": pred_q,
+                "df": _preds_to_df(meta_va, reg_va, pred_q, target_mode=target_mode),
+            }
+        )
+    return results
+
+
+def run_phase2_cv(
+    prod_all: pd.DataFrame,
+    field_wi_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    smoke: bool = False,
+    resume: bool = False,
+    sync_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Workstream 2A + 2B strictly pre-cutoff CV (< 2015-06-01) with atomic `--resume` checkpointing."""
+    device = resolve_device(cfg.model.device)
+    cfg.paths.ensure_dirs()
+    tc = pd.Timestamp(cfg.splits.test_cutoff)
+
+    cv_seeds = (42,) if smoke else cfg.model.horizon_seeds
+    max_ep = 3 if smoke else cfg.model.horizon_max_epochs
+    es_pat = 2 if smoke else cfg.model.horizon_early_stop_patience
+    lr_pat = 1 if smoke else cfg.model.horizon_lr_patience
+    target_mode = cfg.features.target_mode
+    feat_set = cfg.features.feature_set
+    wg = float(cfg.model.blend_gru_weight)
+    wt = float(cfg.model.blend_tcn_weight)
+    wb = float(cfg.model.blend_gbr_weight)
+    if wg + wt + wb <= 0:
+        wg, wt, wb = 0.5, 0.25, 0.25
+
+    ds = build_horizon_dataset(
+        prod_all,
+        field_wi_df,
+        horizon_days=cfg.features.horizon_days,
+        feature_set=feat_set,
+        seq_len=cfg.features.seq_len,
+        lag_tolerance_days=cfg.features.lag_tolerance_days,
+        min_well_samples=cfg.features.min_well_samples,
+        min_on_stream_hrs=cfg.features.min_on_stream_hrs,
+        excluded_producers=cfg.features.excluded_producers,
+    )
+    folds = _build_cv_folds(ds, cfg)
+    fold_sum_df, fold_counts_str = _make_fold_count_summary(ds, folds)
+    fold_well_cols = _fold_well_columns(fold_sum_df)
+
+    ckpt_dir = cfg.paths.models_dir / "phase2_cv_ckpt"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    def _run_or_load_variant(
+        name: str,
+        decoupled: bool,
+        pruning: str,
+        monotonic: bool,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        sig = (
+            f"v={name}|tm={target_mode}|fs={feat_set}|dec={decoupled}|pr={pruning}|"
+            f"mono={monotonic}|folds={cfg.splits.cv_val_starts}|seeds={cv_seeds}|ep={max_ep}|smoke={smoke}"
+        )
+        sig_hash = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
+        ckpt_path = ckpt_dir / f"{name}.pkl"
+        if resume:
+            hydrate_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
+            if ckpt_path.exists():
+                try:
+                    payload = joblib.load(ckpt_path)
+                    if payload.get("sig_hash") == sig_hash:
+                        print(f"  [resume] Loaded Phase 2 CV variant '{name}' from {ckpt_path.name}", flush=True)
+                        return payload["gru"], payload["tcn"], payload["gbr"]
+                except Exception:
+                    pass
+
+        print(
+            f"  [Phase2 CV] Running '{name}' (decoupled={decoupled}, pruning={pruning}, "
+            f"monotonic={monotonic}, folds={len(folds)}, seeds={list(cv_seeds)}, ep={max_ep})",
+            flush=True,
+        )
+        gru_cv = _run_cv_neural_variant(
+            ds, folds, cfg, device, target_mode, "gru", cv_seeds,
+            decoupled_targets=decoupled, pruning_preset=pruning, monotonic_quantiles=monotonic,
+            max_epochs=max_ep, early_stop_patience=es_pat, lr_patience=lr_pat,
+        )
+        tcn_cv = _run_cv_neural_variant(
+            ds, folds, cfg, device, target_mode, "tcn", cv_seeds,
+            decoupled_targets=decoupled, pruning_preset=pruning, monotonic_quantiles=monotonic,
+            max_epochs=max_ep, early_stop_patience=es_pat, lr_patience=lr_pat,
+        )
+        gbr_cv = _run_cv_neural_variant(
+            ds, folds, cfg, device, target_mode, "gbr", cv_seeds,
+            decoupled_targets=decoupled, pruning_preset=pruning, monotonic_quantiles=False,
+        )
+        atomic_save_joblib({"sig_hash": sig_hash, "gru": gru_cv, "tcn": tcn_cv, "gbr": gbr_cv}, ckpt_path)
+        sync_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
+        return gru_cv, tcn_cv, gbr_cv
+
+    print("\n=== Phase 2A — Pre-Cutoff Ablation CV (Decoupled + Pruning + Monotonic Quantiles) ===", flush=True)
+    if smoke:
+        variant_specs = [
+            ("joint_v1", False, "none", False),
+            ("decoupled_prune_light", True, "prune_light", False),
+            ("decoupled_prune_light_monotonic", True, "prune_light", True),
+        ]
+    else:
+        variant_specs = [
+            ("joint_v1", False, "none", False),
+            ("decoupled_full", True, "none", False),
+            ("decoupled_prune_light", True, "prune_light", False),
+            ("decoupled_prune_moderate", True, "prune_moderate", False),
+            ("decoupled_prune_aggressive", True, "prune_aggressive", False),
+            ("decoupled_full_monotonic", True, "none", True),
+        ]
+
+    ablation_rows: List[Dict[str, Any]] = []
+    blend_oof_by_variant: Dict[str, List[pd.DataFrame]] = {}
+    spec_by_name: Dict[str, Tuple[bool, str, bool]] = {}
+
+    def _eval_and_record(name: str, decoupled: bool, pruning: str, monotonic: bool) -> Dict[str, Any]:
+        gru_cv, tcn_cv, gbr_cv = _run_or_load_variant(name, decoupled, pruning, monotonic)
+        blend_dfs = []
+        for rg, rt, rb in zip(gru_cv, tcn_cv, gbr_cv):
+            bq = blend_quantile_predictions(
+                [rg["pred_q_raw"], rt["pred_q_raw"], rb["pred_q_raw"]],
+                [wg, wt, wb],
+            )
+            blend_dfs.append(_preds_to_df(rg["meta_va"], rg["reg_va"], bq, target_mode=target_mode))
+
+        row_b = _eval_oof_bundle(blend_dfs, "Phase2A_Blend", name, fold_counts_str, fold_well_cols)
+        row_b["decoupled_targets"] = decoupled
+        row_b["pruning_preset"] = pruning
+        row_b["monotonic_quantiles"] = monotonic
+        ablation_rows.append(row_b)
+
+        row_g = _eval_oof_bundle([r["df"] for r in gru_cv], "Phase2A_GRU", f"{name}_gru", fold_counts_str, fold_well_cols)
+        row_g["decoupled_targets"] = decoupled
+        row_g["pruning_preset"] = pruning
+        row_g["monotonic_quantiles"] = monotonic
+        ablation_rows.append(row_g)
+
+        blend_oof_by_variant[name] = blend_dfs
+        spec_by_name[name] = (decoupled, pruning, monotonic)
+        print(
+            f"    -> {name:32s} | Blend Oil={row_b['oil_all_pct']:.2f}% | WC={row_b['wc_all_pts']:.2f} pts "
+            f"| OilWk={row_b['oil_winkler']:.3f} | WCWk={row_b['wc_winkler']:.3f} "
+            f"|| GRU Oil={row_g['oil_all_pct']:.2f}% | WC={row_g['wc_all_pts']:.2f} pts",
+            flush=True,
+        )
+        return row_b
+
+    blend_rows: Dict[str, Dict[str, Any]] = {}
+    for vname, dec, pr, mono in variant_specs:
+        blend_rows[vname] = _eval_and_record(vname, dec, pr, mono)
+
+    # Full mode: also test monotonic_quantiles=True on best pruned preset (if different from 'none')
+    if not smoke:
+        pruned_names = ["decoupled_prune_light", "decoupled_prune_moderate", "decoupled_prune_aggressive"]
+        best_pruned = min(
+            pruned_names,
+            key=lambda n: blend_rows[n]["oil_all_pct"] + 2.0 * blend_rows[n]["wc_all_pts"],
+        )
+        mono_name = f"{best_pruned}_monotonic"
+        pr_preset = spec_by_name[best_pruned][1]
+        blend_rows[mono_name] = _eval_and_record(mono_name, True, pr_preset, True)
+
+    # Strict pre-cutoff promotion gate vs joint_v1
+    base_row = blend_rows["joint_v1"]
+
+    def _comp_score(r: Dict[str, Any]) -> float:
+        return float(r["oil_all_pct"] + 2.0 * r["wc_all_pts"])
+
+    def _wk_score(r: Dict[str, Any]) -> float:
+        return float(r["oil_winkler"] + 5.0 * r["wc_winkler"])
+
+    s_base = _comp_score(base_row)
+    w_base = _wk_score(base_row)
+    eligible = []
+    for vname, r in blend_rows.items():
+        if vname == "joint_v1":
+            continue
+        p50_win = (
+            (_comp_score(r) < s_base - 0.05)
+            and (r["oil_all_pct"] <= base_row["oil_all_pct"] + 0.15)
+            and (r["wc_all_pts"] <= base_row["wc_all_pts"] + 0.05)
+        )
+        wk_win = (
+            (r["oil_all_pct"] <= base_row["oil_all_pct"] + 0.05)
+            and (r["wc_all_pts"] <= base_row["wc_all_pts"] + 0.02)
+            and (_wk_score(r) < w_base - 0.02)
+        )
+        if p50_win or wk_win:
+            eligible.append((vname, _comp_score(r), _wk_score(r)))
+
+    if eligible:
+        eligible.sort(key=lambda x: (round(x[1], 2), x[2]))
+        winner_name = eligible[0][0]
+        promo_reason = "Promoted over joint_v1 on pre-cutoff CV."
+    else:
+        winner_name = "joint_v1"
+        promo_reason = "Retained joint_v1 baseline (no decoupled/pruned/monotonic candidate cleared promotion gate)."
+
+    win_dec, win_pr, win_mono = spec_by_name[winner_name]
+    win_row = blend_rows[winner_name]
+    promo_note = (
+        f"{promo_reason} Winner={winner_name} (decoupled={win_dec}, pruning={win_pr}, monotonic={win_mono}): "
+        f"Oil={win_row['oil_all_pct']:.2f}% (vs {base_row['oil_all_pct']:.2f}%), "
+        f"WC={win_row['wc_all_pts']:.2f} pts (vs {base_row['wc_all_pts']:.2f}), "
+        f"OilWk={win_row['oil_winkler']:.3f} (vs {base_row['oil_winkler']:.3f}), "
+        f"WCWk={win_row['wc_winkler']:.3f} (vs {base_row['wc_winkler']:.3f})."
+    )
+    print(f"\n  -> Phase 2A Gate: {promo_note}", flush=True)
+
+    # Re-check CQR+ACI on winning variant & persist full 3-fold OOF predictions for Portfolio MC (2C)
+    win_folds = blend_oof_by_variant[winner_name]
+    if len(win_folds) >= 3:
+        oof_f12: Optional[pd.DataFrame] = pd.concat(win_folds[:-1], ignore_index=True)
+        oof_f3 = win_folds[-1].copy()
+    else:
+        oof_f12 = None
+        oof_f3 = win_folds[-1].copy()
+    oof_all = pd.concat(win_folds, ignore_index=True).sort_values(["well", "target_date"]).reset_index(drop=True)
+    assert oof_all["target_date"].max() < tc, "Pre-cutoff leakage in Phase 2 OOF bundle!"
+
+    best_cal = (cfg.calibration.aci_gamma, cfg.calibration.min_hist, cfg.calibration.max_hist, oof_f12 is not None, False)
+    best_cal_obj = float("inf")
+    gammas = (0.01, 0.02) if smoke else (0.01, 0.02, 0.03, 0.05)
+    max_hs = (90,) if smoke else (60, 90, 120)
+    warms = (False,) if oof_f12 is None else (False, True)
+    for gamma in gammas:
+        for use_warm in warms:
+            min_hs = (15,) if use_warm else ((15,) if smoke else (15, 20, 25))
+            for min_h in min_hs:
+                for max_h in max_hs:
+                    for asym in (False, True):
+                        cal_f3 = apply_causal_cqr_aci(
+                            oof_f3,
+                            horizon_days=cfg.features.horizon_days,
+                            alpha=cfg.calibration.alpha,
+                            min_hist=min_h,
+                            max_hist=max_h,
+                            use_aci=True,
+                            aci_gamma=gamma,
+                            warmup_df=oof_f12 if use_warm else None,
+                            asymmetric=asym,
+                        )
+                        oc = float(np.mean([((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0 for _, g in cal_f3.groupby("well")]))
+                        wc = float(np.mean([((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0 for _, g in cal_f3.groupby("well")]))
+                        owk = float(np.mean([winkler_interval_score(np.log(g["oil_actual"].clip(lower=1.0)), np.log(g["oil_P90_cal"].clip(lower=1.0)), np.log(g["oil_P10_cal"].clip(lower=1.0)), alpha=cfg.calibration.alpha) for _, g in cal_f3.groupby("well")]))
+                        wwk = float(np.mean([winkler_interval_score(g["wc_actual"], g["wc_P90_cal"], g["wc_P10_cal"], alpha=cfg.calibration.alpha) for _, g in cal_f3.groupby("well")]))
+                        obj = abs(oc - 80.0) + abs(wc - 80.0) + 2.5 * owk + 5.0 * wwk
+                        if obj < best_cal_obj:
+                            best_cal_obj = obj
+                            best_cal = (gamma, min_h, max_h, use_warm, asym)
+
+    best_gamma, best_min_h, best_max_h, best_warm, best_asym = best_cal
+    cv_oof_cal = apply_causal_cqr_aci(
+        oof_all,
+        horizon_days=cfg.features.horizon_days,
+        alpha=cfg.calibration.alpha,
+        min_hist=best_min_h,
+        max_hist=best_max_h,
+        use_aci=True,
+        aci_gamma=best_gamma,
+        warmup_df=None,
+        asymmetric=best_asym,
+    )
+    assert cv_oof_cal["target_date"].max() < tc
+    cv_oof_path = cfg.paths.models_dir / "cv_oof_predictions.csv"
+    atomic_save_csv(cv_oof_cal, cv_oof_path)
+    sync_artifact(cv_oof_path, cfg.paths.models_dir, sync_dir)
+
+    # Save Phase 2A CV table
+    p2_cv_df = pd.DataFrame(ablation_rows)
+    p2_cv_path = cfg.paths.tables_dir / "phase2_cv_experiments.csv"
+    atomic_save_csv(p2_cv_df, p2_cv_path)
+
+    # Workstream 2B — Stage-1 Calendar-Day Uptime Pre-Cutoff CV
+    print("\n=== Phase 2B — Calendar-Day Stage-1 Uptime Pre-Cutoff CV ===", flush=True)
+    uptime_ds = build_calendar_uptime_dataset(
+        prod_all,
+        field_wi_df,
+        horizon_days=cfg.features.horizon_days,
+        seq_len=cfg.features.seq_len,
+        min_on_stream_hrs=cfg.features.min_on_stream_hrs,
+        min_well_samples=cfg.features.min_well_samples,
+        excluded_producers=cfg.features.excluded_producers,
+    )
+    uptime_cv_df, up_sel, up_best_ml, up_best_naive = run_uptime_pre_cutoff_cv(uptime_ds, cfg)
+    atomic_save_csv(uptime_cv_df, cfg.paths.tables_dir / "uptime_cv.csv")
+    print(uptime_cv_df.to_string(index=False, float_format=lambda x: f"{x:.2f}"), flush=True)
+    print(f"  -> Stage-1 Uptime selected={up_sel} (best_ml={up_best_ml}, best_naive={up_best_naive})", flush=True)
+
+    # Update selected_config.json atomically
+    sel_path = cfg.paths.tables_dir / "selected_config.json"
+    selected: Dict[str, Any] = {}
+    if sel_path.exists():
+        with open(sel_path, "r", encoding="utf-8") as fh:
+            selected = json.load(fh)
+    selected.update(
+        {
+            "target_mode": target_mode,
+            "feature_set": feat_set,
+            "model_family": cfg.model.model_family,
+            "model_label": f"blend_gru{int(wg*100)}_tcn{int(wt*100)}_gbr{int(wb*100)}_{winner_name}",
+            "blend_gru_weight": float(wg),
+            "blend_tcn_weight": float(wt),
+            "blend_gbr_weight": float(wb),
+            "decoupled_targets": bool(win_dec),
+            "pruning_preset": str(win_pr),
+            "monotonic_quantiles": bool(win_mono),
+            "aci_gamma": float(best_gamma),
+            "min_hist": int(best_min_h),
+            "max_hist": int(best_max_h),
+            "causal_val_warmup": bool(best_warm),
+            "asymmetric": bool(best_asym),
+            "uptime_model_selected": up_sel,
+            "uptime_ml_model": up_best_ml,
+            "uptime_naive_model": up_best_naive,
+            "phase2_promotion_note": promo_note,
+            "cv_selection_note": "Selected strictly on expanding pre-cutoff CV (< 2015-06-01).",
+        }
+    )
+    atomic_write_json(selected, sel_path)
+    return {
+        "selected": selected,
+        "phase2_cv_df": p2_cv_df,
+        "uptime_cv_df": uptime_cv_df,
+        "cv_oof_df": cv_oof_cal,
+    }
+
+
 def run_horizon_benchmark(
     prod_all: pd.DataFrame,
     field_wi_df: pd.DataFrame,
     cfg: PipelineConfig,
     well_regime_ref: Dict[str, str],
+    resume: bool = False,
+    sync_dir: Optional[Path] = None,
 ) -> pd.DataFrame:
     """Step 7B: Multi-horizon forecast decay benchmark (7d / 30d / 90d, 15/9-F-5 excluded)."""
     device = resolve_device(cfg.model.device)
-    rows = []
+    decoupled = bool(cfg.model.decoupled_targets)
+    pruning = str(cfg.model.pruning_preset) if decoupled else "none"
+    monotonic = bool(cfg.model.monotonic_quantiles) if decoupled else False
+    sig_base = (
+        f"tm={cfg.features.target_mode}|fs={cfg.features.feature_set}|dec={decoupled}|"
+        f"pr={pruning}|mono={monotonic}|seeds={cfg.model.horizon_seeds}|ep={cfg.model.horizon_max_epochs}|"
+        f"w=({cfg.model.blend_gru_weight},{cfg.model.blend_tcn_weight},{cfg.model.blend_gbr_weight})"
+    )
+
+    rows: List[Dict[str, Any]] = []
     for H in cfg.model.horizons:
+        sig_h = hashlib.sha256(f"{sig_base}|H={H}".encode("utf-8")).hexdigest()[:12]
+        ckpt_path = cfg.paths.models_dir / f"step7b_ckpt_H{H}_{sig_h}.csv"
+        if resume:
+            hydrate_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
+            if ckpt_path.exists():
+                cached_df = pd.read_csv(ckpt_path)
+                rows.extend(cached_df.to_dict(orient="records"))
+                print(f"  [resume] Loaded Step 7B horizon H={H}d from {ckpt_path.name}", flush=True)
+                continue
+
         ds_h = build_horizon_dataset(
             prod_all,
             field_wi_df,
@@ -1257,44 +1952,81 @@ def run_horizon_benchmark(
         )
         xs_h, st_h, wt_h, _ = scaler_h.transform(ds_h)
         Y_h = make_targets(ds_h.meta, target_mode=cfg.features.target_mode)
+        slices_h = build_target_feature_slices(
+            ds_h.seq_feature_names,
+            ds_h.static_feature_names,
+            len(scaler_h.well_names),
+            list(ds_h.X_tab.columns),
+            pruning_preset=pruning,
+        )
 
         # Pooled Quantile HistGBR (P50 used for point error)
         gbr_h = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=42)
-        gbr_h.fit(ds_h.X_tab.loc[tr_g], Y_h[tr_g], sample_weight=wt_h[tr_g])
+        gbr_h.fit(
+            ds_h.X_tab.loc[tr_g],
+            Y_h[tr_g],
+            sample_weight=wt_h[tr_g],
+            oil_feature_cols=slices_h["oil"].tab_cols if decoupled else None,
+            wc_feature_cols=slices_h["wc"].tab_cols if decoupled else None,
+        )
         gbr_pred_q = gbr_h.predict(ds_h.X_tab.loc[te_m])
 
-        # 3-seed Quantile GRU ensemble
-        seed_preds = []
-        for sd in cfg.model.horizon_seeds:
-            mh = QuantileMultiWellGRU(
-                xs_h.shape[2],
-                st_h.shape[1],
-                hidden=cfg.model.hidden_size,
-                num_layers=cfg.model.num_layers,
-                n_q=len(cfg.model.quantiles),
-                gru_dropout=cfg.model.gru_dropout,
-                head_dropout=cfg.model.head_dropout,
-            )
-            mh, _ = train_torch_model(
-                mh,
-                xs_h[tr_m],
-                st_h[tr_m],
-                Y_h[tr_m],
-                wt_h[tr_m],
-                xs_h[va_m],
-                st_h[va_m],
-                Y_h[va_m],
-                cfg.model,
-                device=device,
-                is_quantile=True,
-                seed=sd,
-                max_epochs=cfg.model.horizon_max_epochs,
-                early_stop_patience=cfg.model.horizon_early_stop_patience,
-                lr_patience=cfg.model.horizon_lr_patience,
-            )
-            pr_h, _ = predict_torch_model(mh, xs_h[te_m], st_h[te_m], device)
-            seed_preds.append(pr_h)
-        gru_pred_q = np.sort(np.mean(seed_preds, axis=0), axis=-1)
+        # GRU ensemble (joint or decoupled)
+        if decoupled:
+            tgt_preds = []
+            for t_name, t_col in (("oil", 0), ("wc", 1)):
+                xs_t, st_t, _ = slice_features_for_target(xs_h, st_h, ds_h.X_tab, slices_h[t_name])
+                s_preds = []
+                for sd in cfg.model.horizon_seeds:
+                    mh: nn.Module = SingleTargetQuantileGRU(
+                        xs_t.shape[2],
+                        st_t.shape[1],
+                        hidden=cfg.model.hidden_size,
+                        num_layers=cfg.model.num_layers,
+                        n_q=len(cfg.model.quantiles),
+                        gru_dropout=cfg.model.gru_dropout,
+                        head_dropout=cfg.model.head_dropout,
+                        monotonic_quantiles=monotonic,
+                    )
+                    mh, _ = train_torch_model(
+                        mh,
+                        xs_t[tr_m], st_t[tr_m], Y_h[tr_m, t_col], wt_h[tr_m],
+                        xs_t[va_m], st_t[va_m], Y_h[va_m, t_col],
+                        cfg.model, device=device, is_quantile=True,
+                        seed=sd + (1000 if t_name == "wc" else 0),
+                        max_epochs=cfg.model.horizon_max_epochs,
+                        early_stop_patience=cfg.model.horizon_early_stop_patience,
+                        lr_patience=cfg.model.horizon_lr_patience,
+                    )
+                    pr_t, _ = predict_torch_model(mh, xs_t[te_m], st_t[te_m], device)
+                    s_preds.append(pr_t)
+                pm = np.mean(s_preds, axis=0)
+                tgt_preds.append(pm if monotonic else np.sort(pm, axis=-1))
+            gru_pred_q = np.stack(tgt_preds, axis=1).astype(np.float32)
+        else:
+            seed_preds = []
+            for sd in cfg.model.horizon_seeds:
+                mh = QuantileMultiWellGRU(
+                    xs_h.shape[2],
+                    st_h.shape[1],
+                    hidden=cfg.model.hidden_size,
+                    num_layers=cfg.model.num_layers,
+                    n_q=len(cfg.model.quantiles),
+                    gru_dropout=cfg.model.gru_dropout,
+                    head_dropout=cfg.model.head_dropout,
+                )
+                mh, _ = train_torch_model(
+                    mh,
+                    xs_h[tr_m], st_h[tr_m], Y_h[tr_m], wt_h[tr_m],
+                    xs_h[va_m], st_h[va_m], Y_h[va_m],
+                    cfg.model, device=device, is_quantile=True, seed=sd,
+                    max_epochs=cfg.model.horizon_max_epochs,
+                    early_stop_patience=cfg.model.horizon_early_stop_patience,
+                    lr_patience=cfg.model.horizon_lr_patience,
+                )
+                pr_h, _ = predict_torch_model(mh, xs_h[te_m], st_h[te_m], device)
+                seed_preds.append(pr_h)
+            gru_pred_q = np.sort(np.mean(seed_preds, axis=0), axis=-1)
 
         m_te_h = ds_h.meta.loc[te_m].copy().reset_index(drop=True)
         m_te_h["regime"] = m_te_h["well"].map(well_regime_ref).fillna("Continuous")
@@ -1310,37 +2042,51 @@ def run_horizon_benchmark(
         blend_wt = cfg.model.blend_tcn_weight
         blend_wb = cfg.model.blend_gbr_weight
         if blend_wt > 0.0:
-            tcn_seeds_h = []
-            for sd in cfg.model.horizon_seeds:
-                mt = QuantileMultiWellTCN(
-                    xs_h.shape[2],
-                    st_h.shape[1],
-                    hidden=48,
-                    dilations=(1, 2, 4),
-                    n_q=len(cfg.model.quantiles),
-                    dropout=0.2,
-                    head_dropout=0.15,
-                )
-                mt, _ = train_torch_model(
-                    mt,
-                    xs_h[tr_m],
-                    st_h[tr_m],
-                    Y_h[tr_m],
-                    wt_h[tr_m],
-                    xs_h[va_m],
-                    st_h[va_m],
-                    Y_h[va_m],
-                    cfg.model,
-                    device=device,
-                    is_quantile=True,
-                    seed=sd,
-                    max_epochs=cfg.model.horizon_max_epochs,
-                    early_stop_patience=cfg.model.horizon_early_stop_patience,
-                    lr_patience=cfg.model.horizon_lr_patience,
-                )
-                pt_h, _ = predict_torch_model(mt, xs_h[te_m], st_h[te_m], device)
-                tcn_seeds_h.append(pt_h)
-            tcn_pred_q = np.sort(np.mean(tcn_seeds_h, axis=0), axis=-1)
+            if decoupled:
+                tcn_tgts = []
+                for t_name, t_col in (("oil", 0), ("wc", 1)):
+                    xs_t, st_t, _ = slice_features_for_target(xs_h, st_h, ds_h.X_tab, slices_h[t_name])
+                    ts_preds = []
+                    for sd in cfg.model.horizon_seeds:
+                        mt: nn.Module = SingleTargetQuantileTCN(
+                            xs_t.shape[2], st_t.shape[1], hidden=48, dilations=(1, 2, 4),
+                            n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
+                            monotonic_quantiles=monotonic,
+                        )
+                        mt, _ = train_torch_model(
+                            mt,
+                            xs_t[tr_m], st_t[tr_m], Y_h[tr_m, t_col], wt_h[tr_m],
+                            xs_t[va_m], st_t[va_m], Y_h[va_m, t_col],
+                            cfg.model, device=device, is_quantile=True,
+                            seed=sd + (1000 if t_name == "wc" else 0),
+                            max_epochs=cfg.model.horizon_max_epochs,
+                            early_stop_patience=cfg.model.horizon_early_stop_patience,
+                            lr_patience=cfg.model.horizon_lr_patience,
+                        )
+                        pt_t, _ = predict_torch_model(mt, xs_t[te_m], st_t[te_m], device)
+                        ts_preds.append(pt_t)
+                    pm = np.mean(ts_preds, axis=0)
+                    tcn_tgts.append(pm if monotonic else np.sort(pm, axis=-1))
+                tcn_pred_q = np.stack(tcn_tgts, axis=1).astype(np.float32)
+            else:
+                tcn_seeds_h = []
+                for sd in cfg.model.horizon_seeds:
+                    mt = QuantileMultiWellTCN(
+                        xs_h.shape[2], st_h.shape[1], hidden=48, dilations=(1, 2, 4),
+                        n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
+                    )
+                    mt, _ = train_torch_model(
+                        mt,
+                        xs_h[tr_m], st_h[tr_m], Y_h[tr_m], wt_h[tr_m],
+                        xs_h[va_m], st_h[va_m], Y_h[va_m],
+                        cfg.model, device=device, is_quantile=True, seed=sd,
+                        max_epochs=cfg.model.horizon_max_epochs,
+                        early_stop_patience=cfg.model.horizon_early_stop_patience,
+                        lr_patience=cfg.model.horizon_lr_patience,
+                    )
+                    pt_h, _ = predict_torch_model(mt, xs_h[te_m], st_h[te_m], device)
+                    tcn_seeds_h.append(pt_h)
+                tcn_pred_q = np.sort(np.mean(tcn_seeds_h, axis=0), axis=-1)
             bl_q = blend_quantile_predictions([gru_pred_q, tcn_pred_q, gbr_pred_q], [blend_wg, blend_wt, blend_wb])
             oil_bl, wc_bl = invert_predictions(bl_q, m_te_h, target_mode=cfg.features.target_mode)
             m_te_h["oil_blend"] = oil_bl[:, 1]
@@ -1355,6 +2101,7 @@ def run_horizon_benchmark(
         else:
             has_blend = False
 
+        h_rows = []
         for scope_name, sub_df in [
             ("Continuous", m_te_h[m_te_h["regime"] == "Continuous"]),
             ("All 5 wells", m_te_h),
@@ -1374,7 +2121,7 @@ def run_horizon_benchmark(
                     w_bl.append(mean_absolute_error(gw["wc_actual"], gw["wc_blend"]) * 100.0)
 
             on_m, og_m, or_m = float(np.mean(o_nai)), float(np.mean(o_gbr)), float(np.mean(o_gru))
-            row = {
+            row: Dict[str, Any] = {
                 "Horizon (days)": H,
                 "Scope": scope_name,
                 "Test Rows": int(len(sub_df)),
@@ -1391,7 +2138,56 @@ def run_horizon_benchmark(
                 row["Oil Blend (%)"] = ob_m
                 row["Blend vs Naive (%)"] = (1.0 - ob_m / on_m) * 100.0
                 row["WC Blend (pts)"] = float(np.mean(w_bl))
-            rows.append(row)
+            h_rows.append(row)
+
+        if resume or sync_dir is not None:
+            atomic_save_csv(pd.DataFrame(h_rows), ckpt_path)
+            sync_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
+        rows.extend(h_rows)
         print(f"Completed Horizon H={H}d ({int(te_m.sum())} blind test rows, {len(ds_h.well_names)} wells)", flush=True)
 
     return pd.DataFrame(rows)
+
+
+def generate_phase2_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path:
+    """Auto-generate concise PHASE2_HANDOFF.md summarizing Phase 2 Colab L4 results."""
+    tables = cfg.paths.tables_dir
+    lines: List[str] = [
+        "# Phase 2 Handoff Report — `volve-forecast` v0.3.0",
+        "",
+        f"**Test Cutoff:** `{cfg.splits.test_cutoff}` | **Tables Dir:** `{tables}`",
+        "",
+    ]
+    sel_path = tables / "selected_config.json"
+    if sel_path.exists():
+        with open(sel_path, "r", encoding="utf-8") as fh:
+            sel = json.load(fh)
+        lines.extend([
+            "## 1. Selected Configuration (Strictly Pre-Cutoff CV)",
+            "",
+            "```json",
+            json.dumps(sel, indent=2),
+            "```",
+            "",
+        ])
+
+    def _append_csv(title: str, fname: str, max_rows: int = 30) -> None:
+        p = tables / fname
+        if not p.exists():
+            return
+        df = pd.read_csv(p).head(max_rows)
+        lines.extend([f"## {title}", "", f"Source: `{fname}`", "", "```text", df.to_string(index=False), "```", ""])
+
+    _append_csv("2. Workstream 2A — Decoupled / Pruning / Monotonic CV", "phase2_cv_experiments.csv")
+    _append_csv("3. Workstream 2B — Stage-1 Calendar-Day Uptime CV", "uptime_cv.csv")
+    _append_csv("4. Step 5 — Blind-Test Raw P50 Scoreboard", "step5_scoreboard.csv")
+    _append_csv("5. Step 6A — Causal CQR + ACI Scoreboard", "step6_scoreboard.csv")
+    _append_csv("6. Step 6B — Active-Day Cumulative Oil", "step6_cumulative.csv")
+    _append_csv("7. Step 6C — 2-Stage Calendar-Day Booked Oil & Error Decomposition", "step6c_booked_calendar_oil.csv")
+    _append_csv("8. Workstream 2C — Pre-Cutoff Rolling OOF MC Calibration", "step6_portfolio_mc_oof_validation.csv")
+    _append_csv("9. Workstream 2C — Correlated Portfolio Cumulative MC (Blind Test)", "step6_portfolio_mc.csv")
+    _append_csv("10. Step 7A — Blend Permutation Importance", "step7a_importance.csv")
+    _append_csv("11. Step 7B — Multi-Horizon Forecast Decay", "step7b_horizons.csv")
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path

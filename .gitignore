@@ -37,3 +37,10 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+
+# Phase 2 smoke runs, CV checkpoints & Colab export bundles
+outputs_smoke/
+models_smoke/
+models/phase2_cv_ckpt/
+models/step7b_ckpt_*.csv
+phase2_artifacts.zip
