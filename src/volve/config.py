@@ -86,6 +86,9 @@ class ModelConfig:
     blend_gru_weight: float = 1.0
     blend_tcn_weight: float = 0.0
     blend_gbr_weight: float = 0.0
+    decoupled_targets: bool = False
+    pruning_preset: str = "none"       # "none" | "prune_light" | "prune_moderate" | "prune_aggressive"
+    monotonic_quantiles: bool = False
     horizons: Tuple[int, ...] = (7, 30, 90)
     n_perm_repeats: int = 5
 
@@ -99,7 +102,81 @@ class CalibrationConfig:
     aci_gamma: float = 0.02
     causal_val_warmup: bool = False
     asymmetric: bool = False
+    mc_n_sims: int = 2000
+    mc_seed: int = 42
+    mc_method: str = "gaussian_ar1"    # "gaussian_ar1" | "moving_block"
+    mc_block_days: int = 14
     sm3_to_bbl: float = 6.28981077
+
+
+# Target-specific feature pruning presets grounded in Phase 1 Step 7A blend permutation importance.
+PRUNING_PRESETS: Dict[str, Dict[str, Dict[str, Tuple[str, ...]]]] = {
+    "none": {
+        "oil": {"drop_seq": (), "drop_static": (), "drop_tab": ()},
+        "wc": {"drop_seq": (), "drop_static": (), "drop_tab": ()},
+    },
+    "prune_light": {
+        # Drops strongest negative Step 7A group per target:
+        # Oil: Water Cut Dynamics (-0.25%); WC: Surface & Choke (-0.04 pts)
+        "oil": {
+            "drop_seq": ("wc_rel", "wc_ff"),
+            "drop_static": ("anchor_wc",),
+            "drop_tab": ("anchor_wc",),
+        },
+        "wc": {
+            "drop_seq": ("whp_ff", "wht_ff", "chk_ff"),
+            "drop_static": (),
+            "drop_tab": ("whp", "wht", "choke"),
+        },
+    },
+    "prune_moderate": {
+        # Drops top 2 negative Step 7A groups per target:
+        # Oil: WC + PDG; WC: Surface/Choke + Cyclic Shut-In/Restart
+        "oil": {
+            "drop_seq": ("wc_rel", "wc_ff", "pdg_ff", "pdg_miss"),
+            "drop_static": ("anchor_wc",),
+            "drop_tab": ("anchor_wc", "pdg"),
+        },
+        "wc": {
+            "drop_seq": ("whp_ff", "wht_ff", "chk_ff", "shut_in_30d", "log_dsr", "log_psl"),
+            "drop_static": ("shut_in_30d", "log_dsr", "log_psl"),
+            "drop_tab": ("whp", "wht", "choke", "shut_in_30d", "days_since_restart", "prev_shutin_len"),
+        },
+    },
+    "prune_aggressive": {
+        # Oil: WC + PDG; WC: Surface/Choke + Cyclic + PDG + Field WI
+        "oil": {
+            "drop_seq": ("wc_rel", "wc_ff", "pdg_ff", "pdg_miss"),
+            "drop_static": ("anchor_wc",),
+            "drop_tab": ("anchor_wc", "pdg"),
+        },
+        "wc": {
+            "drop_seq": (
+                "whp_ff",
+                "wht_ff",
+                "chk_ff",
+                "shut_in_30d",
+                "log_dsr",
+                "log_psl",
+                "pdg_ff",
+                "pdg_miss",
+                "field_wi_30d",
+            ),
+            "drop_static": ("shut_in_30d", "log_dsr", "log_psl"),
+            "drop_tab": (
+                "whp",
+                "wht",
+                "choke",
+                "shut_in_30d",
+                "days_since_restart",
+                "prev_shutin_len",
+                "pdg",
+                "field_wi_30d",
+                "cum_wi_mm3",
+            ),
+        },
+    },
+}
 
 
 @dataclass

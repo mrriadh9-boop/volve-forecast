@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -183,10 +185,127 @@ class QuantileMultiWellTCN(nn.Module):
         return self.head(h).view(-1, 2, self.n_q)
 
 
+def _apply_monotonic_quantiles(raw_q: torch.Tensor) -> torch.Tensor:
+    """Parameterize (p50 - softplus(d_lo), p50, p50 + softplus(d_hi)) so quantiles never cross."""
+    if raw_q.shape[-1] != 3:
+        raise ValueError(f"monotonic_quantiles requires n_q=3, got {raw_q.shape[-1]}")
+    d_lo, p50, d_hi = raw_q[..., 0], raw_q[..., 1], raw_q[..., 2]
+    p90 = p50 - F.softplus(d_lo)
+    p10 = p50 + F.softplus(d_hi)
+    return torch.stack([p90, p50, p10], dim=-1)
+
+
+class SingleTargetQuantileGRU(nn.Module):
+    """2-layer sequence GRU outputting (B, n_q) quantiles for a single target (oil or water cut)."""
+
+    def __init__(
+        self,
+        n_seq_feats: int,
+        n_static_feats: int,
+        hidden: int = 64,
+        num_layers: int = 2,
+        n_q: int = 3,
+        gru_dropout: float = 0.2,
+        head_dropout: float = 0.15,
+        monotonic_quantiles: bool = False,
+    ) -> None:
+        super().__init__()
+        if monotonic_quantiles and n_q != 3:
+            raise ValueError(f"monotonic_quantiles requires n_q=3, got {n_q}")
+        self.n_q = n_q
+        self.monotonic_quantiles = bool(monotonic_quantiles)
+        self.init_kwargs = dict(
+            n_seq_feats=n_seq_feats,
+            n_static_feats=n_static_feats,
+            hidden=hidden,
+            num_layers=num_layers,
+            n_q=n_q,
+            gru_dropout=gru_dropout,
+            head_dropout=head_dropout,
+            monotonic_quantiles=self.monotonic_quantiles,
+        )
+        self.gru = nn.GRU(
+            n_seq_feats,
+            hidden,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=gru_dropout if num_layers > 1 else 0.0,
+        )
+        self.head = nn.Sequential(
+            nn.Linear(hidden + n_static_feats, 32),
+            nn.SiLU(),
+            nn.Dropout(head_dropout),
+            nn.Linear(32, n_q),
+        )
+
+    def forward(self, x_seq: torch.Tensor, x_stat: torch.Tensor) -> torch.Tensor:
+        out, _ = self.gru(x_seq)
+        h = torch.cat([out[:, -1, :], x_stat], dim=-1)
+        raw = self.head(h)
+        if self.monotonic_quantiles:
+            return _apply_monotonic_quantiles(raw)
+        return raw
+
+
+class SingleTargetQuantileTCN(nn.Module):
+    """Lightweight dilated causal 1D-CNN / TCN outputting (B, n_q) quantiles for a single target."""
+
+    def __init__(
+        self,
+        n_seq_feats: int,
+        n_static_feats: int,
+        hidden: int = 48,
+        dilations: Tuple[int, ...] = (1, 2, 4),
+        kernel_size: int = 3,
+        n_q: int = 3,
+        dropout: float = 0.2,
+        head_dropout: float = 0.15,
+        monotonic_quantiles: bool = False,
+    ) -> None:
+        super().__init__()
+        if monotonic_quantiles and n_q != 3:
+            raise ValueError(f"monotonic_quantiles requires n_q=3, got {n_q}")
+        self.n_q = n_q
+        self.monotonic_quantiles = bool(monotonic_quantiles)
+        self.init_kwargs = dict(
+            n_seq_feats=n_seq_feats,
+            n_static_feats=n_static_feats,
+            hidden=hidden,
+            dilations=dilations,
+            kernel_size=kernel_size,
+            n_q=n_q,
+            dropout=dropout,
+            head_dropout=head_dropout,
+            monotonic_quantiles=self.monotonic_quantiles,
+        )
+        blocks = []
+        in_ch = n_seq_feats
+        for d in dilations:
+            blocks.append(_CausalResidualBlock(in_ch, hidden, kernel_size, d, dropout))
+            in_ch = hidden
+        self.network = nn.Sequential(*blocks)
+        self.head = nn.Sequential(
+            nn.Linear(hidden + n_static_feats, 32),
+            nn.SiLU(),
+            nn.Dropout(head_dropout),
+            nn.Linear(32, n_q),
+        )
+
+    def forward(self, x_seq: torch.Tensor, x_stat: torch.Tensor) -> torch.Tensor:
+        z = self.network(x_seq.transpose(1, 2))
+        h = torch.cat([z[:, :, -1], x_stat], dim=-1)
+        raw = self.head(h)
+        if self.monotonic_quantiles:
+            return _apply_monotonic_quantiles(raw)
+        return raw
+
+
 MODEL_REGISTRY = {
     "MultiWellGRU": MultiWellGRU,
     "QuantileMultiWellGRU": QuantileMultiWellGRU,
     "QuantileMultiWellTCN": QuantileMultiWellTCN,
+    "SingleTargetQuantileGRU": SingleTargetQuantileGRU,
+    "SingleTargetQuantileTCN": SingleTargetQuantileTCN,
 }
 
 
@@ -223,9 +342,13 @@ def train_torch_model(
     use_amp = bool(cfg.use_amp and use_cuda)
     use_gpu_cache = bool(use_cuda and cfg.use_gpu_cache)
 
+    single_target = (y_tr.ndim == 1) or (y_tr.ndim == 2 and y_tr.shape[1] == 1)
+    y_tr_arr = np.ascontiguousarray(y_tr.reshape(-1) if single_target else y_tr, dtype=np.float32)
+    y_va_arr = np.ascontiguousarray(y_va.reshape(-1) if single_target else y_va, dtype=np.float32)
+
     x_tr_t = torch.from_numpy(np.ascontiguousarray(X_tr, dtype=np.float32))
     s_tr_t = torch.from_numpy(np.ascontiguousarray(stat_tr, dtype=np.float32))
-    y_tr_t = torch.from_numpy(np.ascontiguousarray(y_tr, dtype=np.float32))
+    y_tr_t = torch.from_numpy(y_tr_arr)
     w_tr_t = torch.from_numpy(np.ascontiguousarray(w_tr, dtype=np.float32))
 
     if use_gpu_cache:
@@ -250,7 +373,7 @@ def train_torch_model(
 
     va_seq_t = torch.from_numpy(np.ascontiguousarray(X_va, dtype=np.float32)).to(device)
     va_stat_t = torch.from_numpy(np.ascontiguousarray(stat_va, dtype=np.float32)).to(device)
-    va_y_t = torch.from_numpy(np.ascontiguousarray(y_va, dtype=np.float32)).to(device)
+    va_y_t = torch.from_numpy(y_va_arr).to(device)
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=lr_pat, factor=0.5)
@@ -298,15 +421,20 @@ def train_torch_model(
                 with torch.amp.autocast("cuda", enabled=use_amp):
                     pred = model(bx, bs)
                 # Compute loss strictly in FP32 so pinball gradients never underflow
-                if is_quantile:
+                if is_quantile and single_target:
+                    loss = (bw.float() * pinball_loss(pred, by, q_t)).mean()
+                elif not is_quantile and single_target:
+                    loss = (bw.float() * loss_oil_fn(pred.float().squeeze(-1), by.float())).mean()
+                elif is_quantile:
                     lo = pinball_loss(pred[:, 0, :], by[:, 0], q_t)
                     lw = pinball_loss(pred[:, 1, :], by[:, 1], q_t)
+                    loss = (bw.float() * (lo + wc_w * lw)).mean()
                 else:
                     pf = pred.float()
                     byf = by.float()
                     lo = loss_oil_fn(pf[:, 0], byf[:, 0])
                     lw = loss_wc_fn(pf[:, 1], byf[:, 1])
-                loss = (bw.float() * (lo + wc_w * lw)).mean()
+                    loss = (bw.float() * (lo + wc_w * lw)).mean()
 
                 if use_amp:
                     scaler.scale(loss).backward()
@@ -323,7 +451,11 @@ def train_torch_model(
             with torch.no_grad():
                 with torch.amp.autocast("cuda", enabled=use_amp):
                     vp = model(va_seq_t, va_stat_t)
-                if is_quantile:
+                if is_quantile and single_target:
+                    vloss = pinball_loss(vp, va_y_t, q_t).mean().item()
+                elif not is_quantile and single_target:
+                    vloss = loss_oil_fn(vp.float().squeeze(-1), va_y_t.float()).mean().item()
+                elif is_quantile:
                     vloss = (
                         pinball_loss(vp[:, 0, :], va_y_t[:, 0], q_t)
                         + wc_w * pinball_loss(vp[:, 1, :], va_y_t[:, 1], q_t)
@@ -446,6 +578,8 @@ class PooledQuantileHistGBR:
         self.models_oil: List[HistGradientBoostingRegressor] = []
         self.models_wc: List[HistGradientBoostingRegressor] = []
         self.feature_cols: List[str] = []
+        self.oil_feature_cols: List[str] = []
+        self.wc_feature_cols: List[str] = []
         self.train_sec: float = 0.0
 
     def fit(
@@ -453,9 +587,16 @@ class PooledQuantileHistGBR:
         X_tab: pd.DataFrame,
         Y: np.ndarray,
         sample_weight: Optional[np.ndarray] = None,
+        oil_feature_cols: Optional[Sequence[str]] = None,
+        wc_feature_cols: Optional[Sequence[str]] = None,
     ) -> "PooledQuantileHistGBR":
         self.feature_cols = list(X_tab.columns)
-        cat_cols = ["well_id"] if "well_id" in self.feature_cols else None
+        self.oil_feature_cols = list(oil_feature_cols) if oil_feature_cols is not None else list(X_tab.columns)
+        self.wc_feature_cols = list(wc_feature_cols) if wc_feature_cols is not None else list(X_tab.columns)
+        cat_cols_oil = ["well_id"] if "well_id" in self.oil_feature_cols else None
+        cat_cols_wc = ["well_id"] if "well_id" in self.wc_feature_cols else None
+        X_oil = X_tab[self.oil_feature_cols]
+        X_wc = X_tab[self.wc_feature_cols]
         self.models_oil = []
         self.models_wc = []
         t0 = time.perf_counter()
@@ -467,10 +608,10 @@ class PooledQuantileHistGBR:
                 learning_rate=self.learning_rate,
                 max_iter=self.max_iter,
                 min_samples_leaf=self.min_samples_leaf,
-                categorical_features=cat_cols,
+                categorical_features=cat_cols_oil,
                 random_state=self.random_state,
             )
-            mo.fit(X_tab, Y[:, 0], sample_weight=sample_weight)
+            mo.fit(X_oil, Y[:, 0], sample_weight=sample_weight)
             self.models_oil.append(mo)
 
             mw = HistGradientBoostingRegressor(
@@ -480,18 +621,21 @@ class PooledQuantileHistGBR:
                 learning_rate=self.learning_rate,
                 max_iter=self.max_iter,
                 min_samples_leaf=self.min_samples_leaf,
-                categorical_features=cat_cols,
+                categorical_features=cat_cols_wc,
                 random_state=self.random_state,
             )
-            mw.fit(X_tab, Y[:, 1], sample_weight=sample_weight)
+            mw.fit(X_wc, Y[:, 1], sample_weight=sample_weight)
             self.models_wc.append(mw)
         self.train_sec = time.perf_counter() - t0
         return self
 
     def predict(self, X_tab: pd.DataFrame) -> np.ndarray:
-        X_use = X_tab[self.feature_cols]
-        oil_q = np.stack([m.predict(X_use) for m in self.models_oil], axis=-1)
-        wc_q = np.stack([m.predict(X_use) for m in self.models_wc], axis=-1)
+        oil_cols = getattr(self, "oil_feature_cols", None) or self.feature_cols
+        wc_cols = getattr(self, "wc_feature_cols", None) or self.feature_cols
+        X_oil = X_tab[oil_cols]
+        X_wc = X_tab[wc_cols]
+        oil_q = np.stack([m.predict(X_oil) for m in self.models_oil], axis=-1)
+        wc_q = np.stack([m.predict(X_wc) for m in self.models_wc], axis=-1)
         preds = np.stack([oil_q, wc_q], axis=1).astype(np.float32)
         return np.sort(preds, axis=-1)
 
@@ -677,6 +821,92 @@ class RollingCausalDCABaseline:
                 d_end = best_di / (1.0 + best_b * best_di * t_end)
                 out[i] = max(0.0, q_anchor * float((1.0 + best_b * d_end * dt) ** (-1.0 / best_b)))
         return out
+
+    def _dca_fingerprint(self, prod_df: pd.DataFrame, meta_df: pd.DataFrame) -> str:
+        """SHA-256 fingerprint over DCA params, target rows, and causal active history."""
+        h = hashlib.sha256()
+        params_str = (
+            f"w={self.window_active_days}|min={self.min_fit_days}|mode={self.mode}|"
+            f"b={self.b_grid}|dmax={self.d_max}|anc={self.anchor_mode}|n={len(meta_df)}"
+        )
+        h.update(params_str.encode("utf-8"))
+        if len(meta_df) > 0:
+            td_days = (pd.to_datetime(meta_df["target_date"]) - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int64)
+            we_col = "win_end_date" if "win_end_date" in meta_df.columns else "lag_date"
+            we_ts = pd.to_datetime(meta_df[we_col])
+            we_days = (we_ts - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int64)
+            anc = np.round(meta_df["anchor_oil"].to_numpy(dtype=np.float64), 6)
+            wells_str = "|".join(meta_df["well"].astype(str).tolist())
+            h.update(wells_str.encode("utf-8"))
+            h.update(td_days.tobytes())
+            h.update(we_days.tobytes())
+            h.update(anc.tobytes())
+            max_we = we_ts.max()
+        else:
+            max_we = pd.Timestamp.min
+
+        mask = prod_df["oil_24h"].notna() & (prod_df["oil_24h"] > 0)
+        if "is_active" in prod_df.columns:
+            mask = mask & (prod_df["is_active"] == 1.0)
+        act = prod_df.loc[mask].copy()
+        if len(act) > 0:
+            act["DATEPRD"] = pd.to_datetime(act["DATEPRD"])
+            act = act[act["DATEPRD"] <= max_we].sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"])
+            if len(act) > 0:
+                ad_days = (act["DATEPRD"] - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int64)
+                ao = np.round(act["oil_24h"].to_numpy(dtype=np.float64), 4)
+                h.update(f"p={len(act)}".encode("utf-8"))
+                h.update("|".join(act["NPD_WELL_BORE_NAME"].astype(str).tolist()).encode("utf-8"))
+                h.update(ad_days.tobytes())
+                h.update(ao.tobytes())
+        return h.hexdigest()
+
+    def predict_cached(
+        self,
+        prod_df: pd.DataFrame,
+        meta_df: pd.DataFrame,
+        cache_path: Optional[Path | str] = None,
+    ) -> np.ndarray:
+        """Predict with atomic joblib caching keyed by SHA-256 fingerprint of params & inputs."""
+        fp = self._dca_fingerprint(prod_df, meta_df)
+        if cache_path is not None:
+            cp = Path(cache_path)
+            if cp.exists():
+                try:
+                    payload = joblib.load(cp)
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("fingerprint") == fp
+                        and len(payload.get("preds", ())) == len(meta_df)
+                    ):
+                        return np.asarray(payload["preds"], dtype=np.float64)
+                except Exception:
+                    pass
+        if not self.well_history:
+            self.fit(prod_df)
+        preds = self.predict(meta_df)
+        if cache_path is not None:
+            cp = Path(cache_path)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cp.with_suffix(cp.suffix + f".tmp.{os.getpid()}")
+            joblib.dump(
+                {
+                    "fingerprint": fp,
+                    "params": {
+                        "window_active_days": self.window_active_days,
+                        "min_fit_days": self.min_fit_days,
+                        "mode": self.mode,
+                        "b_grid": self.b_grid,
+                        "d_max": self.d_max,
+                        "anchor_mode": self.anchor_mode,
+                    },
+                    "preds": preds,
+                    "well_history": self.well_history,
+                },
+                tmp,
+            )
+            os.replace(tmp, cp)
+        return preds
 
 
 def blend_quantile_predictions(

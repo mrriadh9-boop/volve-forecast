@@ -8,13 +8,22 @@ import pytest
 import torch
 
 from volve.config import ModelConfig
-from volve.features import HorizonDataset, PreCutoffScaler, invert_predictions, make_targets
+from volve.features import (
+    HorizonDataset,
+    PreCutoffScaler,
+    build_target_feature_slices,
+    invert_predictions,
+    make_targets,
+    slice_features_for_target,
+)
 from volve.models import (
     MultiWellGRU,
     PooledQuantileHistGBR,
     QuantileMultiWellGRU,
     QuantileMultiWellTCN,
     RollingCausalDCABaseline,
+    SingleTargetQuantileGRU,
+    SingleTargetQuantileTCN,
     blend_quantile_predictions,
     load_torch_checkpoint,
     pinball_loss,
@@ -218,3 +227,138 @@ def test_predict_torch_model_restores_cudnn_deterministic():
         assert torch.backends.cudnn.deterministic is True
     finally:
         torch.backends.cudnn.deterministic = prev
+
+
+@pytest.mark.parametrize("cls", [SingleTargetQuantileGRU, SingleTargetQuantileTCN])
+@pytest.mark.parametrize("monotonic", [False, True])
+def test_single_target_models_shapes_and_monotonic_non_crossing(cls, monotonic):
+    """Verify (B, 3) shapes, pinball gradients, and strict forward-pass non-crossing before sorting."""
+    torch.manual_seed(0)
+    m = cls(15, 8, hidden=16, n_q=3, monotonic_quantiles=monotonic)
+    # Force large random weights to stress-test non-crossing head directly from forward()
+    if monotonic:
+        with torch.no_grad():
+            for p in m.parameters():
+                p.mul_(5.0)
+    x = torch.randn(24, 30, 15)
+    s = torch.randn(24, 8)
+    y = torch.randn(24)
+    q = torch.tensor([0.10, 0.50, 0.90])
+
+    out = m(x, s)
+    assert out.shape == (24, 3)
+    if monotonic:
+        assert (out[:, 0] <= out[:, 1]).all(), "p90 > p50 directly from forward()!"
+        assert (out[:, 1] <= out[:, 2]).all(), "p50 > p10 directly from forward()!"
+
+    loss = pinball_loss(out, y, q).mean()
+    assert torch.isfinite(loss) and loss.item() >= 0.0
+    loss.backward()
+
+
+@pytest.mark.parametrize("cls", [SingleTargetQuantileGRU, SingleTargetQuantileTCN])
+def test_single_target_train_and_checkpoint_reload_parity(tmp_path, cls):
+    ds = _synth_dataset(n=120)
+    tr_m = np.arange(len(ds.meta)) < 90
+    va_m = ~tr_m
+    scaler = PreCutoffScaler().fit(ds, fit_mask=tr_m)
+    X_seq, st_all, w_all, _ = scaler.transform(ds)
+    Y = make_targets(ds.meta, "median_log")
+
+    cfg = ModelConfig(max_epochs=2, batch_size=32, use_amp=False)
+    device = torch.device("cpu")
+    m = cls(X_seq.shape[2], st_all.shape[1], hidden=16, n_q=3, monotonic_quantiles=True)
+    m, _ = train_torch_model(
+        m,
+        X_seq[tr_m], st_all[tr_m], Y[tr_m, 0], w_all[tr_m],
+        X_seq[va_m], st_all[va_m], Y[va_m, 0],
+        cfg, device=device, is_quantile=True, seed=42,
+    )
+    p1, _ = predict_torch_model(m, X_seq[va_m], st_all[va_m], device)
+    assert p1.shape == (int(va_m.sum()), 3)
+    assert (p1[:, 0] <= p1[:, 1]).all() and (p1[:, 1] <= p1[:, 2]).all()
+
+    ckpt = tmp_path / f"{cls.__name__}.pt"
+    save_torch_checkpoint(m, ckpt)
+    m2, _ = load_torch_checkpoint(ckpt, device)
+    assert m2.monotonic_quantiles is True
+    p2, _ = predict_torch_model(m2, X_seq[va_m], st_all[va_m], device)
+    np.testing.assert_allclose(p1, p2, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("preset", ["none", "prune_light", "prune_moderate", "prune_aggressive"])
+def test_target_feature_pruning_slices_and_gbr_compat(preset):
+    from volve.features import V1_SEQ_NAMES, V1_STATIC_NAMES, V1_TAB_COLS
+
+    n_wells = 3
+    tab_cols = list(V1_TAB_COLS) + ["well_id"]
+    slices = build_target_feature_slices(
+        list(V1_SEQ_NAMES), list(V1_STATIC_NAMES), n_wells_oh=n_wells, tab_cols=tab_cols, pruning_preset=preset
+    )
+    for t in ("oil", "wc"):
+        sl = slices[t]
+        # Leading well one-hot columns are ALWAYS preserved
+        assert sl.static_idx[:n_wells] == [0, 1, 2]
+        assert "well_id" in sl.tab_cols
+
+    if preset != "none":
+        assert "wc_ff" not in slices["oil"].seq_names
+        assert "anchor_wc" not in slices["oil"].tab_cols
+        assert "whp_ff" not in slices["wc"].seq_names
+        assert "choke" not in slices["wc"].tab_cols
+
+    rng = np.random.default_rng(7)
+    n = 100
+    X_seq = rng.normal(size=(n, 30, len(V1_SEQ_NAMES))).astype(np.float32)
+    stat_all = rng.normal(size=(n, n_wells + len(V1_STATIC_NAMES))).astype(np.float32)
+    X_tab = pd.DataFrame(rng.normal(size=(n, len(V1_TAB_COLS))), columns=V1_TAB_COLS)
+    X_tab["well_id"] = rng.integers(0, n_wells, size=n)
+    Y = rng.normal(size=(n, 2)).astype(np.float32)
+
+    xs_o, st_o, _ = slice_features_for_target(X_seq, stat_all, X_tab, slices["oil"])
+    assert xs_o.shape == (n, 30, len(slices["oil"].seq_idx))
+    assert st_o.shape == (n, len(slices["oil"].static_idx))
+
+    gbr = PooledQuantileHistGBR(max_iter=15, min_samples_leaf=10, random_state=42)
+    gbr.fit(X_tab, Y, oil_feature_cols=slices["oil"].tab_cols, wc_feature_cols=slices["wc"].tab_cols)
+    preds = gbr.predict(X_tab)
+    assert preds.shape == (n, 2, 3)
+    assert (preds[:, :, 0] <= preds[:, :, 1]).all() and (preds[:, :, 1] <= preds[:, :, 2]).all()
+
+
+def test_rolling_dca_cache_roundtrip_and_invalidation(tmp_path):
+    dates = pd.date_range("2014-01-01", periods=180, freq="D")
+    t = np.arange(180, dtype=np.float64)
+    prod = pd.DataFrame(
+        {
+            "NPD_WELL_BORE_NAME": "SYN-F-11",
+            "DATEPRD": dates,
+            "is_active": 1.0,
+            "oil_24h": 1000.0 * np.exp(-0.002 * t),
+        }
+    )
+    td = pd.date_range("2014-03-01", periods=60, freq="D")
+    meta = pd.DataFrame(
+        {
+            "well": "SYN-F-11",
+            "target_date": td,
+            "win_end_date": td - pd.Timedelta(days=30),
+            "lag_date": td - pd.Timedelta(days=30),
+            "anchor_oil": 900.0,
+        }
+    )
+    cache_path = tmp_path / "rolling_dca_cache.pkl"
+    dca = RollingCausalDCABaseline(window_active_days=120, mode="hyperbolic")
+    p1 = dca.predict_cached(prod, meta, cache_path=cache_path)
+    assert cache_path.exists()
+
+    # Cache hit returns bit-for-bit identical output even without fitting
+    dca2 = RollingCausalDCABaseline(window_active_days=120, mode="hyperbolic")
+    p2 = dca2.predict_cached(prod, meta, cache_path=cache_path)
+    np.testing.assert_array_equal(p1, p2)
+
+    # Mutating anchor_oil invalidates cache and recomputes
+    meta_mod = meta.copy()
+    meta_mod["anchor_oil"] = 1200.0
+    p3 = dca2.predict_cached(prod, meta_mod, cache_path=cache_path)
+    assert np.all(p3 > p1)
