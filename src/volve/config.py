@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import random
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -54,7 +55,7 @@ class FeatureConfig:
     min_well_samples: int = 100
     excluded_producers: Tuple[str, ...] = ("15/9-F-5",)
     regime_shutin_threshold: float = 0.15
-    feature_set: str = "v1_baseline"   # "v1_baseline" | "v2_physics"
+    feature_set: str = "v1_baseline"   # "v1_baseline" | "v2_physics" | "v3_crm_physics"
     target_mode: str = "median_log"    # "median_log" | "median_log1p" | "last_log1p"
 
 
@@ -89,8 +90,36 @@ class ModelConfig:
     decoupled_targets: bool = False
     pruning_preset: str = "none"       # "none" | "prune_light" | "prune_moderate" | "prune_aggressive"
     monotonic_quantiles: bool = False
+    oil_pruning_preset: Optional[str] = None
+    wc_pruning_preset: Optional[str] = None
+    oil_monotonic_quantiles: Optional[bool] = None
+    wc_monotonic_quantiles: Optional[bool] = None
+    wc_physics_reg_weight: float = 0.0
+    wc_physics_drop_tol: float = 0.05
+    model_label: str = ""
+    # Optional horizon-routed override for H >= 90 (strictly from pre-cutoff phase3_cv_h90.csv)
+    h90_config_label: Optional[str] = None
+    h90_feature_set: Optional[str] = None
+    h90_decoupled_targets: Optional[bool] = None
+    h90_oil_pruning_preset: Optional[str] = None
+    h90_wc_pruning_preset: Optional[str] = None
+    h90_oil_monotonic_quantiles: Optional[bool] = None
+    h90_wc_monotonic_quantiles: Optional[bool] = None
+    h90_wc_physics_reg_weight: Optional[float] = None
     horizons: Tuple[int, ...] = (7, 30, 90)
     n_perm_repeats: int = 5
+
+    def resolved_oil_pruning(self) -> str:
+        return self.oil_pruning_preset or self.pruning_preset
+
+    def resolved_wc_pruning(self) -> str:
+        return self.wc_pruning_preset or self.pruning_preset
+
+    def resolved_oil_monotonic(self) -> bool:
+        return self.monotonic_quantiles if self.oil_monotonic_quantiles is None else bool(self.oil_monotonic_quantiles)
+
+    def resolved_wc_monotonic(self) -> bool:
+        return self.monotonic_quantiles if self.wc_monotonic_quantiles is None else bool(self.wc_monotonic_quantiles)
 
 
 @dataclass
@@ -188,6 +217,72 @@ class PipelineConfig:
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
 
 
+def _short_variant_label(label: str) -> str:
+    """Strip blend weight prefix like 'blend_gru50_tcn25_gbr25_' for compact table reporting."""
+    return re.sub(r"^blend_gru\d+_tcn\d+_gbr\d+_", "", str(label)).strip()
+
+
+def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, Any]:
+    """Resolve model/feature config for a forecast horizon strictly from pre-cutoff selection.
+
+    H >= 90 routes to the pre-cutoff H=90 CV winner (`h90_*` fields) when promoted;
+    shorter horizons (`H < 90`, e.g. 7d and 30d) use the promoted H=30 configuration.
+    """
+    if int(horizon_days) >= 90 and cfg.model.h90_feature_set is not None:
+        dec = bool(cfg.model.h90_decoupled_targets) if cfg.model.h90_decoupled_targets is not None else False
+        oil_pr = str(cfg.model.h90_oil_pruning_preset or "none") if dec else "none"
+        wc_pr = str(cfg.model.h90_wc_pruning_preset or "none") if dec else "none"
+        oil_mono = (
+            bool(cfg.model.h90_oil_monotonic_quantiles)
+            if (dec and cfg.model.h90_oil_monotonic_quantiles is not None)
+            else False
+        )
+        wc_mono = (
+            bool(cfg.model.h90_wc_monotonic_quantiles)
+            if (dec and cfg.model.h90_wc_monotonic_quantiles is not None)
+            else False
+        )
+        wc_reg = float(cfg.model.h90_wc_physics_reg_weight) if cfg.model.h90_wc_physics_reg_weight is not None else 0.0
+        cfg_lbl = cfg.model.h90_config_label or (
+            "joint_v3_crm_physics" if cfg.model.h90_feature_set == "v3_crm_physics" else "h90_override"
+        )
+        return {
+            "config_label": str(cfg_lbl),
+            "feature_set": str(cfg.model.h90_feature_set),
+            "decoupled_targets": dec,
+            "oil_pruning_preset": oil_pr,
+            "wc_pruning_preset": wc_pr,
+            "oil_monotonic_quantiles": oil_mono,
+            "wc_monotonic_quantiles": wc_mono,
+            "wc_physics_reg_weight": wc_reg,
+            "wc_physics_drop_tol": float(cfg.model.wc_physics_drop_tol),
+            "routed": True,
+        }
+
+    dec = bool(cfg.model.decoupled_targets)
+    oil_pr = cfg.model.resolved_oil_pruning() if dec else "none"
+    wc_pr = cfg.model.resolved_wc_pruning() if dec else "none"
+    oil_mono = cfg.model.resolved_oil_monotonic() if dec else False
+    wc_mono = cfg.model.resolved_wc_monotonic() if dec else False
+    default_lbl = (
+        _short_variant_label(cfg.model.model_label)
+        if cfg.model.model_label
+        else (f"decoupled_{cfg.features.feature_set}" if dec else f"joint_{cfg.features.feature_set}")
+    )
+    return {
+        "config_label": str(default_lbl),
+        "feature_set": str(cfg.features.feature_set),
+        "decoupled_targets": dec,
+        "oil_pruning_preset": oil_pr,
+        "wc_pruning_preset": wc_pr,
+        "oil_monotonic_quantiles": oil_mono,
+        "wc_monotonic_quantiles": wc_mono,
+        "wc_physics_reg_weight": float(cfg.model.wc_physics_reg_weight),
+        "wc_physics_drop_tol": float(cfg.model.wc_physics_drop_tol),
+        "routed": False,
+    }
+
+
 _GROUP_MAP_SEQ: Dict[str, str] = {
     "on_hrs": "Rate & On-Stream",
     "log_oil_rel": "Rate & On-Stream",
@@ -213,6 +308,10 @@ _GROUP_MAP_SEQ: Dict[str, str] = {
     "log_dsr": "Cyclic Shut-In/Restart",
     "log_psl": "Cyclic Shut-In/Restart",
     "restart_transient": "Cyclic Shut-In/Restart",
+    "crm_eff_inj": "Reservoir Physics (CRMP+Koval)",
+    "crm_vrr_30d": "Reservoir Physics (CRMP+Koval)",
+    "crm_log_oil_ratio": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_delta": "Reservoir Physics (CRMP+Koval)",
 }
 
 _GROUP_MAP_STATIC: Dict[str, str] = {
@@ -227,6 +326,11 @@ _GROUP_MAP_STATIC: Dict[str, str] = {
     "ratio_to_peak_log": "Reservoir Maturity",
     "choke_vol_14d": "Surface & Choke",
     "dp_choke_ff": "Surface & Choke",
+    "crm_eff_inj": "Reservoir Physics (CRMP+Koval)",
+    "crm_vrr_30d": "Reservoir Physics (CRMP+Koval)",
+    "crm_log_oil_ratio": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_delta": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_resid": "Reservoir Physics (CRMP+Koval)",
 }
 
 _GROUP_MAP_TAB: Dict[str, str] = {
@@ -255,6 +359,11 @@ _GROUP_MAP_TAB: Dict[str, str] = {
     "prev_shutin_len": "Cyclic Shut-In/Restart",
     "shut_in_90d": "Cyclic Shut-In/Restart",
     "restart_transient": "Cyclic Shut-In/Restart",
+    "crm_eff_inj": "Reservoir Physics (CRMP+Koval)",
+    "crm_vrr_30d": "Reservoir Physics (CRMP+Koval)",
+    "crm_log_oil_ratio": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_delta": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_resid": "Reservoir Physics (CRMP+Koval)",
 }
 
 _GROUP_DISPLAY_LABELS: Dict[str, str] = {
@@ -265,6 +374,7 @@ _GROUP_DISPLAY_LABELS: Dict[str, str] = {
     "Field Water Injection": "Field Water Injection\n(field_wi_30d)",
     "Reservoir Maturity": "Reservoir Maturity\n(age, peak depletion)",
     "Cyclic Shut-In/Restart": "Cyclic Shut-In/Restart\n(shut_in, dsr, psl)",
+    "Reservoir Physics (CRMP+Koval)": "Reservoir Physics\n(CRMP + Koval)",
 }
 
 

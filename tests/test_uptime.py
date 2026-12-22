@@ -9,6 +9,7 @@ import pytest
 from test_leakage import _make_synthetic_volve_raw
 from volve.data import build_field_water_injection, prepare_producer_daily
 from volve.features import build_calendar_stage2_dataset, build_horizon_dataset
+from volve.plotting import plot_step6c_booked_calendar_oil
 from volve.uptime import (
     Stage1UptimePredictor,
     build_booked_calendar_oil_table,
@@ -197,3 +198,47 @@ def test_stage1_uptime_predictors_and_exact_error_decomposition(synthetic_bundle
     assert np.isclose(macro_row["Naive Err (%)"], well_rows["Naive Err (%)"].abs().mean())
     assert np.isclose(macro_row["CV-Selected Err (%)"], well_rows["CV-Selected Err (%)"].abs().mean())
     assert np.isclose(macro_row["ML Hurdle Err (%)"], well_rows["ML Hurdle Err (%)"].abs().mean())
+
+
+def test_step6c_stage2_rate_change_updates_booked_oil_and_exact_identity(synthetic_bundle, tmp_path):
+    """Changing Stage-2 oil rate predictions must update Step 6C totals, errors, and keep exact identity."""
+    _, wi, prod = synthetic_bundle
+    uds = build_calendar_uptime_dataset(prod, wi, horizon_days=30, seq_len=30)
+    cutoff = "2015-06-01"
+    td = pd.to_datetime(uds.meta["target_date"])
+    te = (td >= pd.Timestamp(cutoff)).to_numpy()
+    te_meta = uds.meta.loc[te].copy().reset_index(drop=True)
+    te_meta["regime"] = np.where(te_meta["well"] == "SYN-F-1 C", "Cyclic", "Continuous")
+    te_meta["hurdle_uptime_hat"] = np.clip(te_meta["trailing_uptime_30d"], 0.0, 1.0)
+    te_meta["naive_uptime_hat"] = np.clip(te_meta["trailing_uptime_60d"], 0.0, 1.0)
+    te_meta["selected_uptime_hat"] = te_meta["naive_uptime_hat"]
+
+    base_meta = te_meta.copy()
+    base_meta["stage2_oil_24h_hat"] = np.maximum(base_meta["anchor_oil_ff"], 0.0)
+    shifted_meta = te_meta.copy()
+    shifted_meta["stage2_oil_24h_hat"] = base_meta["stage2_oil_24h_hat"] * 0.90
+
+    tbl_base = build_booked_calendar_oil_table(
+        base_meta, selected_uptime_label="naive_trailing_60d", ml_uptime_label="hurdle_cls_cond"
+    )
+    tbl_shift = build_booked_calendar_oil_table(
+        shifted_meta, selected_uptime_label="naive_trailing_60d", ml_uptime_label="hurdle_cls_cond"
+    )
+
+    tot_base = tbl_base.iloc[3]
+    tot_shift = tbl_shift.iloc[3]
+    mac_base = tbl_base.iloc[4]
+    mac_shift = tbl_shift.iloc[4]
+    assert tot_shift["CV-Selected 2-Stage (kSm3)"] < tot_base["CV-Selected 2-Stage (kSm3)"] * 0.95
+    assert not np.isclose(tot_shift["Rate Err (kSm3)"], tot_base["Rate Err (kSm3)"], atol=1e-3)
+    assert not np.isclose(mac_shift["CV-Selected Err (%)"], mac_base["CV-Selected Err (%)"], atol=1e-3)
+
+    for tbl in (tbl_base, tbl_shift):
+        for _, row in tbl.iloc[:4].iterrows():
+            lhs = row["CV-Selected 2-Stage (kSm3)"] - row["Actual Booked (kSm3)"]
+            rhs = row["Shut-In / Uptime Err (kSm3)"] + row["Rate Err (kSm3)"]
+            assert np.isclose(lhs, rhs, atol=1e-9)
+
+    fig_path = tmp_path / "step6c_booked_calendar_oil.png"
+    plot_step6c_booked_calendar_oil(tbl_shift, fig_path, show=False)
+    assert fig_path.exists() and fig_path.stat().st_size > 10_000

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import joblib
 import numpy as np
@@ -94,6 +94,27 @@ V2_EXTRA_TAB_COLS = [
     "whp_std_14d",
 ]
 
+V3_CRM_SEQ_NAMES = [
+    "crm_eff_inj",
+    "crm_vrr_30d",
+    "crm_log_oil_ratio",
+    "koval_wc_delta",
+]
+V3_CRM_STATIC_NAMES = [
+    "crm_eff_inj",
+    "crm_vrr_30d",
+    "crm_log_oil_ratio",
+    "koval_wc_delta",
+    "koval_wc_resid",
+]
+V3_CRM_TAB_COLS = [
+    "crm_eff_inj",
+    "crm_vrr_30d",
+    "crm_log_oil_ratio",
+    "koval_wc_delta",
+    "koval_wc_resid",
+]
+
 
 @dataclass
 class HorizonDataset:
@@ -129,17 +150,24 @@ def build_target_feature_slices(
     n_wells_oh: int,
     tab_cols: List[str],
     pruning_preset: str = "none",
+    oil_pruning_preset: Optional[str] = None,
+    wc_pruning_preset: Optional[str] = None,
 ) -> Dict[str, TargetFeatureSlice]:
     """Build strictly causal target-specific feature slices preserving leading well one-hot columns."""
-    if pruning_preset not in PRUNING_PRESETS:
-        raise ValueError(
-            f"Unsupported pruning_preset: {pruning_preset!r}. "
-            f"Expected one of {sorted(PRUNING_PRESETS)}."
-        )
-    preset = PRUNING_PRESETS[pruning_preset]
+    preset_map = {
+        "oil": oil_pruning_preset or pruning_preset,
+        "wc": wc_pruning_preset or pruning_preset,
+    }
+    for t_name, p_name in preset_map.items():
+        if p_name not in PRUNING_PRESETS:
+            raise ValueError(
+                f"Unsupported pruning_preset for {t_name}: {p_name!r}. "
+                f"Expected one of {sorted(PRUNING_PRESETS)}."
+            )
     slices: Dict[str, TargetFeatureSlice] = {}
     for target in ("oil", "wc"):
-        cfg_t = preset[target]
+        p_name = preset_map[target]
+        cfg_t = PRUNING_PRESETS[p_name][target]
         drop_seq = set(cfg_t["drop_seq"])
         drop_static = set(cfg_t["drop_static"])
         drop_tab = set(cfg_t["drop_tab"])
@@ -155,13 +183,13 @@ def build_target_feature_slices(
 
         kept_tab = [c for c in tab_cols if (c == "well_id") or (c not in drop_tab)]
 
-        assert len(seq_idx) > 0, f"Pruning preset {pruning_preset!r} dropped all seq features for {target}."
-        assert len(static_idx) > 0, f"Pruning preset {pruning_preset!r} dropped all static features for {target}."
-        assert len(kept_tab) > 0, f"Pruning preset {pruning_preset!r} dropped all tab features for {target}."
+        assert len(seq_idx) > 0, f"Pruning preset {p_name!r} dropped all seq features for {target}."
+        assert len(static_idx) > 0, f"Pruning preset {p_name!r} dropped all static features for {target}."
+        assert len(kept_tab) > 0, f"Pruning preset {p_name!r} dropped all tab features for {target}."
 
         slices[target] = TargetFeatureSlice(
             target=target,
-            pruning_preset=pruning_preset,
+            pruning_preset=p_name,
             seq_idx=seq_idx,
             static_idx=static_idx,
             seq_names=kept_seq_names,
@@ -224,6 +252,76 @@ def _causal_days_since_peak(series_arr: np.ndarray) -> np.ndarray:
     return dsp
 
 
+def _resolve_physics_models_for_v3(
+    prod_filtered: pd.DataFrame,
+    inj_df: Optional[pd.DataFrame],
+    crmp_model: Optional[Any],
+    koval_model: Optional[Any],
+    physics_fit_cutoff: Optional[str],
+    horizon_days: int,
+    min_on_stream_hrs: float,
+) -> Tuple[Any, Any, Dict[str, pd.DataFrame]]:
+    """Validate zero-leakage preconditions and compute causal CRMP+Koval daily tables."""
+    from volve.physics import CRMPModel, KovalFractionalFlowModel, compute_crmp_features
+
+    if inj_df is None:
+        raise ValueError("feature_set='v3_crm_physics' requires `inj_df` from build_per_injector_daily().")
+    if crmp_model is None or koval_model is None:
+        if physics_fit_cutoff is None:
+            raise ValueError(
+                "feature_set='v3_crm_physics' requires either pre-fitted `(crmp_model, koval_model)` "
+                "or an explicit `physics_fit_cutoff` to prevent full-series leakage."
+            )
+        crmp_model = CRMPModel().fit(prod_filtered, inj_df, fit_cutoff=physics_fit_cutoff)
+        koval_model = KovalFractionalFlowModel().fit(
+            prod_filtered, crmp_model, inj_df, fit_cutoff=physics_fit_cutoff
+        )
+    phys_daily = compute_crmp_features(
+        prod_filtered,
+        inj_df,
+        crmp_model,
+        koval_model,
+        horizon_days=horizon_days,
+        min_on_stream_hrs=min_on_stream_hrs,
+    )
+    return crmp_model, koval_model, phys_daily
+
+
+def _row_crmp_koval_features(
+    well: str,
+    dt_days: float,
+    anchor_oil: float,
+    anchor_wc: float,
+    eff_inj_we: float,
+    vrr_we: float,
+    cum_liq_lag: float,
+    crmp_model: Any,
+    koval_model: Any,
+) -> Tuple[float, float, float, float, float]:
+    """Row-level strictly causal (crm_eff_inj, crm_vrr_30d, crm_log_oil_ratio, koval_wc_delta, koval_wc_resid)."""
+    anc_o = max(0.0, float(anchor_oil))
+    anc_w = float(np.clip(anchor_wc, 0.0, 0.999))
+    q_anc_liq = anc_o / max(1.0 - anc_w, 0.02)
+
+    cp = crmp_model.producer_params.get(well)
+    kp = koval_model.producer_params.get(well)
+    tau_j = float(cp.tau_days) if cp is not None else 90.0
+    e = float(np.exp(-max(0.0, dt_days) / max(tau_j, 1e-6)))
+    q_liq_p = max(0.0, q_anc_liq * e + (1.0 - e) * eff_inj_we)
+    dW = max(max(0.0, dt_days) * eff_inj_we + tau_j * (q_anc_liq - eff_inj_we) * (1.0 - e), 0.0)
+
+    K_val = float(kp.K_val) if kp is not None else 2.0
+    V_p = float(max(kp.V_p, 1.0)) if kp is not None else 1e6
+    wc_at_lag = float(koval_model.koval_fw(cum_liq_lag / V_p, K_val))
+    td_eq = koval_model.koval_invert_td(anc_w, K_val) if anc_w > 0.005 else (cum_liq_lag / V_p)
+    wc_p = float(koval_model.koval_fw(td_eq + dW / V_p, K_val))
+    wc_del = float(np.clip(wc_p - anc_w, 0.0, 0.5))
+    wc_res = float(np.clip(anc_w - wc_at_lag, -1.0, 1.0))
+    q_oil_p = max(0.0, q_liq_p * (1.0 - wc_p))
+    log_ratio = float(np.clip(np.log(max(q_oil_p, 1.0) / max(anc_o, 1.0)), -1.5, 1.5))
+    return float(eff_inj_we), float(vrr_we), log_ratio, wc_del, wc_res
+
+
 def build_horizon_dataset(
     prod_all: pd.DataFrame,
     field_wi_df: pd.DataFrame,
@@ -234,6 +332,10 @@ def build_horizon_dataset(
     min_well_samples: int = 100,
     min_on_stream_hrs: float = 6.0,
     excluded_producers: Tuple[str, ...] = ("15/9-F-5",),
+    inj_df: Optional[pd.DataFrame] = None,
+    crmp_model: Optional[Any] = None,
+    koval_model: Optional[Any] = None,
+    physics_fit_cutoff: Optional[str] = None,
 ) -> HorizonDataset:
     """Build strictly causal H-day-ahead sequence + tabular dataset across producers.
 
@@ -242,16 +344,21 @@ def build_horizon_dataset(
       - horizon_days <= (target_date - lag_date).days <= horizon_days + lag_tolerance_days
       - excluded_producers (e.g. 15/9-F-5) are never included
     """
-    if feature_set not in {"v1_baseline", "v2_physics"}:
+    if feature_set not in {"v1_baseline", "v2_physics", "v3_crm_physics"}:
         raise ValueError(f"Unsupported feature_set: {feature_set}")
 
     use_v2 = feature_set == "v2_physics"
-    seq_names = list(V1_SEQ_NAMES) + (list(V2_EXTRA_SEQ_NAMES) if use_v2 else [])
-    static_names = list(V1_STATIC_NAMES) + (list(V2_EXTRA_STATIC_NAMES) if use_v2 else [])
+    use_v3 = feature_set == "v3_crm_physics"
+    extra_seq = list(V2_EXTRA_SEQ_NAMES) if use_v2 else (list(V3_CRM_SEQ_NAMES) if use_v3 else [])
+    extra_stat = list(V2_EXTRA_STATIC_NAMES) if use_v2 else (list(V3_CRM_STATIC_NAMES) if use_v3 else [])
+    extra_tab = list(V2_EXTRA_TAB_COLS) if use_v2 else (list(V3_CRM_TAB_COLS) if use_v3 else [])
+
+    seq_names = list(V1_SEQ_NAMES) + extra_seq
+    static_names = list(V1_STATIC_NAMES) + extra_stat
     scale_static_idx = list(V1_SCALE_STATIC_IDX) + (
-        list(range(len(V1_STATIC_NAMES), len(static_names))) if use_v2 else []
+        list(range(len(V1_STATIC_NAMES), len(static_names))) if extra_stat else []
     )
-    tab_cols = list(V1_TAB_COLS) + (list(V2_EXTRA_TAB_COLS) if use_v2 else [])
+    tab_cols = list(V1_TAB_COLS) + extra_tab
 
     x_seq_list: List[np.ndarray] = []
     static_list: List[List[float]] = []
@@ -259,6 +366,11 @@ def build_horizon_dataset(
     meta_list: List[Dict[str, object]] = []
 
     prod_filtered = prod_all[~prod_all["NPD_WELL_BORE_NAME"].isin(excluded_producers)]
+    phys_daily_map: Dict[str, pd.DataFrame] = {}
+    if use_v3:
+        crmp_model, koval_model, phys_daily_map = _resolve_physics_models_for_v3(
+            prod_filtered, inj_df, crmp_model, koval_model, physics_fit_cutoff, horizon_days, min_on_stream_hrs
+        )
 
     for name, grp in prod_filtered.groupby("NPD_WELL_BORE_NAME", sort=True):
         active_dates = grp.loc[grp["BORE_OIL_VOL"] > 0, "DATEPRD"]
@@ -350,6 +462,13 @@ def build_horizon_dataset(
             wc_30d_arr = wc_raw.dropna().rolling(30, min_periods=5).median().reindex(idx).to_numpy(dtype=np.float64)
             oil_std_30d_arr = oil_raw.dropna().rolling(30, min_periods=5).std().reindex(idx).to_numpy(dtype=np.float64)
             whp_std_14d_arr = whp_ff.rolling(14, min_periods=2).std().fillna(0.0).to_numpy(dtype=np.float64)
+        if use_v3:
+            pf = phys_daily_map[name].reindex(idx)
+            p_eff_inj = pf["crm_eff_inj"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
+            p_vrr = pf["crm_vrr_30d"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
+            p_log_ratio = pf["crm_log_oil_ratio"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
+            p_wc_delta = pf["koval_wc_delta"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
+            p_cum_liq = pf["cum_liq"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
 
         w_seq: List[np.ndarray] = []
         w_stat: List[List[float]] = []
@@ -419,6 +538,13 @@ def build_horizon_dataset(
                     shut_in_90d_arr[w_s:w_e],
                     restart_transient[w_s:w_e],
                 ])
+            if use_v3:
+                channels.extend([
+                    p_eff_inj[w_s:w_e],
+                    p_vrr[w_s:w_e],
+                    p_log_ratio[w_s:w_e],
+                    p_wc_delta[w_s:w_e],
+                ])
 
             seq = np.stack(channels, axis=-1).astype(np.float32)
 
@@ -482,6 +608,22 @@ def build_horizon_dataset(
                     o_std_rel,
                     float(whp_std_14d_arr[lag_pos]),
                 ])
+            if use_v3:
+                w_end_pos_h = pos - horizon_days
+                r_eff, r_vrr, r_lr, r_wcd, r_wcr = _row_crmp_koval_features(
+                    name,
+                    gap_d,
+                    anchor_oil,
+                    anchor_wc,
+                    float(p_eff_inj[w_end_pos_h]),
+                    float(p_vrr[w_end_pos_h]),
+                    float(p_cum_liq[lag_pos]),
+                    crmp_model,
+                    koval_model,
+                )
+                v3_vals = [r_eff, r_vrr, r_lr, r_wcd, r_wcr]
+                stat_row.extend(v3_vals)
+                tab_row.extend(v3_vals)
 
             w_seq.append(seq)
             w_stat.append(stat_row)
@@ -553,6 +695,10 @@ def build_calendar_stage2_dataset(
     min_well_samples: int = 100,
     min_on_stream_hrs: float = 6.0,
     excluded_producers: Tuple[str, ...] = ("15/9-F-5",),
+    inj_df: Optional[pd.DataFrame] = None,
+    crmp_model: Optional[Any] = None,
+    koval_model: Optional[Any] = None,
+    physics_fit_cutoff: Optional[str] = None,
 ) -> HorizonDataset:
     """Build strictly causal Stage-2 feature dataset across ALL calendar days (including shut-ins).
 
@@ -560,16 +706,21 @@ def build_calendar_stage2_dataset(
     and uses strictly causal forward-filled anchor fallbacks when `t - H` falls inside an extended shut-in,
     so Stage-2 inference never peeks at `is_active_target`.
     """
-    if feature_set not in {"v1_baseline", "v2_physics"}:
+    if feature_set not in {"v1_baseline", "v2_physics", "v3_crm_physics"}:
         raise ValueError(f"Unsupported feature_set: {feature_set}")
 
     use_v2 = feature_set == "v2_physics"
-    seq_names = list(V1_SEQ_NAMES) + (list(V2_EXTRA_SEQ_NAMES) if use_v2 else [])
-    static_names = list(V1_STATIC_NAMES) + (list(V2_EXTRA_STATIC_NAMES) if use_v2 else [])
+    use_v3 = feature_set == "v3_crm_physics"
+    extra_seq = list(V2_EXTRA_SEQ_NAMES) if use_v2 else (list(V3_CRM_SEQ_NAMES) if use_v3 else [])
+    extra_stat = list(V2_EXTRA_STATIC_NAMES) if use_v2 else (list(V3_CRM_STATIC_NAMES) if use_v3 else [])
+    extra_tab = list(V2_EXTRA_TAB_COLS) if use_v2 else (list(V3_CRM_TAB_COLS) if use_v3 else [])
+
+    seq_names = list(V1_SEQ_NAMES) + extra_seq
+    static_names = list(V1_STATIC_NAMES) + extra_stat
     scale_static_idx = list(V1_SCALE_STATIC_IDX) + (
-        list(range(len(V1_STATIC_NAMES), len(static_names))) if use_v2 else []
+        list(range(len(V1_STATIC_NAMES), len(static_names))) if extra_stat else []
     )
-    tab_cols = list(V1_TAB_COLS) + (list(V2_EXTRA_TAB_COLS) if use_v2 else [])
+    tab_cols = list(V1_TAB_COLS) + extra_tab
 
     x_seq_list: List[np.ndarray] = []
     static_list: List[List[float]] = []
@@ -577,6 +728,11 @@ def build_calendar_stage2_dataset(
     meta_list: List[Dict[str, object]] = []
 
     prod_filtered = prod_all[~prod_all["NPD_WELL_BORE_NAME"].isin(excluded_producers)]
+    phys_daily_map: Dict[str, pd.DataFrame] = {}
+    if use_v3:
+        crmp_model, koval_model, phys_daily_map = _resolve_physics_models_for_v3(
+            prod_filtered, inj_df, crmp_model, koval_model, physics_fit_cutoff, horizon_days, min_on_stream_hrs
+        )
 
     for name, grp in prod_filtered.groupby("NPD_WELL_BORE_NAME", sort=True):
         active_dates = grp.loc[grp["BORE_OIL_VOL"] > 0, "DATEPRD"]
@@ -679,6 +835,13 @@ def build_calendar_stage2_dataset(
             wc_30d_arr = wc_raw.dropna().rolling(30, min_periods=5).median().reindex(idx).to_numpy(dtype=np.float64)
             oil_std_30d_arr = oil_raw.dropna().rolling(30, min_periods=5).std().reindex(idx).to_numpy(dtype=np.float64)
             whp_std_14d_arr = whp_ff.rolling(14, min_periods=2).std().fillna(0.0).to_numpy(dtype=np.float64)
+        if use_v3:
+            pf = phys_daily_map[name].reindex(idx)
+            p_eff_inj = pf["crm_eff_inj"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
+            p_vrr = pf["crm_vrr_30d"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
+            p_log_ratio = pf["crm_log_oil_ratio"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
+            p_wc_delta = pf["koval_wc_delta"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
+            p_cum_liq = pf["cum_liq"].fillna(0.0).to_numpy(dtype=np.float64, copy=True)
 
         w_seq: List[np.ndarray] = []
         w_stat: List[List[float]] = []
@@ -759,6 +922,13 @@ def build_calendar_stage2_dataset(
                     shut_in_90d_arr[w_s:w_e],
                     restart_transient[w_s:w_e],
                 ])
+            if use_v3:
+                channels.extend([
+                    p_eff_inj[w_s:w_e],
+                    p_vrr[w_s:w_e],
+                    p_log_ratio[w_s:w_e],
+                    p_wc_delta[w_s:w_e],
+                ])
 
             seq = np.stack(channels, axis=-1).astype(np.float32)
 
@@ -828,6 +998,22 @@ def build_calendar_stage2_dataset(
                     o_std_rel,
                     float(whp_std_14d_arr[lag_pos]),
                 ])
+            if use_v3:
+                w_end_pos_h = pos - horizon_days
+                r_eff, r_vrr, r_lr, r_wcd, r_wcr = _row_crmp_koval_features(
+                    name,
+                    gap_d,
+                    anchor_oil,
+                    anchor_wc,
+                    float(p_eff_inj[w_end_pos_h]),
+                    float(p_vrr[w_end_pos_h]),
+                    float(p_cum_liq[lag_pos]),
+                    crmp_model,
+                    koval_model,
+                )
+                v3_vals = [r_eff, r_vrr, r_lr, r_wcd, r_wcr]
+                stat_row.extend(v3_vals)
+                tab_row.extend(v3_vals)
 
             w_seq.append(seq)
             w_stat.append(stat_row)

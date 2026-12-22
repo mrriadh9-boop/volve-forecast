@@ -267,8 +267,21 @@ def plot_step7b_horizons(
     axes[0].plot(h_all["Horizon (days)"], h_all["Oil Q-GRU (%)"], "o-", color="#dc2626", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
     if "Oil Blend (%)" in h_all.columns:
         axes[0].plot(h_all["Horizon (days)"], h_all["Oil Blend (%)"], "^-", color="#0f766e", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
+    if "Oil CRMP+Koval (%)" in h_all.columns:
+        axes[0].plot(h_all["Horizon (days)"], h_all["Oil CRMP+Koval (%)"], "v--", color="#d97706", linewidth=1.8, label="CRMP+Koval Physics (All 5)")
     axes[0].plot(h_con["Horizon (days)"], h_con["Oil Q-GRU (%)"], "D--", color="#ea580c", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
     axes[0].set_xticks(horizons)
+    if "Feature_Set" in h_all.columns:
+        x_labels = []
+        for h_val, fs_val in zip(h_all["Horizon (days)"], h_all["Feature_Set"]):
+            fs_s = str(fs_val)
+            if fs_s == "v3_crm_physics":
+                x_labels.append(f"{int(h_val)}\n(v3_crm)")
+            elif int(h_val) >= 90 and fs_s != str(h_all["Feature_Set"].iloc[0]):
+                x_labels.append(f"{int(h_val)}\n({fs_s})")
+            else:
+                x_labels.append(f"{int(h_val)}")
+        axes[0].set_xticklabels(x_labels)
     axes[0].set_xlabel("Forecast Horizon (Days Ahead)")
     axes[0].set_ylabel("Mean Well Oil Error (%)")
     axes[0].set_title("Oil Forecast Skill Decay Across Horizons")
@@ -280,8 +293,12 @@ def plot_step7b_horizons(
     axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-GRU (%)"] if "WC Q-GRU (%)" in h_all.columns else h_all["WC Q-GRU (pts)"], "o-", color="#0d9488", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
     if "WC Blend (pts)" in h_all.columns:
         axes[1].plot(h_all["Horizon (days)"], h_all["WC Blend (pts)"], "^-", color="#1d4ed8", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
+    if "WC Koval (pts)" in h_all.columns:
+        axes[1].plot(h_all["Horizon (days)"], h_all["WC Koval (pts)"], "v--", color="#d97706", linewidth=1.8, label="Koval Physics (All 5)")
     axes[1].plot(h_con["Horizon (days)"], h_con["WC Q-GRU (pts)"], "D--", color="#0284c7", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
     axes[1].set_xticks(horizons)
+    if "Feature_Set" in h_all.columns:
+        axes[1].set_xticklabels(x_labels)
     axes[1].set_xlabel("Forecast Horizon (Days Ahead)")
     axes[1].set_ylabel("Mean Water Cut Error (pts)")
     axes[1].set_title("Water Cut Skill Decay Across Horizons")
@@ -416,6 +433,166 @@ def plot_step6_portfolio_cumulative_mc(
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1"),
         )
 
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_step6c_booked_calendar_oil(
+    booked_df: pd.DataFrame,
+    out_path: Path,
+    show: bool = False,
+) -> None:
+    """2-panel Step 6C diagnostic: booked calendar-day oil comparison + shut-in vs. rate error decomposition."""
+    plt = _get_plt(show)
+    well_df = booked_df[
+        ~booked_df["Well"].astype(str).str.startswith(("FIELD TOTAL", "MEAN |Well Err|"))
+    ].copy().reset_index(drop=True)
+    tot_rows = booked_df[booked_df["Well"].astype(str).str.startswith("FIELD TOTAL")]
+    macro_rows = booked_df[booked_df["Well"].astype(str).str.startswith("MEAN |Well Err|")]
+
+    sel_mode = (
+        str(booked_df["Selected_Stage1_Mode"].iloc[0])
+        if ("Selected_Stage1_Mode" in booked_df.columns and len(booked_df) > 0)
+        else "CV-Selected"
+    )
+    macro_txt = ""
+    if len(macro_rows) > 0:
+        mr = macro_rows.iloc[0]
+        macro_txt = (
+            f" | MEAN |Well Err|: CV-Sel {float(mr['CV-Selected Err (%)']):.2f}% "
+            f"vs Naive {float(mr['Naive Err (%)']):.2f}% vs ML {float(mr['ML Hurdle Err (%)']):.2f}%"
+        )
+
+    labels = [str(w).replace("15/9-", "") for w in well_df["Well"]]
+    if len(tot_rows) > 0:
+        decomp_df = pd.concat([well_df, tot_rows.iloc[[0]]], ignore_index=True)
+        d_labels = labels + ["FIELD\nTOTAL"]
+    else:
+        decomp_df = well_df
+        d_labels = labels
+
+    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.2), gridspec_kw={"width_ratios": [1.15, 1.15]})
+
+    # Left panel: grouped bars per well (kSm3)
+    x = np.arange(len(well_df))
+    w_bar = 0.20
+    ax0 = axes[0]
+    ax0.bar(x - 1.5 * w_bar, well_df["Actual Booked (kSm3)"], width=w_bar, color="#0f172a", label="Actual Booked")
+    ax0.bar(x - 0.5 * w_bar, well_df["Naive Booked (kSm3)"], width=w_bar, color="#94a3b8", label="Naive")
+    ax0.bar(x + 0.5 * w_bar, well_df["CV-Selected 2-Stage (kSm3)"], width=w_bar, color="#0f766e", label=f"CV-Sel ({sel_mode})")
+    ax0.bar(x + 1.5 * w_bar, well_df["ML Hurdle Challenger (kSm3)"], width=w_bar, color="#d97706", alpha=0.88, label="ML Hurdle")
+    ax0.set_xticks(x)
+    ax0.set_xticklabels(labels, fontsize=9.5)
+    ax0.set_ylabel("Booked Calendar Oil (kSm³)")
+    ax0.set_title("Booked Calendar-Day Oil by Producer", fontsize=11, fontweight="bold")
+    ax0.grid(axis="y", alpha=0.25)
+    ax0.legend(loc="best", fontsize=8.3)
+
+    # Right panel: horizontal shut-in vs rate error decomposition (kSm3)
+    ax1 = axes[1]
+    y = np.arange(len(decomp_df))
+    h_bar = 0.36
+    sh_vals = decomp_df["Shut-In / Uptime Err (kSm3)"].to_numpy(dtype=np.float64)
+    rt_vals = decomp_df["Rate Err (kSm3)"].to_numpy(dtype=np.float64)
+    sh_shares = decomp_df["Shut-In Err Share (%)"].to_numpy(dtype=np.float64)
+
+    ax1.barh(y - h_bar / 2.0, sh_vals, height=h_bar, color="#2563eb", alpha=0.88, label="Shut-In / Uptime Err")
+    ax1.barh(y + h_bar / 2.0, rt_vals, height=h_bar, color="#dc2626", alpha=0.85, label="Active-Day Rate Err")
+    ax1.axvline(0.0, color="black", linewidth=0.9)
+    max_abs = max(float(np.max(np.abs(np.concatenate([sh_vals, rt_vals])))) if len(decomp_df) > 0 else 10.0, 5.0)
+    ax1.set_xlim(-max_abs * 1.45, max_abs * 1.45)
+    for yi, sv, rv, share in zip(y, sh_vals, rt_vals, sh_shares):
+        pos_x = max(sv, rv, 0.0) + max_abs * 0.04
+        ax1.text(pos_x, yi, f"SI={share:.0f}%", va="center", ha="left", fontsize=7.8, color="#334155")
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(d_labels, fontsize=9.2)
+    ax1.invert_yaxis()
+    ax1.set_xlabel("Booked Oil Error (kSm³, Forecast − Actual)")
+    ax1.set_title("Exact Error Decomposition: Shut-In vs. Rate", fontsize=11, fontweight="bold")
+    ax1.grid(axis="x", alpha=0.25)
+    ax1.legend(loc="best", fontsize=8.3)
+
+    fig.suptitle(
+        f"Step 6C — 2-Stage Calendar-Day Booked Oil (Stage-1: {sel_mode}){macro_txt}",
+        fontsize=11.5,
+        fontweight="bold",
+        y=1.01,
+    )
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_crmp_connectivity(
+    params_df: pd.DataFrame,
+    out_path: Path,
+    show: bool = False,
+) -> None:
+    """2-panel CRMP diagnostic: injector-producer allocation heatmap + drainage time constants."""
+    plt = _get_plt(show)
+    f_cols = [c for c in params_df.columns if c.startswith("f_")]
+    producers = params_df["producer"].astype(str).tolist()
+    mat = params_df[f_cols].to_numpy(dtype=np.float64) if f_cols else np.zeros((len(producers), 1))
+    fit_cutoff = str(params_df["fit_cutoff"].iloc[0]) if ("fit_cutoff" in params_df.columns and len(params_df) > 0) else ""
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.9), gridspec_kw={"width_ratios": [1.05, 1.25]})
+
+    ax_hm = axes[0]
+    im = ax_hm.imshow(mat, cmap="YlGnBu", vmin=0.0, vmax=1.0, aspect="auto")
+    x_labels = []
+    for ci, fc in enumerate(f_cols):
+        col_sum = float(mat[:, ci].sum())
+        tag = fc[2:]
+        x_labels.append(f"{tag}\n(sum={col_sum:.2f})")
+    ax_hm.set_xticks(range(len(f_cols)))
+    ax_hm.set_xticklabels(x_labels, fontsize=9.5, fontweight="bold")
+    ax_hm.set_yticks(range(len(producers)))
+    ax_hm.set_yticklabels([p.replace("15/9-", "") for p in producers], fontsize=9.5)
+    for i in range(len(producers)):
+        for j in range(len(f_cols)):
+            v = mat[i, j]
+            color = "white" if v >= 0.55 else "#0f172a"
+            ax_hm.text(j, i, f"{v:.3f}", ha="center", va="center", fontsize=9.5, color=color, fontweight="bold")
+    fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Allocation Factor f_ij")
+    ax_hm.set_title("Injector -> Producer Allocation (f_ij)", fontsize=11, fontweight="bold")
+
+    ax_tau = axes[1]
+    y_pos = np.arange(len(producers))
+    taus = params_df["tau_days"].to_numpy(dtype=np.float64)
+    j_vals = params_df["J_bhp"].to_numpy(dtype=np.float64) if "J_bhp" in params_df.columns else np.zeros(len(producers))
+    r2_vals = params_df["r2_liq_train"].to_numpy(dtype=np.float64) if "r2_liq_train" in params_df.columns else np.zeros(len(producers))
+    colors = ["#0284c7" if j > 0 else "#64748b" for j in j_vals]
+    bars = ax_tau.barh(y_pos, taus, color=colors, alpha=0.88, edgecolor="#0f172a", linewidth=0.5)
+    ax_tau.set_yticks(y_pos)
+    ax_tau.set_yticklabels([p.replace("15/9-", "") for p in producers], fontsize=9.5)
+    ax_tau.invert_yaxis()
+    max_tau = max(float(np.max(taus)) if len(taus) > 0 else 100.0, 50.0)
+    ax_tau.set_xlim(0.0, max_tau * 1.48)
+    for bar, tau_v, j_v, r2_v in zip(bars, taus, j_vals, r2_vals):
+        j_txt = f"J={j_v:.1f}" if j_v > 0 else "PDG fallback (J=0)"
+        ax_tau.text(
+            float(bar.get_width()) + max_tau * 0.02,
+            bar.get_y() + bar.get_height() / 2.0,
+            f"{tau_v:.0f}d | {j_txt} | R²={r2_v:+.2f}",
+            va="center",
+            fontsize=8.3,
+            color="#0f172a",
+        )
+    ax_tau.set_xlabel("Drainage Time Constant tau_j (days)")
+    ax_tau.set_title("Reservoir Time Constants, BHP Gain & Liquid Fit R²", fontsize=11, fontweight="bold")
+    ax_tau.grid(axis="x", alpha=0.25)
+
+    fig.suptitle(
+        f"Equinor Volve — Pre-Cutoff CRMP Connectivity Diagnostics (< {fit_cutoff})",
+        fontsize=12.5,
+        fontweight="bold",
+        y=1.01,
+    )
+    plt.tight_layout()
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()

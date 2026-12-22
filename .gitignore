@@ -44,3 +44,9 @@ models_smoke/
 models/phase2_cv_ckpt/
 models/step7b_ckpt_*.csv
 phase2_artifacts.zip
+
+# Phase 3A CV checkpoints & Colab export bundles
+models/phase3_cv_ckpt/
+phase3a_artifacts.zip
+phase2_artifacts/
+phase3a_artifacts/
