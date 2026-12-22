@@ -54,7 +54,7 @@ class FeatureConfig:
     min_well_samples: int = 100
     excluded_producers: Tuple[str, ...] = ("15/9-F-5",)
     regime_shutin_threshold: float = 0.15
-    feature_set: str = "v1_baseline"   # "v1_baseline" | "v2_physics"
+    feature_set: str = "v1_baseline"   # "v1_baseline" | "v2_physics" | "v3_crm_physics"
     target_mode: str = "median_log"    # "median_log" | "median_log1p" | "last_log1p"
 
 
@@ -89,8 +89,26 @@ class ModelConfig:
     decoupled_targets: bool = False
     pruning_preset: str = "none"       # "none" | "prune_light" | "prune_moderate" | "prune_aggressive"
     monotonic_quantiles: bool = False
+    oil_pruning_preset: Optional[str] = None
+    wc_pruning_preset: Optional[str] = None
+    oil_monotonic_quantiles: Optional[bool] = None
+    wc_monotonic_quantiles: Optional[bool] = None
+    wc_physics_reg_weight: float = 0.0
+    wc_physics_drop_tol: float = 0.05
     horizons: Tuple[int, ...] = (7, 30, 90)
     n_perm_repeats: int = 5
+
+    def resolved_oil_pruning(self) -> str:
+        return self.oil_pruning_preset or self.pruning_preset
+
+    def resolved_wc_pruning(self) -> str:
+        return self.wc_pruning_preset or self.pruning_preset
+
+    def resolved_oil_monotonic(self) -> bool:
+        return self.monotonic_quantiles if self.oil_monotonic_quantiles is None else bool(self.oil_monotonic_quantiles)
+
+    def resolved_wc_monotonic(self) -> bool:
+        return self.monotonic_quantiles if self.wc_monotonic_quantiles is None else bool(self.wc_monotonic_quantiles)
 
 
 @dataclass
@@ -213,6 +231,10 @@ _GROUP_MAP_SEQ: Dict[str, str] = {
     "log_dsr": "Cyclic Shut-In/Restart",
     "log_psl": "Cyclic Shut-In/Restart",
     "restart_transient": "Cyclic Shut-In/Restart",
+    "crm_eff_inj": "Reservoir Physics (CRMP+Koval)",
+    "crm_vrr_30d": "Reservoir Physics (CRMP+Koval)",
+    "crm_log_oil_ratio": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_delta": "Reservoir Physics (CRMP+Koval)",
 }
 
 _GROUP_MAP_STATIC: Dict[str, str] = {
@@ -227,6 +249,11 @@ _GROUP_MAP_STATIC: Dict[str, str] = {
     "ratio_to_peak_log": "Reservoir Maturity",
     "choke_vol_14d": "Surface & Choke",
     "dp_choke_ff": "Surface & Choke",
+    "crm_eff_inj": "Reservoir Physics (CRMP+Koval)",
+    "crm_vrr_30d": "Reservoir Physics (CRMP+Koval)",
+    "crm_log_oil_ratio": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_delta": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_resid": "Reservoir Physics (CRMP+Koval)",
 }
 
 _GROUP_MAP_TAB: Dict[str, str] = {
@@ -255,6 +282,11 @@ _GROUP_MAP_TAB: Dict[str, str] = {
     "prev_shutin_len": "Cyclic Shut-In/Restart",
     "shut_in_90d": "Cyclic Shut-In/Restart",
     "restart_transient": "Cyclic Shut-In/Restart",
+    "crm_eff_inj": "Reservoir Physics (CRMP+Koval)",
+    "crm_vrr_30d": "Reservoir Physics (CRMP+Koval)",
+    "crm_log_oil_ratio": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_delta": "Reservoir Physics (CRMP+Koval)",
+    "koval_wc_resid": "Reservoir Physics (CRMP+Koval)",
 }
 
 _GROUP_DISPLAY_LABELS: Dict[str, str] = {
@@ -265,6 +297,7 @@ _GROUP_DISPLAY_LABELS: Dict[str, str] = {
     "Field Water Injection": "Field Water Injection\n(field_wi_30d)",
     "Reservoir Maturity": "Reservoir Maturity\n(age, peak depletion)",
     "Cyclic Shut-In/Restart": "Cyclic Shut-In/Restart\n(shut_in, dsr, psl)",
+    "Reservoir Physics (CRMP+Koval)": "Reservoir Physics\n(CRMP + Koval)",
 }
 
 

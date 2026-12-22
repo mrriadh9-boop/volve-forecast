@@ -329,6 +329,9 @@ def train_torch_model(
     max_epochs: Optional[int] = None,
     early_stop_patience: Optional[int] = None,
     lr_patience: Optional[int] = None,
+    wc_physics_reg_weight: float = 0.0,
+    wc_physics_drop_tol: float = 0.05,
+    target_kind: str = "joint",
 ) -> Tuple[nn.Module, Dict[str, Any]]:
     """Train a PyTorch sequence model with GPU-resident batching (or pinned DataLoader), optional AMP, and early stopping."""
     is_conv = any(isinstance(mod, nn.Conv1d) for mod in model.modules())
@@ -435,6 +438,15 @@ def train_torch_model(
                     lo = loss_oil_fn(pf[:, 0], byf[:, 0])
                     lw = loss_wc_fn(pf[:, 1], byf[:, 1])
                     loss = (bw.float() * (lo + wc_w * lw)).mean()
+
+                # Optional soft physics regularization penalizing extreme unphysical WC drops
+                if wc_physics_reg_weight > 0.0:
+                    if single_target and target_kind == "wc":
+                        wc_mid = pred[:, 1].float() if is_quantile else pred.float().squeeze(-1)
+                        loss = loss + float(wc_physics_reg_weight) * F.relu(-wc_mid - float(wc_physics_drop_tol)).pow(2).mean()
+                    elif (not single_target) and target_kind == "joint":
+                        wc_mid = pred[:, 1, 1].float() if is_quantile else pred[:, 1].float()
+                        loss = loss + float(wc_physics_reg_weight) * F.relu(-wc_mid - float(wc_physics_drop_tol)).pow(2).mean()
 
                 if use_amp:
                     scaler.scale(loss).backward()

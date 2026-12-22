@@ -267,6 +267,8 @@ def plot_step7b_horizons(
     axes[0].plot(h_all["Horizon (days)"], h_all["Oil Q-GRU (%)"], "o-", color="#dc2626", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
     if "Oil Blend (%)" in h_all.columns:
         axes[0].plot(h_all["Horizon (days)"], h_all["Oil Blend (%)"], "^-", color="#0f766e", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
+    if "Oil CRMP+Koval (%)" in h_all.columns:
+        axes[0].plot(h_all["Horizon (days)"], h_all["Oil CRMP+Koval (%)"], "v--", color="#d97706", linewidth=1.8, label="CRMP+Koval Physics (All 5)")
     axes[0].plot(h_con["Horizon (days)"], h_con["Oil Q-GRU (%)"], "D--", color="#ea580c", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
     axes[0].set_xticks(horizons)
     axes[0].set_xlabel("Forecast Horizon (Days Ahead)")
@@ -280,6 +282,8 @@ def plot_step7b_horizons(
     axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-GRU (%)"] if "WC Q-GRU (%)" in h_all.columns else h_all["WC Q-GRU (pts)"], "o-", color="#0d9488", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
     if "WC Blend (pts)" in h_all.columns:
         axes[1].plot(h_all["Horizon (days)"], h_all["WC Blend (pts)"], "^-", color="#1d4ed8", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
+    if "WC Koval (pts)" in h_all.columns:
+        axes[1].plot(h_all["Horizon (days)"], h_all["WC Koval (pts)"], "v--", color="#d97706", linewidth=1.8, label="Koval Physics (All 5)")
     axes[1].plot(h_con["Horizon (days)"], h_con["WC Q-GRU (pts)"], "D--", color="#0284c7", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
     axes[1].set_xticks(horizons)
     axes[1].set_xlabel("Forecast Horizon (Days Ahead)")
@@ -416,6 +420,78 @@ def plot_step6_portfolio_cumulative_mc(
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1"),
         )
 
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_crmp_connectivity(
+    params_df: pd.DataFrame,
+    out_path: Path,
+    show: bool = False,
+) -> None:
+    """2-panel CRMP diagnostic: injector-producer allocation heatmap + drainage time constants."""
+    plt = _get_plt(show)
+    f_cols = [c for c in params_df.columns if c.startswith("f_")]
+    producers = params_df["producer"].astype(str).tolist()
+    mat = params_df[f_cols].to_numpy(dtype=np.float64) if f_cols else np.zeros((len(producers), 1))
+    fit_cutoff = str(params_df["fit_cutoff"].iloc[0]) if ("fit_cutoff" in params_df.columns and len(params_df) > 0) else ""
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.9), gridspec_kw={"width_ratios": [1.05, 1.25]})
+
+    ax_hm = axes[0]
+    im = ax_hm.imshow(mat, cmap="YlGnBu", vmin=0.0, vmax=1.0, aspect="auto")
+    x_labels = []
+    for ci, fc in enumerate(f_cols):
+        col_sum = float(mat[:, ci].sum())
+        tag = fc[2:]
+        x_labels.append(f"{tag}\n(sum={col_sum:.2f})")
+    ax_hm.set_xticks(range(len(f_cols)))
+    ax_hm.set_xticklabels(x_labels, fontsize=9.5, fontweight="bold")
+    ax_hm.set_yticks(range(len(producers)))
+    ax_hm.set_yticklabels([p.replace("15/9-", "") for p in producers], fontsize=9.5)
+    for i in range(len(producers)):
+        for j in range(len(f_cols)):
+            v = mat[i, j]
+            color = "white" if v >= 0.55 else "#0f172a"
+            ax_hm.text(j, i, f"{v:.3f}", ha="center", va="center", fontsize=9.5, color=color, fontweight="bold")
+    fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Allocation Factor f_ij")
+    ax_hm.set_title("Injector -> Producer Allocation (f_ij)", fontsize=11, fontweight="bold")
+
+    ax_tau = axes[1]
+    y_pos = np.arange(len(producers))
+    taus = params_df["tau_days"].to_numpy(dtype=np.float64)
+    j_vals = params_df["J_bhp"].to_numpy(dtype=np.float64) if "J_bhp" in params_df.columns else np.zeros(len(producers))
+    r2_vals = params_df["r2_liq_train"].to_numpy(dtype=np.float64) if "r2_liq_train" in params_df.columns else np.zeros(len(producers))
+    colors = ["#0284c7" if j > 0 else "#64748b" for j in j_vals]
+    bars = ax_tau.barh(y_pos, taus, color=colors, alpha=0.88, edgecolor="#0f172a", linewidth=0.5)
+    ax_tau.set_yticks(y_pos)
+    ax_tau.set_yticklabels([p.replace("15/9-", "") for p in producers], fontsize=9.5)
+    ax_tau.invert_yaxis()
+    max_tau = max(float(np.max(taus)) if len(taus) > 0 else 100.0, 50.0)
+    ax_tau.set_xlim(0.0, max_tau * 1.48)
+    for bar, tau_v, j_v, r2_v in zip(bars, taus, j_vals, r2_vals):
+        j_txt = f"J={j_v:.1f}" if j_v > 0 else "PDG fallback (J=0)"
+        ax_tau.text(
+            float(bar.get_width()) + max_tau * 0.02,
+            bar.get_y() + bar.get_height() / 2.0,
+            f"{tau_v:.0f}d | {j_txt} | R²={r2_v:+.2f}",
+            va="center",
+            fontsize=8.3,
+            color="#0f172a",
+        )
+    ax_tau.set_xlabel("Drainage Time Constant tau_j (days)")
+    ax_tau.set_title("Reservoir Time Constants, BHP Gain & Liquid Fit R²", fontsize=11, fontweight="bold")
+    ax_tau.grid(axis="x", alpha=0.25)
+
+    fig.suptitle(
+        f"Equinor Volve — Pre-Cutoff CRMP Connectivity Diagnostics (< {fit_cutoff})",
+        fontsize=12.5,
+        fontweight="bold",
+        y=1.01,
+    )
+    plt.tight_layout()
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()

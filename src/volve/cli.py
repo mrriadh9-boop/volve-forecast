@@ -42,6 +42,7 @@ from volve.evaluation import (
     run_horizon_benchmark,
     run_permutation_importance,
     run_phase2_cv,
+    run_phase3_cv,
     run_pre_cutoff_cqr_and_dca_checks,
     run_pre_cutoff_cv,
     sync_artifact,
@@ -71,7 +72,14 @@ from volve.models import (
     save_torch_checkpoint,
     train_torch_model,
 )
+from volve.physics import (
+    CRMPModel,
+    KovalFractionalFlowModel,
+    build_per_injector_daily,
+    predict_crmp_koval_baseline,
+)
 from volve.plotting import (
+    plot_crmp_connectivity,
     plot_field_history_and_gauges,
     plot_step5_raw_forecast,
     plot_step6_calibrated,
@@ -87,6 +95,7 @@ from volve.uptime import (
 
 ALL_STEPS = ("audit", "cv", "train", "eval", "calibrate", "step7a", "step7b")
 PHASE2_EXTRA_STEPS = ("cqr_oof", "phase2_cv", "phase2_train", "step6c", "portfolio_mc")
+PHASE3A_EXTRA_STEPS = ("physics", "phase3_cv", "phase3_train")
 
 
 def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> None:
@@ -99,6 +108,16 @@ def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> Non
     cfg.model.decoupled_targets = bool(selected.get("decoupled_targets", cfg.model.decoupled_targets))
     cfg.model.pruning_preset = str(selected.get("pruning_preset", cfg.model.pruning_preset))
     cfg.model.monotonic_quantiles = bool(selected.get("monotonic_quantiles", cfg.model.monotonic_quantiles))
+    if "oil_pruning_preset" in selected and selected["oil_pruning_preset"] is not None:
+        cfg.model.oil_pruning_preset = str(selected["oil_pruning_preset"])
+    if "wc_pruning_preset" in selected and selected["wc_pruning_preset"] is not None:
+        cfg.model.wc_pruning_preset = str(selected["wc_pruning_preset"])
+    if "oil_monotonic_quantiles" in selected and selected["oil_monotonic_quantiles"] is not None:
+        cfg.model.oil_monotonic_quantiles = bool(selected["oil_monotonic_quantiles"])
+    if "wc_monotonic_quantiles" in selected and selected["wc_monotonic_quantiles"] is not None:
+        cfg.model.wc_monotonic_quantiles = bool(selected["wc_monotonic_quantiles"])
+    cfg.model.wc_physics_reg_weight = float(selected.get("wc_physics_reg_weight", cfg.model.wc_physics_reg_weight))
+    cfg.model.wc_physics_drop_tol = float(selected.get("wc_physics_drop_tol", cfg.model.wc_physics_drop_tol))
     cfg.calibration.aci_gamma = float(selected.get("aci_gamma", cfg.calibration.aci_gamma))
     cfg.calibration.min_hist = int(selected.get("min_hist", cfg.calibration.min_hist))
     cfg.calibration.max_hist = int(selected.get("max_hist", cfg.calibration.max_hist))
@@ -115,7 +134,15 @@ def _load_saved_selection(cfg: PipelineConfig) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _build_main_dataset(prod_all: pd.DataFrame, wi_df: pd.DataFrame, cfg: PipelineConfig) -> HorizonDataset:
+def _build_main_dataset(
+    prod_all: pd.DataFrame,
+    wi_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    inj_df: Optional[pd.DataFrame] = None,
+    crmp_model: Optional[CRMPModel] = None,
+    koval_model: Optional[KovalFractionalFlowModel] = None,
+    physics_fit_cutoff: Optional[str] = None,
+) -> HorizonDataset:
     return build_horizon_dataset(
         prod_all,
         wi_df,
@@ -126,6 +153,10 @@ def _build_main_dataset(prod_all: pd.DataFrame, wi_df: pd.DataFrame, cfg: Pipeli
         min_well_samples=cfg.features.min_well_samples,
         min_on_stream_hrs=cfg.features.min_on_stream_hrs,
         excluded_producers=cfg.features.excluded_producers,
+        inj_df=inj_df if cfg.features.feature_set == "v3_crm_physics" else None,
+        crmp_model=crmp_model,
+        koval_model=koval_model,
+        physics_fit_cutoff=physics_fit_cutoff,
     )
 
 
@@ -366,6 +397,9 @@ def _train_or_resume_torch(
     expected_meta: Dict[str, Any],
     resume: bool,
     sync_dir: Optional[Path],
+    wc_physics_reg_weight: float = 0.0,
+    wc_physics_drop_tol: float = 0.05,
+    target_kind: str = "joint",
 ):
     if resume:
         hydrate_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
@@ -381,11 +415,35 @@ def _train_or_resume_torch(
     m, info = train_torch_model(
         m, X_tr, stat_tr, y_tr, w_tr, X_va, stat_va, y_va,
         cfg.model, device=device, is_quantile=True, seed=seed,
+        wc_physics_reg_weight=wc_physics_reg_weight,
+        wc_physics_drop_tol=wc_physics_drop_tol,
+        target_kind=target_kind,
     )
     meta_out = info | expected_meta
     atomic_save_torch_checkpoint(m, ckpt_path, metadata=meta_out)
     sync_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
     return m, meta_out, False
+
+
+def _export_pre_cutoff_physics(
+    prod_all: pd.DataFrame,
+    inj_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    save_model_path: Optional[Path] = None,
+    sync_dir: Optional[Path] = None,
+) -> Tuple[CRMPModel, KovalFractionalFlowModel, pd.DataFrame, pd.DataFrame]:
+    """Fit and export strictly pre-cutoff (< test_cutoff) CRMP + Koval diagnostics."""
+    crmp_pre = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.test_cutoff)
+    koval_pre = KovalFractionalFlowModel().fit(prod_all, crmp_pre, inj_df, fit_cutoff=cfg.splits.test_cutoff)
+    crmp_df = crmp_pre.to_parameters_df()
+    koval_df = koval_pre.to_parameters_df()
+    atomic_save_csv(crmp_df, cfg.paths.tables_dir / "crmp_parameters.csv")
+    atomic_save_csv(koval_df, cfg.paths.tables_dir / "koval_parameters.csv")
+    plot_crmp_connectivity(crmp_df, cfg.paths.figures_dir / "crmp_connectivity.png", show=False)
+    if save_model_path is not None:
+        atomic_save_joblib({"crmp": crmp_pre, "koval": koval_pre}, save_model_path)
+        sync_artifact(save_model_path, cfg.paths.models_dir, sync_dir)
+    return crmp_pre, koval_pre, crmp_df, koval_df
 
 
 def _train_production_phase2(
@@ -398,8 +456,13 @@ def _train_production_phase2(
     sync_dir: Optional[Path] = None,
     uptime_ml_mode: str = "hurdle_cls_cond",
     uptime_naive_mode: str = "naive_trailing_30d",
+    inj_df: Optional[pd.DataFrame] = None,
+    crmp_model_train: Optional[CRMPModel] = None,
+    koval_model_train: Optional[KovalFractionalFlowModel] = None,
 ) -> Dict[str, Any]:
-    """Train Phase 2 production ensemble (joint OR decoupled+pruned+monotonic), GBR, DCA cache & Stage-1 uptime."""
+    """Train Phase 2 / 3A production ensemble (joint, decoupled, or asymmetric physics), GBR, DCA & uptime."""
+    import sklearn
+
     tr_mask, va_mask, te_mask, tr_gbr_mask = _split_masks(dataset, cfg)
     scaler = PreCutoffScaler().fit(
         dataset,
@@ -415,19 +478,30 @@ def _train_production_phase2(
     X_seq, static_all, w_all, regimes = scaler.transform(dataset)
     Y_all = make_targets(dataset.meta, target_mode=cfg.features.target_mode)
     decoupled = bool(cfg.model.decoupled_targets)
-    pruning = str(cfg.model.pruning_preset) if decoupled else "none"
-    monotonic = bool(cfg.model.monotonic_quantiles) if decoupled else False
+    oil_pr = cfg.model.resolved_oil_pruning() if decoupled else "none"
+    wc_pr = cfg.model.resolved_wc_pruning() if decoupled else "none"
+    pruning = oil_pr if oil_pr == wc_pr else "asymmetric"
+    oil_mono = cfg.model.resolved_oil_monotonic() if decoupled else False
+    wc_mono = cfg.model.resolved_wc_monotonic() if decoupled else False
+    monotonic = bool(oil_mono and wc_mono)
+    wc_phys_reg = float(cfg.model.wc_physics_reg_weight)
+    wc_drop_tol = float(cfg.model.wc_physics_drop_tol)
+    mono_map = {"oil": oil_mono, "wc": wc_mono}
+
     slices = build_target_feature_slices(
         dataset.seq_feature_names,
         dataset.static_feature_names,
         n_wells_oh=len(scaler.well_names),
         tab_cols=list(dataset.X_tab.columns),
-        pruning_preset=pruning,
+        pruning_preset="none",
+        oil_pruning_preset=oil_pr,
+        wc_pruning_preset=wc_pr,
     )
 
     print(
-        f"\n[Phase2 Train] feature_set={cfg.features.feature_set} | target_mode={cfg.features.target_mode} | "
-        f"decoupled={decoupled} | pruning={pruning} | monotonic={monotonic} | device={device}"
+        f"\n[Train] feature_set={cfg.features.feature_set} | target_mode={cfg.features.target_mode} | "
+        f"decoupled={decoupled} | oil={oil_pr}/mono={oil_mono} | wc={wc_pr}/mono={wc_mono} | "
+        f"wc_phys_reg={wc_phys_reg} | device={device}"
     )
 
     op_rows = []
@@ -445,7 +519,12 @@ def _train_production_phase2(
         "feature_set": cfg.features.feature_set,
         "decoupled_targets": decoupled,
         "pruning_preset": pruning,
+        "oil_pruning_preset": oil_pr,
+        "wc_pruning_preset": wc_pr,
         "monotonic_quantiles": monotonic,
+        "oil_monotonic_quantiles": oil_mono,
+        "wc_monotonic_quantiles": wc_mono,
+        "wc_physics_reg_weight": wc_phys_reg,
     }
 
     if decoupled:
@@ -457,18 +536,23 @@ def _train_production_phase2(
                 ("oil", 0, xs_o, st_o, gru_oil_models),
                 ("wc", 1, xs_w, st_w, gru_wc_models),
             ):
+                t_mono = mono_map[t_name]
+                t_meta = base_meta | {"target_name": t_name, "target_monotonic": t_mono}
                 m_t, info_t, _ = _train_or_resume_torch(
                     cfg.paths.models_dir / f"gru_{t_name}_h30_seed{sd}.pt",
-                    lambda xs_t=xs_t, st_t=st_t: SingleTargetQuantileGRU(
+                    lambda xs_t=xs_t, st_t=st_t, t_mono=t_mono: SingleTargetQuantileGRU(
                         xs_t.shape[2], st_t.shape[1],
                         hidden=cfg.model.hidden_size, num_layers=cfg.model.num_layers,
                         n_q=len(cfg.model.quantiles), gru_dropout=cfg.model.gru_dropout,
-                        head_dropout=cfg.model.head_dropout, monotonic_quantiles=monotonic,
+                        head_dropout=cfg.model.head_dropout, monotonic_quantiles=t_mono,
                     ),
                     xs_t[tr_mask], st_t[tr_mask], Y_all[tr_mask, t_col], w_all[tr_mask],
                     xs_t[va_mask], st_t[va_mask], Y_all[va_mask, t_col],
                     cfg, device, sd + (1000 if t_name == "wc" else 0),
-                    base_meta | {"target_name": t_name}, resume, sync_dir,
+                    t_meta, resume, sync_dir,
+                    wc_physics_reg_weight=wc_phys_reg if t_name == "wc" else 0.0,
+                    wc_physics_drop_tol=wc_drop_tol,
+                    target_kind=t_name,
                 )
                 p_va, _ = predict_torch_model(m_t, xs_t[va_mask], st_t[va_mask], device)
                 _, inf_ms = predict_torch_model(m_t, xs_t[te_mask], st_t[te_mask], device)
@@ -489,18 +573,23 @@ def _train_production_phase2(
                     ("oil", 0, xs_o, st_o, tcn_oil_models),
                     ("wc", 1, xs_w, st_w, tcn_wc_models),
                 ):
+                    t_mono = mono_map[t_name]
+                    t_meta = base_meta | {"target_name": t_name, "target_monotonic": t_mono}
                     m_t, info_t, _ = _train_or_resume_torch(
                         cfg.paths.models_dir / f"tcn_{t_name}_h30_seed{sd}.pt",
-                        lambda xs_t=xs_t, st_t=st_t: SingleTargetQuantileTCN(
+                        lambda xs_t=xs_t, st_t=st_t, t_mono=t_mono: SingleTargetQuantileTCN(
                             xs_t.shape[2], st_t.shape[1],
                             hidden=48, dilations=(1, 2, 4),
                             n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
-                            monotonic_quantiles=monotonic,
+                            monotonic_quantiles=t_mono,
                         ),
                         xs_t[tr_mask], st_t[tr_mask], Y_all[tr_mask, t_col], w_all[tr_mask],
                         xs_t[va_mask], st_t[va_mask], Y_all[va_mask, t_col],
                         cfg, device, sd + (1000 if t_name == "wc" else 0),
-                        base_meta | {"target_name": t_name}, resume, sync_dir,
+                        t_meta, resume, sync_dir,
+                        wc_physics_reg_weight=wc_phys_reg if t_name == "wc" else 0.0,
+                        wc_physics_drop_tol=wc_drop_tol,
+                        target_kind=t_name,
                     )
                     p_va, _ = predict_torch_model(m_t, xs_t[va_mask], st_t[va_mask], device)
                     _, inf_ms = predict_torch_model(m_t, xs_t[te_mask], st_t[te_mask], device)
@@ -526,6 +615,9 @@ def _train_production_phase2(
                 X_seq[tr_mask], static_all[tr_mask], Y_all[tr_mask], w_all[tr_mask],
                 X_seq[va_mask], static_all[va_mask], Y_all[va_mask],
                 cfg, device, sd, base_meta, resume, sync_dir,
+                wc_physics_reg_weight=wc_phys_reg,
+                wc_physics_drop_tol=wc_drop_tol,
+                target_kind="joint",
             )
             p_va, _ = predict_torch_model(m, X_seq[va_mask], static_all[va_mask], device)
             _, inf_ms = predict_torch_model(m, X_seq[te_mask], static_all[te_mask], device)
@@ -550,6 +642,9 @@ def _train_production_phase2(
                     X_seq[tr_mask], static_all[tr_mask], Y_all[tr_mask], w_all[tr_mask],
                     X_seq[va_mask], static_all[va_mask], Y_all[va_mask],
                     cfg, device, sd, base_meta, resume, sync_dir,
+                    wc_physics_reg_weight=wc_phys_reg,
+                    wc_physics_drop_tol=wc_drop_tol,
+                    target_kind="joint",
                 )
                 pt_va, _ = predict_torch_model(mt, X_seq[va_mask], static_all[va_mask], device)
                 _, t_inf_ms = predict_torch_model(mt, X_seq[te_mask], static_all[te_mask], device)
@@ -593,6 +688,22 @@ def _train_production_phase2(
         prod_all, meta_te_dca, cache_path=dca_cache_path
     )
     sync_artifact(dca_cache_path, cfg.paths.models_dir, sync_dir)
+
+    # Pre-cutoff (< test_cutoff) CRMP + Koval standalone baseline & diagnostics
+    crmp_koval_baseline = None
+    if inj_df is not None:
+        cb_path = cfg.paths.models_dir / "crmp_koval_baseline.pkl"
+        crmp_pre, koval_pre, _, _ = _export_pre_cutoff_physics(
+            prod_all, inj_df, cfg, save_model_path=cb_path, sync_dir=sync_dir
+        )
+        crmp_koval_baseline = {"crmp": crmp_pre, "koval": koval_pre}
+    if crmp_model_train is not None and koval_model_train is not None:
+        ct_path = cfg.paths.models_dir / "crmp_model_train.pkl"
+        kt_path = cfg.paths.models_dir / "koval_model_train.pkl"
+        atomic_save_joblib(crmp_model_train, ct_path)
+        atomic_save_joblib(koval_model_train, kt_path)
+        sync_artifact(ct_path, cfg.paths.models_dir, sync_dir)
+        sync_artifact(kt_path, cfg.paths.models_dir, sync_dir)
 
     # Workstream 2B: Stage-1 Uptime Hurdle model trained strictly < test_cutoff
     uptime_ds = build_calendar_uptime_dataset(
@@ -649,7 +760,13 @@ def _train_production_phase2(
         "model_family": cfg.model.model_family,
         "decoupled_targets": decoupled,
         "pruning_preset": pruning,
+        "oil_pruning_preset": oil_pr,
+        "wc_pruning_preset": wc_pr,
         "monotonic_quantiles": monotonic,
+        "oil_monotonic_quantiles": oil_mono,
+        "wc_monotonic_quantiles": wc_mono,
+        "wc_physics_reg_weight": wc_phys_reg,
+        "wc_physics_drop_tol": wc_drop_tol,
         "blend_weights": {
             "gru": cfg.model.blend_gru_weight,
             "tcn": cfg.model.blend_tcn_weight,
@@ -662,6 +779,7 @@ def _train_production_phase2(
         "uptime_ml_mode": uptime_ml_mode,
         "uptime_naive_mode": uptime_naive_mode,
         "test_cutoff": cfg.splits.test_cutoff,
+        "sklearn_version": sklearn.__version__,
         "device": str(device),
         "amp": bool(cfg.model.use_amp),
     }
@@ -679,10 +797,17 @@ def _train_production_phase2(
         "tcn_wc_models": tcn_wc_models,
         "gbr_model": gbr_prod,
         "arps_model": arps,
+        "crmp_koval_baseline": crmp_koval_baseline,
+        "crmp_model_train": crmp_model_train,
+        "koval_model_train": koval_model_train,
         "uptime_bundle": uptime_bundle,
         "val_oof_df": val_oof_df,
         "decoupled_targets": decoupled,
         "pruning_preset": pruning,
+        "oil_pruning_preset": oil_pr,
+        "wc_pruning_preset": wc_pr,
+        "oil_monotonic_quantiles": oil_mono,
+        "wc_monotonic_quantiles": wc_mono,
     }
 
 
@@ -694,6 +819,10 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
             manifest = json.load(fh)
     decoupled = bool(manifest.get("decoupled_targets", cfg.model.decoupled_targets))
     pruning = str(manifest.get("pruning_preset", cfg.model.pruning_preset))
+    oil_pr = str(manifest.get("oil_pruning_preset", cfg.model.oil_pruning_preset or pruning))
+    wc_pr = str(manifest.get("wc_pruning_preset", cfg.model.wc_pruning_preset or pruning))
+    oil_mono = bool(manifest.get("oil_monotonic_quantiles", cfg.model.resolved_oil_monotonic()))
+    wc_mono = bool(manifest.get("wc_monotonic_quantiles", cfg.model.resolved_wc_monotonic()))
 
     import joblib
     scaler = PreCutoffScaler.load(cfg.paths.models_dir / "scalers_h30.pkl")
@@ -726,6 +855,12 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
     gbr_model = PooledQuantileHistGBR.load(cfg.paths.models_dir / "gbr_h30.pkl")
     arps_path = cfg.paths.models_dir / "arps_baseline.pkl"
     arps_model = joblib.load(arps_path) if arps_path.exists() else None
+    cb_path = cfg.paths.models_dir / "crmp_koval_baseline.pkl"
+    crmp_koval_baseline = joblib.load(cb_path) if cb_path.exists() else None
+    ct_path = cfg.paths.models_dir / "crmp_model_train.pkl"
+    kt_path = cfg.paths.models_dir / "koval_model_train.pkl"
+    crmp_model_train = joblib.load(ct_path) if ct_path.exists() else None
+    koval_model_train = joblib.load(kt_path) if kt_path.exists() else None
     up_path = cfg.paths.models_dir / "uptime_model.pkl"
     uptime_bundle = None
     if up_path.exists():
@@ -747,11 +882,18 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
         "tcn_wc_models": tcn_wc_models,
         "gbr_model": gbr_model,
         "arps_model": arps_model,
+        "crmp_koval_baseline": crmp_koval_baseline,
+        "crmp_model_train": crmp_model_train,
+        "koval_model_train": koval_model_train,
         "uptime_bundle": uptime_bundle,
         "val_oof_df": val_oof_df,
         "cv_oof_df": cv_oof_df,
         "decoupled_targets": decoupled,
         "pruning_preset": pruning,
+        "oil_pruning_preset": oil_pr,
+        "wc_pruning_preset": wc_pr,
+        "oil_monotonic_quantiles": oil_mono,
+        "wc_monotonic_quantiles": wc_mono,
     }
 
 
@@ -761,7 +903,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--steps",
         nargs="+",
         default=["all"],
-        choices=["all", *ALL_STEPS, *PHASE2_EXTRA_STEPS],
+        choices=["all", *ALL_STEPS, *PHASE2_EXTRA_STEPS, *PHASE3A_EXTRA_STEPS],
         help="Pipeline stages to execute (default: all).",
     )
     parser.add_argument(
@@ -836,11 +978,22 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     raw = load_raw_volve(cfg.paths.raw_excel)
     field_wi_df = build_field_water_injection(raw)
+    inj_df = build_per_injector_daily(raw)
     prod_all = prepare_producer_daily(
         raw,
         excluded_producers=cfg.features.excluded_producers,
         min_on_stream_hrs=cfg.features.min_on_stream_hrs,
     )
+
+    if "physics" in requested:
+        cb_path = cfg.paths.models_dir / "crmp_koval_baseline.pkl"
+        _, _, crmp_df, koval_df = _export_pre_cutoff_physics(
+            prod_all, inj_df, cfg, save_model_path=cb_path, sync_dir=sync_dir
+        )
+        print(f"\n=== Pre-Cutoff CRMP Connectivity Parameters (< {cfg.splits.test_cutoff}) ===")
+        print(crmp_df.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
+        print(f"\n=== Pre-Cutoff Koval Fractional-Flow Parameters (< {cfg.splits.test_cutoff}) ===")
+        print(koval_df.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
 
     if "audit" in requested:
         audit_df = audit_gauge_health(
@@ -874,7 +1027,22 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     # Pre-cutoff CV selection (strictly < 2015-06-01)
     saved_sel: Optional[Dict[str, Any]] = None
-    if "phase2_cv" in requested and not args.skip_train:
+    if "phase3_cv" in requested and not args.skip_train:
+        base_sel = _load_saved_selection(cfg)
+        if base_sel is not None:
+            _apply_selected_config(cfg, base_sel)
+        elif args.smoke:
+            cfg.features.target_mode = "median_log1p"
+            cfg.model.model_family = "blend_all"
+            cfg.model.blend_gru_weight = 0.5
+            cfg.model.blend_tcn_weight = 0.25
+            cfg.model.blend_gbr_weight = 0.25
+        p3_res = run_phase3_cv(
+            prod_all, field_wi_df, inj_df, cfg, smoke=args.smoke, resume=args.resume, sync_dir=sync_dir
+        )
+        saved_sel = p3_res["selected"]
+        _apply_selected_config(cfg, saved_sel)
+    elif "phase2_cv" in requested and not args.skip_train:
         base_sel = _load_saved_selection(cfg)
         if base_sel is not None:
             _apply_selected_config(cfg, base_sel)
@@ -898,30 +1066,58 @@ def main(argv: Optional[List[str]] = None) -> None:
                 f"\nLoaded CV-selected config: {saved_sel.get('model_label', cfg.model.model_family)} | "
                 f"feat={saved_sel.get('feature_set', cfg.features.feature_set)} | "
                 f"target={saved_sel.get('target_mode', cfg.features.target_mode)} | "
-                f"decoupled={cfg.model.decoupled_targets} | pruning={cfg.model.pruning_preset} | "
-                f"monotonic={cfg.model.monotonic_quantiles}"
+                f"decoupled={cfg.model.decoupled_targets} | "
+                f"oil={cfg.model.resolved_oil_pruning()}/mono={cfg.model.resolved_oil_monotonic()} | "
+                f"wc={cfg.model.resolved_wc_pruning()}/mono={cfg.model.resolved_wc_monotonic()}"
             )
 
     need_main = any(
-        s in requested for s in ("train", "phase2_train", "eval", "calibrate", "step6c", "portfolio_mc", "step7a", "step7b", "cqr_oof")
+        s in requested
+        for s in ("train", "phase2_train", "phase3_train", "eval", "calibrate", "step6c", "portfolio_mc", "step7a", "step7b", "cqr_oof")
     )
     if not need_main:
         print(f"\nDone in {time.perf_counter() - t_total:.1f}s.")
         return
 
     need_dataset = any(
-        s in requested for s in ("train", "phase2_train", "eval", "step7a", "step7b", "cqr_oof")
+        s in requested for s in ("train", "phase2_train", "phase3_train", "eval", "step7a", "step7b", "cqr_oof")
     )
-    dataset = _build_main_dataset(prod_all, field_wi_df, cfg) if need_dataset else None
+    # Allow cached post-processing (`step6c`, `portfolio_mc` with `--skip-train`) without loading sklearn pickles
+    only_cached_post = args.skip_train and all(s in ("step6c", "portfolio_mc") for s in requested)
+    artifacts: Optional[Dict[str, Any]] = None
+    if any(s in requested for s in ("eval", "calibrate", "step6c", "portfolio_mc", "step7a", "cqr_oof")) and not only_cached_post and not any(s in requested for s in ("train", "phase2_train", "phase3_train")):
+        artifacts = _load_cached_artifacts(cfg, device)
+        print(f"\nLoaded cached checkpoints & scalers from {cfg.paths.models_dir}")
+
+    # For v3_crm_physics, fit CRMP+Koval strictly < val_start (matching PreCutoffScaler) for training/eval
+    crmp_train: Optional[CRMPModel] = None
+    koval_train: Optional[KovalFractionalFlowModel] = None
+    if need_dataset and cfg.features.feature_set == "v3_crm_physics":
+        if artifacts is not None and artifacts.get("crmp_model_train") is not None and artifacts.get("koval_model_train") is not None:
+            crmp_train = artifacts["crmp_model_train"]
+            koval_train = artifacts["koval_model_train"]
+        else:
+            crmp_train = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.val_start)
+            koval_train = KovalFractionalFlowModel().fit(prod_all, crmp_train, inj_df, fit_cutoff=cfg.splits.val_start)
+
+    dataset = (
+        _build_main_dataset(
+            prod_all,
+            field_wi_df,
+            cfg,
+            inj_df=inj_df,
+            crmp_model=crmp_train,
+            koval_model=koval_train,
+        )
+        if need_dataset
+        else None
+    )
     if dataset is not None:
         tr_mask, va_mask, te_mask, tr_gbr_mask = _split_masks(dataset, cfg)
     else:
         tr_mask = va_mask = te_mask = tr_gbr_mask = None
 
-    # Allow cached post-processing (`step6c`, `portfolio_mc` with `--skip-train`) without loading sklearn pickles
-    only_cached_post = args.skip_train and all(s in ("step6c", "portfolio_mc") for s in requested)
-    artifacts: Optional[Dict[str, Any]] = None
-    if "phase2_train" in requested and not args.skip_train:
+    if ("phase2_train" in requested or "phase3_train" in requested) and not args.skip_train:
         assert dataset is not None
         up_ml_mode = str(saved_sel.get("uptime_ml_model", "hurdle_cls_cond")) if saved_sel else "hurdle_cls_cond"
         up_nai_mode = str(saved_sel.get("uptime_naive_model", "naive_trailing_30d")) if saved_sel else "naive_trailing_30d"
@@ -929,13 +1125,11 @@ def main(argv: Optional[List[str]] = None) -> None:
             dataset, prod_all, field_wi_df, cfg, device,
             resume=args.resume, sync_dir=sync_dir,
             uptime_ml_mode=up_ml_mode, uptime_naive_mode=up_nai_mode,
+            inj_df=inj_df, crmp_model_train=crmp_train, koval_model_train=koval_train,
         )
     elif "train" in requested and not args.skip_train:
         assert dataset is not None
         artifacts = _train_production(dataset, prod_all, cfg, device)
-    elif any(s in requested for s in ("eval", "calibrate", "step6c", "portfolio_mc", "step7a", "cqr_oof")) and not only_cached_post:
-        artifacts = _load_cached_artifacts(cfg, device)
-        print(f"\nLoaded cached checkpoints & scalers from {cfg.paths.models_dir}")
 
     if "cqr_oof" in requested:
         val_oof_ref = artifacts["val_oof_df"] if artifacts is not None else None
@@ -949,6 +1143,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         scaler: PreCutoffScaler = artifacts["scaler"]
         decoupled = bool(artifacts.get("decoupled_targets", cfg.model.decoupled_targets))
         pruning = str(artifacts.get("pruning_preset", cfg.model.pruning_preset))
+        oil_pr = str(artifacts.get("oil_pruning_preset", cfg.model.resolved_oil_pruning()))
+        wc_pr = str(artifacts.get("wc_pruning_preset", cfg.model.resolved_wc_pruning()))
         arps_model: Optional[PeakAnchoredArpsBaseline] = artifacts["arps_model"]
 
         X_seq, static_all, _, regimes = scaler.transform(dataset)
@@ -971,6 +1167,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             device,
             decoupled_targets=decoupled,
             pruning_preset=pruning,
+            oil_pruning_preset=oil_pr,
+            wc_pruning_preset=wc_pr,
         )
         inf_timings["Ensemble_Total"] = (time.perf_counter() - t0_inf) * 1000.0
 
@@ -1026,6 +1224,24 @@ def main(argv: Optional[List[str]] = None) -> None:
             cache_path=cfg.paths.models_dir / "rolling_dca_cache.pkl",
         )
 
+        # Standalone CRMP + Koval Physics Baseline (fit strictly < test_cutoff)
+        cb = artifacts.get("crmp_koval_baseline")
+        if cb is not None and isinstance(cb, dict) and "crmp" in cb and "koval" in cb:
+            crmp_eval, koval_eval = cb["crmp"], cb["koval"]
+        else:
+            crmp_eval, koval_eval, _, _ = _export_pre_cutoff_physics(
+                prod_all, inj_df, cfg, save_model_path=cfg.paths.models_dir / "crmp_koval_baseline.pkl", sync_dir=sync_dir
+            )
+        if not (cfg.paths.tables_dir / "crmp_parameters.csv").exists() or not (cfg.paths.figures_dir / "crmp_connectivity.png").exists():
+            c_df_e = crmp_eval.to_parameters_df()
+            atomic_save_csv(c_df_e, cfg.paths.tables_dir / "crmp_parameters.csv")
+            atomic_save_csv(koval_eval.to_parameters_df(), cfg.paths.tables_dir / "koval_parameters.csv")
+            plot_crmp_connectivity(c_df_e, cfg.paths.figures_dir / "crmp_connectivity.png", show=False)
+
+        phys_te_df = predict_crmp_koval_baseline(meta_te, prod_all, inj_df, crmp_eval, koval_eval)
+        pred_df["oil_crmp_koval"] = phys_te_df["crm_q_oil_pred"].to_numpy(dtype=np.float64)
+        pred_df["wc_koval"] = phys_te_df["koval_wc_pred"].to_numpy(dtype=np.float64)
+
         # Strict non-crossing assertion on raw outputs
         assert (pred_df["oil_P90_low"] <= pred_df["oil_P50_mid"] + 1e-6).all()
         assert (pred_df["oil_P50_mid"] <= pred_df["oil_P10_high"] + 1e-6).all()
@@ -1035,10 +1251,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         extra_oil = {
             "Oil Arps (%)": "oil_arps",
             "Oil Rolling DCA (%)": "oil_rolling_dca",
+            "Oil CRMP+Koval (%)": "oil_crmp_koval",
             "Oil Q-HistGBR (%)": "oil_gbr_p50",
             "Oil Q-GRU (%)": "oil_gru_p50",
         }
-        extra_wc = {"WC Q-HistGBR (pts)": "wc_gbr_p50", "WC Q-GRU (pts)": "wc_gru_p50"}
+        extra_wc = {
+            "WC Koval (pts)": "wc_koval",
+            "WC Q-HistGBR (pts)": "wc_gbr_p50",
+            "WC Q-GRU (pts)": "wc_gru_p50",
+        }
         sb5 = build_step5_scoreboard(
             pred_df,
             all_seed_oil_p50=seed_oil_p50,
@@ -1153,6 +1374,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                 min_well_samples=cfg.features.min_well_samples,
                 min_on_stream_hrs=cfg.features.min_on_stream_hrs,
                 excluded_producers=cfg.features.excluded_producers,
+                inj_df=inj_df if cfg.features.feature_set == "v3_crm_physics" else None,
+                crmp_model=artifacts.get("crmp_model_train") or crmp_train,
+                koval_model=artifacts.get("koval_model_train") or koval_train,
             )
             tc_ts = pd.Timestamp(cfg.splits.test_cutoff)
             up_bundle = artifacts.get("uptime_bundle")
@@ -1192,6 +1416,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 device,
                 decoupled_targets=bool(artifacts.get("decoupled_targets", cfg.model.decoupled_targets)),
                 pruning_preset=str(artifacts.get("pruning_preset", cfg.model.pruning_preset)),
+                oil_pruning_preset=str(artifacts.get("oil_pruning_preset", cfg.model.resolved_oil_pruning())),
+                wc_pruning_preset=str(artifacts.get("wc_pruning_preset", cfg.model.resolved_wc_pruning())),
             )
             s2_meta_te = cal_s2_ds.meta.loc[s2_te].copy().reset_index(drop=True)
             s2_oil_q, _ = invert_predictions(s2_raw, s2_meta_te, target_mode=cfg.features.target_mode)
@@ -1368,6 +1594,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         )
         decoupled = bool(artifacts.get("decoupled_targets", cfg.model.decoupled_targets))
         pruning = str(artifacts.get("pruning_preset", cfg.model.pruning_preset))
+        oil_pr = str(artifacts.get("oil_pruning_preset", cfg.model.resolved_oil_pruning()))
+        wc_pr = str(artifacts.get("wc_pruning_preset", cfg.model.resolved_wc_pruning()))
         perm_blend_df = run_blend_permutation_importance(
             artifacts["gru_models"],
             artifacts["tcn_models"],
@@ -1382,6 +1610,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             seed=42,
             decoupled_targets=decoupled,
             pruning_preset=pruning,
+            oil_pruning_preset=oil_pr,
+            wc_pruning_preset=wc_pr,
             gru_oil_models=artifacts.get("gru_oil_models"),
             gru_wc_models=artifacts.get("gru_wc_models"),
             tcn_oil_models=artifacts.get("tcn_oil_models"),
@@ -1405,6 +1635,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             seed=42,
             decoupled_targets=decoupled,
             pruning_preset=pruning,
+            oil_pruning_preset=oil_pr,
+            wc_pruning_preset=wc_pr,
             gru_oil_models=artifacts.get("gru_oil_models"),
             gru_wc_models=artifacts.get("gru_wc_models"),
         )
@@ -1435,7 +1667,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             )
             well_regime_ref = sc_tmp.well_regime
         hor_df = run_horizon_benchmark(
-            prod_all, field_wi_df, cfg, well_regime_ref, resume=args.resume, sync_dir=sync_dir
+            prod_all, field_wi_df, cfg, well_regime_ref, resume=args.resume, sync_dir=sync_dir, inj_df=inj_df
         )
         hor_df.to_csv(cfg.paths.tables_dir / "step7b_horizons.csv", index=False)
         plot_step7b_horizons(hor_df, cfg.paths.figures_dir / "step7b_horizon_decay.png", show=args.show)
