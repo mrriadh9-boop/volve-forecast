@@ -1,9 +1,9 @@
 # `volve-forecast` — Living Project State Ledger
 
-> **Updated:** 2026-12-22 | **Active Branch:** `main` (`v0.4.0`) | **Active `outputs/` Baseline:** `v0.4.0`
+> **Updated:** 2026-12-22 | **Active Branch:** `phase3b-subsurface-opm` | **Active `outputs/` Baseline:** `v0.4.0`
 
 ## 1. Repo & Environment
-- **Git & Versions:** `origin` = `github.com/mrriadh9-boop/volve-forecast.git`; branches: `main` *(active, `v0.4.0`)*, `phase3a-crm-physics` *(merged)*, `phase2-v0.3.0` (`443b07e`); tags: `v0.2.0` (`03b0ac0`), `v0.3.0` (`91a414e`), **`v0.4.0`** *(Phase 3A + 3A.1 release)*.
+- **Git & Versions:** `origin` = `github.com/mrriadh9-boop/volve-forecast.git`; branches: `phase3b-subsurface-opm` *(active Gate 0, off `v0.4.0`)*, `main` (`v0.4.0`), `phase3a-crm-physics` *(merged)*, `phase2-v0.3.0` (`443b07e`); tags: `v0.2.0` (`03b0ac0`), `v0.3.0` (`91a414e`), **`v0.4.0`** *(Phase 3A + 3A.1 release)*.
 - **Local Machine:** Windows, `C:\Python312\python.exe` (Python 3.12.3, **no `.venv`**), PyTorch `2.6.0+cu118`, `scikit-learn==1.8.0`, `scipy==1.17.0`, `pandas==3.0.0`, NVIDIA GTX 1650 (4 GB VRAM).
 - **Colab Pro L4:** 22 GB VRAM; `scikit-learn==1.8.0` pinned in `notebooks/colab_phase2_runner.ipynb` & `colab_phase3a_runner.ipynb` (CSV-cached fallbacks kept; final `v0.4.0` artifacts unpacked from `phase3a_artifacts (1).zip`).
 - **Pytest Counts:** Local full (`python -m pytest -v`, Excel present) = **`65 passed`** (`v0.4.0`; `v0.3.0` = `56`, `v0.2.0` = `32`); CI mode (`VOLVE_SKIP_REAL_DATA=1` / `.github/workflows/ci.yml`) = **`63 passed, 2 skipped`** (only the 2 real-Excel checks in `tests/test_leakage.py` skipped).
@@ -16,7 +16,7 @@
   - *WC Mean Error (pts)* = unweighted macro well-mean MAE in percentage points: `(1/|W|) * sum_w (100/N_w * sum |w - w_hat|)`.
   - *Booked Calendar Oil (Step 6C):* exact identity `(u_hat*r_hat - u*r) = (u_hat - u)*r_hat + u*(r_hat - r)`; always report `MEAN |Well Err|` to prevent cross-well sign cancellation. Non-crossing quantiles enforced (`0 <= P90 <= P50 <= P10`, `WC in [0, 1]`).
 - **Zero-Leakage CV & Horizon Routing Gates:** Candidates promote strictly on 3-fold expanding pre-cutoff CV (`< 2015-06-01`, `N=1,100` active OOF / `1,365` uptime OOF). `H=90` routing in Step 7B is driven strictly by `phase3_cv_h90.csv` (all 4 metrics: Oil, WC, Oil Winkler, WC Winkler must beat `joint_v1_baseline_h90`), never blind-test metrics.
-- **`.gitignore` Hygiene:** Never track `data/raw/*.xlsx|xls|csv`, `models/*.pt|pth|pkl|joblib|npz|csv`, `models/manifest.json`, `outputs_smoke/`, `models_smoke/`, `models/*_cv_ckpt/`, `models/step7b_ckpt_*.csv`, `phase2_artifacts*/`, or `phase3a_artifacts*/`.
+- **`.gitignore` Hygiene:** Never track `data/raw/*.xlsx|xls|csv`, `data/subsurface/`, `data/norne/`, `*.las|LAS|dlis|DLIS`, `*.DATA` *(except `!tests/**/*.DATA`)*, `*.EGRID|INIT|UNSMRY|SMSPEC|UNRST|PRT|DBG|RFT|RSSPEC`, `models/*.pt|pth|pkl|joblib|npz|csv`, `models/manifest.json`, `outputs_smoke/`, `outputs_phase3b_smoke/`, `models_smoke/`, `models/*_cv_ckpt/`, `models/step7b_ckpt_*.csv`, `phase2_artifacts*/`, `phase3a_artifacts*/`, or `phase3b_artifacts*/`.
 
 ## 3. Compact Version Scoreboard
 | Version | Compute & Scope | Oil All-5 / Cont / F-1 C | WC All-5 | CQR Oil / WC Cov | Cum Oil / MC / Booked 6C / Step 7B | Pytest (Loc/CI) |
@@ -45,12 +45,13 @@
 - **Gemini (Top Orchestrator):** Architecture, research strategy, audit/promotion gates, phase specs, release sign-off.
 - **Antigravity — Neon Extra High + Helium High (Executor):** Code, tests, local smoke/post-processing, artifact packaging, git hygiene, docs.
 - **Local Laptop (Windows GTX 1650, `C:\Python312\python.exe`):** Builds, `pytest`, isolated `--smoke` checks, cached `--skip-train` post-processing.
-- **Colab Pro L4 (Primary account, `scikit-learn==1.8.0`):** Heavy CV sweeps, 5-seed training, Step 7B multi-horizon runs, atomic `--resume` / `--sync-dir`.
-- **2nd Colab Account:** Reserved strictly for **Phase 3B (OPM Flow)** reservoir simulation workloads.
+- **Primary Colab Pro (CPU High-RAM & L4, `scikit-learn==1.8.0`):** Handles **CPU High-RAM** (OPM Flow / Norne — no GPU needed) and **L4** (heavy multi-seed ML CV sweeps, 5-seed training, Step 7B multi-horizon runs, atomic `--resume` / `--sync-dir`).
+- **2nd Colab Account:** Optional overflow only.
 - **Workflow Reminder:** Update `PROJECT_STATE.md` (`<= 150` lines) at every phase handoff or hotfix.
 
 ## 6. Current Active Step & Watch-Items
-- **Active Step:** **`v0.4.0` released on `main`!** Ready to open **Phase 3B (Volve subsurface integration + OPM Flow `Norne` reservoir simulation benchmark on the reserved 2nd Colab account)**.
+- **Active Step:** **Phase 3B Gate 0 feasibility check in progress** on `phase3b-subsurface-opm` (`outputs/` baseline locked at `v0.4.0`). Local inventory & wheel dry-run logged in `PHASE3B_FEASIBILITY.md`; `notebooks/colab_phase3b_feasibility.ipynb` scaffolded for primary Colab Pro **CPU High-RAM** execution (pending run & report handback).
+- **Watch — Volve Subsurface LAS vs. DLIS Split:** No local `.las`/`.dlis`/petrophysical/tops/survey files yet (only `Volve production data.xlsx`). Verify LAS vs. DLIS availability, curves, and depth basis for `15/9-F-14`, `15/9-F-4`, and `15/9-F-5` upon Equinor Volve download.
 - **Finding / Watch — `H=90` Neural `Q-GRU` WC Extrapolation:** Under late-life regime shift, `joint_v3_crm_physics` `H=90` `Q-GRU` WC hit `8.84 pts` (pulling Blend to `8.12 pts` vs Naive `7.85 pts`), while `Q-HistGBR` (`6.65 pts`) and standalone Koval (`6.36 pts`) beat Naive by `1.2–1.5 pts`. Investigate Koval-residual / bounded WC parameterization via pre-cutoff CV in future work.
 - **Finding / Watch — `15/9-F-12` CRMP PDG Fallback (`r2_liq_train = -0.079`):** Post-`2010-10-11` PDG failure forces `J_bhp = 0.0` (`tau=365d`, `f_F4=0.784`, `f_F5=0.093`), yielding `25.89%` standalone CRMP Oil error on F-12 (vs `9.22%` on `15/9-F-11`, beating ML Blend `11.63%`).
 - **Finding / Watch — Young-Well Koval `K_val = 25.0` Bound:** `15/9-F-11` (`W_max=0.906 Mm3`) & `15/9-F-15 D` (`W_max=0.093 Mm3`) hit the `[1.05, 25.0]` upper bound pre-cutoff due to low cumulative water throughput.
