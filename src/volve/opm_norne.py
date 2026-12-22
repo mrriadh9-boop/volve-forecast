@@ -2087,36 +2087,68 @@ def list_unrst_report_steps(unrst_path: Path | str) -> List[Tuple[int, dt.date]]
         raise FileNotFoundError(f"UNRST file not found: {p}")
     errors: List[str] = []
 
-    try:
-        from resdata.resfile import ResdataFile
-
-        rf = ResdataFile(str(p))
-        steps = list(rf.get_report_steps())
-        dates = []
-        for s in steps:
-            d = rf.iget_restart_sim_time(s) if hasattr(rf, "iget_restart_sim_time") else None
-            if d is None and hasattr(rf, "get_restart_sim_time"):
-                d = rf.get_restart_sim_time(s)
-            if d is not None:
-                dates.append((int(s), _coerce_date(d)))
-        if dates:
-            return sorted(dates, key=lambda x: x[0])
-    except Exception as exc:
-        errors.append(f"resdata: {type(exc).__name__}: {exc}")
-
+    # Tier 1: opm.io.ecl.ERst (report_steps already lists valid saved steps; no has_report_step() in 2026.10)
     try:
         from opm.io.ecl import ERst
 
         rst = ERst(str(p))
-        steps = list(rst.report_steps)
+        steps = [int(s) for s in rst.report_steps]
         out: List[Tuple[int, dt.date]] = []
         for s in steps:
-            if rst.has_report_step(s):
-                hdr = rst["INTEHEAD", s]
-                day, mon, year = int(hdr[64]), int(hdr[65]), int(hdr[66])
-                out.append((int(s), dt.date(year, mon, day)))
-        return sorted(out, key=lambda x: x[0])
+            hdr = rst["INTEHEAD", s]
+            day, mon, year = int(hdr[64]), int(hdr[65]), int(hdr[66])
+            out.append((s, dt.date(year, mon, day)))
+        if out:
+            return sorted(out, key=lambda x: x[0])
     except Exception as exc:
         errors.append(f"opm: {type(exc).__name__}: {exc}")
+
+    # Tier 2: resdata.resfile.ResdataFile (uses count()/iget_named_kw(), no get_report_steps() in 7.x)
+    try:
+        from resdata.resfile import ResdataFile
+
+        rf = ResdataFile(str(p))
+        n_ih = int(rf.count("INTEHEAD")) if hasattr(rf, "count") else 0
+        if n_ih > 0:
+            has_seq = hasattr(rf, "count") and int(rf.count("SEQNUM")) == n_ih
+            rep_list = list(rf.report_steps) if hasattr(rf, "report_steps") else []
+            out_rd: List[Tuple[int, dt.date]] = []
+            for k in range(n_ih):
+                hdr = rf.iget_named_kw("INTEHEAD", k)
+                day, mon, year = int(hdr[64]), int(hdr[65]), int(hdr[66])
+                if has_seq:
+                    step_num = int(rf.iget_named_kw("SEQNUM", k)[0])
+                elif k < len(rep_list):
+                    step_num = int(rep_list[k])
+                elif hasattr(rf, "iget_report_step"):
+                    step_num = int(rf.iget_report_step(k))
+                else:
+                    step_num = k
+                out_rd.append((step_num, dt.date(year, mon, day)))
+            if out_rd:
+                return sorted(out_rd, key=lambda x: x[0])
+    except Exception as exc:
+        errors.append(f"resdata: {type(exc).__name__}: {exc}")
+
+    # Tier 3: pure-Python resfo streaming fallback (bundled with resdata 7.x)
+    try:
+        import resfo
+
+        cur_step: Optional[int] = None
+        out_rf: List[Tuple[int, dt.date]] = []
+        for entry in resfo.lazy_read(str(p)):
+            kw = str(entry.read_keyword()).strip().upper()
+            if kw == "SEQNUM":
+                arr = entry.read_array()
+                cur_step = int(arr[0])
+            elif kw == "INTEHEAD" and cur_step is not None:
+                arr = entry.read_array()
+                day, mon, year = int(arr[64]), int(arr[65]), int(arr[66])
+                out_rf.append((cur_step, dt.date(year, mon, day)))
+                cur_step = None
+        if out_rf:
+            return sorted(out_rf, key=lambda x: x[0])
+    except Exception as exc:
+        errors.append(f"resfo: {type(exc).__name__}: {exc}")
 
     raise RuntimeError(f"Could not inspect UNRST report steps in {p}. Errors: {errors}")

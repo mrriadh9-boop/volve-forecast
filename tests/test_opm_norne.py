@@ -421,3 +421,50 @@ def test_step1_collapse_check() -> None:
     res_bad = check_step1_collapse(pre, post_bad, t_cut=NORNE_DEFAULT_TCUT)
     assert res_bad["collapse_detected"] is True
     assert "COLLAPSE ALERT" in res_bad["status_msg"]
+
+
+def test_list_unrst_report_steps_mocked_erst(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ERst 2026.10 API compatibility (no has_report_step() method)."""
+    import sys
+    import types
+    from volve.opm_norne import list_unrst_report_steps
+
+    dummy_unrst = tmp_path / "NORNE_HIST_REF.UNRST"
+    dummy_unrst.write_bytes(b"")
+
+    def _make_ih(d: int, m: int, y: int) -> list[int]:
+        arr = [0] * 70
+        arr[64], arr[65], arr[66] = d, m, y
+        return arr
+
+    data = {
+        220: _make_ih(1, 12, 2005),
+        218: _make_ih(1, 9, 2005),
+    }
+
+    class _FakeERst:
+        def __init__(self, _path: str) -> None:
+            self.report_steps = [220, 218]
+
+        def __getitem__(self, key: tuple[str, int]) -> list[int]:
+            kw, step = key
+            assert kw == "INTEHEAD"
+            return data[step]
+
+    # Build fake opm.io.ecl module hierarchy
+    fake_opm = types.ModuleType("opm")
+    fake_io = types.ModuleType("opm.io")
+    fake_ecl = types.ModuleType("opm.io.ecl")
+    fake_ecl.ERst = _FakeERst  # type: ignore[attr-defined]
+    fake_io.ecl = fake_ecl  # type: ignore[attr-defined]
+    fake_opm.io = fake_io  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "opm", fake_opm)
+    monkeypatch.setitem(sys.modules, "opm.io", fake_io)
+    monkeypatch.setitem(sys.modules, "opm.io.ecl", fake_ecl)
+
+    steps = list_unrst_report_steps(dummy_unrst)
+    assert steps == [
+        (218, dt.date(2005, 9, 1)),
+        (220, dt.date(2005, 12, 1)),
+    ]
