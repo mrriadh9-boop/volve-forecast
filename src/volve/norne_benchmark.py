@@ -1165,6 +1165,62 @@ def _ml_pred_df_to_scoreboard_panel(pred_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _build_norne_ml_split_masks(
+    meta: pd.DataFrame,
+    train_end_excl: pd.Timestamp,
+    val_start: pd.Timestamp,
+    test_start: pd.Timestamp,
+    test_end_incl: pd.Timestamp,
+    active_oil_threshold: float = FLOWING_OIL_RATE_THRESHOLD_SM3D,
+) -> Dict[str, np.ndarray]:
+    """Build strictly causal split masks with Volve Stage-2 active-to-active oil filtering.
+
+    Oil training and early-stopping masks (``tr_oil_nn``, ``va_oil_nn``, ``tr_oil_gbr``)
+    retain ONLY started active-to-active rows (``oil_actual > 1.0`` AND
+    ``anchor_oil > 1.0`` Sm3/d), mirroring ``tr_wc`` and Volve Stage-2 parity.
+    Blind evaluation ``te_mask`` is unfiltered so all 15 months x 10 wells are scored.
+    """
+    td = meta["target_date"]
+    has_st = meta["has_started"].to_numpy(dtype=bool)
+    wc_val = meta["wc_valid"].to_numpy(dtype=bool)
+    oil_act = meta["oil_actual"].to_numpy(dtype=np.float64) > float(active_oil_threshold)
+    anc_act = meta["anchor_oil"].to_numpy(dtype=np.float64) > float(active_oil_threshold)
+    oil_active_pair = oil_act & anc_act
+
+    tr_nn = (td < val_start).to_numpy(dtype=bool)
+    va_nn = ((td >= val_start) & (td < test_start)).to_numpy(dtype=bool)
+    tr_all = (td < train_end_excl).to_numpy(dtype=bool)
+    te_mask = ((td >= test_start) & (td <= test_end_incl)).to_numpy(dtype=bool)
+
+    return {
+        "tr_nn": tr_nn,
+        "va_nn": va_nn,
+        "tr_all": tr_all,
+        "te_mask": te_mask,
+        "oil_act": oil_act,
+        "anc_act": anc_act,
+        "oil_active_pair": oil_active_pair,
+        "tr_oil_started_nn": tr_nn & has_st,
+        "va_oil_started_nn": va_nn & has_st,
+        "tr_oil_started_gbr": tr_all & has_st,
+        "tr_oil_nn": tr_nn & has_st & oil_active_pair,
+        "va_oil_nn": va_nn & has_st & oil_active_pair,
+        "tr_wc_nn": tr_nn & has_st & wc_val,
+        "va_wc_nn": va_nn & has_st & wc_val,
+        "tr_oil_gbr": tr_all & has_st & oil_active_pair,
+        "tr_wc_gbr": tr_all & has_st & wc_val,
+    }
+
+
+def _safe_range(arr: np.ndarray, mask: np.ndarray) -> Tuple[float, float]:
+    """Return finite ``(min, max)`` of ``arr[mask]`` or ``(nan, nan)`` when empty."""
+    vals = np.asarray(arr[mask], dtype=np.float64)
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return float("nan"), float("nan")
+    return float(vals.min()), float(vals.max())
+
+
 def fit_predict_norne_ml_split(
     ds: Dict[str, Any],
     train_end_excl: pd.Timestamp,
@@ -1179,24 +1235,24 @@ def fit_predict_norne_ml_split(
     """Fit Q-HistGBR, 3-seed Q-GRU, 3-seed Q-TCN & Blend strictly before ``test_start``."""
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     meta = ds["meta_df"]
-    td = meta["target_date"]
-    has_st = meta["has_started"].to_numpy(dtype=bool)
-    wc_val = meta["wc_valid"].to_numpy(dtype=bool)
+    masks = _build_norne_ml_split_masks(meta, train_end_excl, val_start, test_start, test_end_incl)
+    tr_nn = masks["tr_nn"]
+    tr_oil_nn = masks["tr_oil_nn"]
+    va_oil_nn = masks["va_oil_nn"]
+    tr_wc_nn = masks["tr_wc_nn"]
+    va_wc_nn = masks["va_wc_nn"]
+    tr_oil_gbr = masks["tr_oil_gbr"]
+    tr_wc_gbr = masks["tr_wc_gbr"]
+    te_mask = masks["te_mask"]
 
-    tr_nn = (td < val_start).to_numpy(dtype=bool)
-    va_nn = ((td >= val_start) & (td < test_start)).to_numpy(dtype=bool)
-    tr_all = (td < train_end_excl).to_numpy(dtype=bool)
-    te_mask = ((td >= test_start) & (td <= test_end_incl)).to_numpy(dtype=bool)
+    if not (bool(tr_oil_nn.any()) and bool(va_oil_nn.any()) and bool(tr_oil_gbr.any())):
+        raise ValueError(
+            f"Empty active-to-active oil mask for H={horizon_months}m "
+            f"(tr_oil_nn={int(tr_oil_nn.sum())}, va_oil_nn={int(va_oil_nn.sum())}, "
+            f"tr_oil_gbr={int(tr_oil_gbr.sum())})."
+        )
 
-    tr_oil_nn = tr_nn & has_st
-    va_oil_nn = va_nn & has_st
-    tr_wc_nn = tr_nn & has_st & wc_val
-    va_wc_nn = va_nn & has_st & wc_val
-
-    tr_oil_gbr = tr_all & has_st
-    tr_wc_gbr = tr_all & has_st & wc_val
-
-    # Fit scalers strictly on started pre-cutoff training rows (zero unstarted-row distortion)
+    # Fit scalers strictly on active-to-active started pre-cutoff training rows
     scaler_mask = tr_oil_nn if bool(tr_oil_nn.any()) else tr_nn
     X_seq_sc, X_stat_sc, _, _ = _scale_seq_stat_pre_split(ds["X_seq"], ds["X_stat"], scaler_mask, ds["n_cont_stat"], clip_z=4.0)
 
@@ -1208,6 +1264,32 @@ def fit_predict_norne_ml_split(
     X_tab_te = X_tab.loc[te_mask]
     y_oil = ds["y_oil"]
     y_wc = ds["y_wc"]
+
+    # Audit before/after active-to-active oil training mask counts and target ranges
+    mask_audit: Dict[str, Any] = {
+        "n_tr_wc_nn": int(tr_wc_nn.sum()),
+        "n_va_wc_nn": int(va_wc_nn.sum()),
+        "n_tr_wc_gbr": int(tr_wc_gbr.sum()),
+        "n_test": int(te_mask.sum()),
+        "n_spikes_gt5p5_before": int((masks["tr_oil_started_gbr"] & (y_oil > 5.5)).sum()),
+        "n_spikes_gt5p5_after": int((tr_oil_gbr & (y_oil > 5.5)).sum()),
+    }
+    for key, m_started, m_active in (
+        ("tr_oil_nn", masks["tr_oil_started_nn"], tr_oil_nn),
+        ("va_oil_nn", masks["va_oil_started_nn"], va_oil_nn),
+        ("tr_oil_gbr", masks["tr_oil_started_gbr"], tr_oil_gbr),
+    ):
+        b_min, b_max = _safe_range(y_oil, m_started)
+        a_min, a_max = _safe_range(y_oil, m_active)
+        mask_audit[f"n_{key}_started"] = int(m_started.sum())
+        mask_audit[f"n_{key}_active"] = int(m_active.sum())
+        mask_audit[f"n_{key}_removed"] = int((m_started & ~m_active).sum())
+        mask_audit[f"n_{key}_zero_anchor"] = int((m_started & ~masks["anc_act"]).sum())
+        mask_audit[f"n_{key}_shutin_target"] = int((m_started & ~masks["oil_act"]).sum())
+        mask_audit[f"y_oil_{key}_min_before"] = b_min
+        mask_audit[f"y_oil_{key}_max_before"] = b_max
+        mask_audit[f"y_oil_{key}_min_after"] = a_min
+        mask_audit[f"y_oil_{key}_max_after"] = a_max
 
     n_seq_f = X_seq_sc.shape[2]
     n_stat_f = X_stat_sc.shape[1]
@@ -1354,7 +1436,7 @@ def fit_predict_norne_ml_split(
         "Q-TCN": _build_ml_pred_df(meta_te, q_tcn, "Q-TCN", horizon_months),
         "Blend (50/25/25)": _build_ml_pred_df(meta_te, q_blend, "Blend (50/25/25)", horizon_months),
     }
-    return {"preds": preds, "runtimes": runtimes}
+    return {"preds": preds, "runtimes": runtimes, "mask_audit": mask_audit}
 
 
 def calibrate_norne_cqr_aci(
@@ -1715,11 +1797,13 @@ def run_mode2_rolling_benchmark(
     pw_parts: List[pd.DataFrame] = []
     mc_bundles: Dict[int, Dict[str, Any]] = {}
     blind_preds_by_h: Dict[int, Dict[str, pd.DataFrame]] = {}
+    mask_audit_by_h: Dict[int, Dict[str, Any]] = {}
 
     for H in horizons:
         print(f"\n[Mode 2 | H={H}m] Running 3-fold expanding pre-cutoff CV on {device}...")
         oof_by_model: Dict[str, List[pd.DataFrame]] = {m: [] for m in ("Q-HistGBR", "Q-GRU", "Q-TCN", "Blend (50/25/25)")}
         cv_base_panels: Dict[str, List[pd.DataFrame]] = {m: [] for m in ("rolling_naive", "rolling_dca", "rolling_crmp_koval")}
+        fold_mask_audits: List[Dict[str, Any]] = []
 
         # ---- 3-Fold Expanding Pre-Cutoff CV (< T_cut) ----
         for fi, (vs_str, ve_str) in enumerate(cv_folds, start=1):
@@ -1743,6 +1827,7 @@ def run_mode2_rolling_benchmark(
                 test_start=vs_ts, test_end_incl=ve_ts, horizon_months=H,
                 seeds=seeds, max_epochs=max_epochs, device=device,
             )
+            fold_mask_audits.append(ml_f["mask_audit"])
             for mn, mdf in ml_f["preds"].items():
                 oof_by_model[mn].append(mdf)
             print(f"  Fold {fi} ({vs_str}..{ve_str}) done in {time.perf_counter() - t0:.1f}s")
@@ -1786,6 +1871,7 @@ def run_mode2_rolling_benchmark(
             test_start=t_cut_ts, test_end_incl=blind_end, horizon_months=H,
             seeds=seeds, max_epochs=max_epochs, device=device,
         )
+        mask_audit_by_h[int(H)] = {"blind": ml_blind["mask_audit"], "cv_folds": fold_mask_audits}
 
         blind_preds_by_h[H] = {}
         for bn, bdf in base_blind.items():
@@ -1839,6 +1925,7 @@ def run_mode2_rolling_benchmark(
         "per_well_df": per_well_df,
         "mc_bundles": mc_bundles,
         "blind_preds_by_h": blind_preds_by_h,
+        "mask_audit_by_h": mask_audit_by_h,
         "exact_obs_ksm3": exact_obs_ksm3,
     }
 
@@ -2066,14 +2153,14 @@ def _plot_mode2_figure(
         "opm_blind_bhp_frozen_inj (M1)": (-85, 8),
         "opm_blind_lrat_frozen_inj (M1)": (-92, -3),
         "opm_oracle_inj_bhp (M1)": (-82, -13),
-        "Q-HistGBR H=1m": (6, -3),
-        "Q-HistGBR H=3m": (6, -3),
-        "Q-GRU H=1m": (-22, -12),
-        "Q-GRU H=3m": (6, 2),
-        "Q-TCN H=1m": (6, 4),
-        "Q-TCN H=3m": (-32, -12),
-        "Blend (50/25/25) H=1m": (6, -2),
-        "Blend (50/25/25) H=3m": (6, 3),
+        "Q-HistGBR H=1m": (7, -2),
+        "Q-HistGBR H=3m": (-30, 8),
+        "Q-GRU H=1m": (-58, -3),
+        "Q-GRU H=3m": (-22, -14),
+        "Q-TCN H=1m": (6, 6),
+        "Q-TCN H=3m": (-26, 9),
+        "Blend (50/25/25) H=1m": (7, -3),
+        "Blend (50/25/25) H=3m": (-24, -15),
     }
     for lbl, rt, wape, col, mk in pts:
         ax.scatter([rt], [wape], color=col, marker=mk, s=75, alpha=0.9)
@@ -2126,8 +2213,39 @@ def write_phase3b_benchmark_handoff(
     ]
     d1_rows = per_well_cmp.loc[per_well_cmp["well"] == "D-1CH"]
 
+    audit_by_h = mode2_res.get("mask_audit_by_h", {})
+    audit_lines: List[str] = [
+        "## Bugfix Audit Note (Phase 3B-A2.1)",
+        "- **Root Cause (Strict Parity Bugfix — NOT Blind-Test Tuning):** In Phase 3B-A2 (`e3b37dd`), Mode 2 oil masks (`tr_oil_nn`, `va_oil_nn`, `tr_oil_gbr`) filtered only on `has_started`, admitting shut-in targets (`oil_actual <= 1.0` Sm3/d) and zero-anchor restart rows (`anchor_oil <= 1.0` Sm3/d), producing `+6..+8` `y_oil` spikes that contradicted the inverse delta clip (`<= 2.0`) and broke parity with Volve Stage-2 active-only training and Norne's own `tr_wc` mask.",
+        "- **Fix Applied:** `_build_norne_ml_split_masks()` now restricts `tr_oil_nn`, `va_oil_nn`, and `tr_oil_gbr` strictly to active-to-active transitions (`oil_actual > 1.0` AND `anchor_oil > 1.0` Sm3/d). Model architecture (`hidden=32`), seeds `(42, 43, 44)`, hyperparameters, `clip(-8.5, 2.0)`, `tr_wc_*` masks, Mode 1, CQR+ACI, Portfolio MC, and the blind evaluation cohort (`15` months x `10` wells, `3450.4446 kSm3`) are completely unchanged.",
+    ]
+    if audit_by_h:
+        audit_rows: List[Dict[str, Any]] = []
+        for h_key in sorted(audit_by_h.keys()):
+            ba = audit_by_h[h_key].get("blind", {})
+            for split_lbl in ("tr_oil_nn", "va_oil_nn", "tr_oil_gbr"):
+                audit_rows.append(
+                    {
+                        "horizon": f"H={h_key}m",
+                        "mask": split_lbl,
+                        "N_before": ba.get(f"n_{split_lbl}_started"),
+                        "N_active": ba.get(f"n_{split_lbl}_active"),
+                        "removed": ba.get(f"n_{split_lbl}_removed"),
+                        "zero_anc": ba.get(f"n_{split_lbl}_zero_anchor"),
+                        "shutin_tgt": ba.get(f"n_{split_lbl}_shutin_target"),
+                        "y_before": f"[{ba.get(f'y_oil_{split_lbl}_min_before', float('nan')):+.2f}, {ba.get(f'y_oil_{split_lbl}_max_before', float('nan')):+.2f}]",
+                        "y_after": f"[{ba.get(f'y_oil_{split_lbl}_min_after', float('nan')):+.2f}, {ba.get(f'y_oil_{split_lbl}_max_after', float('nan')):+.2f}]",
+                    }
+                )
+            audit_lines.append(
+                f"- **`H={h_key}m` Blind Split Spikes (`y_oil > 5.5`):** "
+                f"`{ba.get('n_spikes_gt5p5_before', 0)}` -> **`{ba.get('n_spikes_gt5p5_after', 0)}`** "
+                f"(unfiltered blind test rows preserved: `N_test = {ba.get('n_test', 0)}`)."
+            )
+        audit_lines.append("```text\n" + pd.DataFrame(audit_rows).to_string(index=False) + "\n```")
+
     lines = [
-        "# Phase 3B-A2 — Norne Head-to-Head Benchmark Handoff",
+        "# Phase 3B-A2.1 — Norne Head-to-Head Benchmark Handoff",
         f"- **Branch:** `phase3b-subsurface-opm` | **T_cut:** `{t_cut}` (`15` blind months `2005-09-01 .. 2006-11-01`)",
         f"- **Cohort Parity:** `10` scored wells (`6` continuous, `4` intermittent); `4` excluded (`{list(NORNE_EXCLUDED_WELLS)}`)",
         f"- **Exact Ground-Truth Conservation:** `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3` **verified across EVERY row** of Mode 1 & Mode 2 (`tol = 0.001 kSm3`).",
@@ -2140,7 +2258,10 @@ def write_phase3b_benchmark_handoff(
         "```text\n" + cv_df[cv_cols].round(2).to_string(index=False) + "\n```",
         "",
         "## Mode 2 — Blind Test Rolling Causal Multi-Horizon (`H=1m` & `H=3m`)",
+        f"> *Stage-2 Active-Transition Note:* Mode 2 Stage-2 oil models are trained strictly on active-to-active monthly rate transitions (`oil_actual > 1.0` and `anchor_oil > 1.0` Sm3/d, Volve Stage-2 parity), while blind evaluation scores all `15` months x `10` wells (conserving `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3`) and reports both active-month (`oil_cov_cal_active_pct`) and full-calendar (`oil_cov_cal_pct`) coverage.",
         "```text\n" + sb2[m2_cols].round(2).to_string(index=False) + "\n```",
+        "",
+        *audit_lines,
         "",
         "## Highlight: `D-1CH` Water-Cut Recovery (OPM Flow vs Analytical Physics vs ML)",
         "```text\n" + d1_rows[["mode", "case_name", "oil_wape_pct", "wc_mae_pts", "obs_mean_wc_pct", "pred_mean_wc_pct", "cum_oil_err_pct"]].round(2).to_string(index=False) + "\n```",

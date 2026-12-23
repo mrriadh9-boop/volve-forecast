@@ -8,7 +8,9 @@ import pytest
 import torch
 
 from volve.norne_benchmark import (
+    FLOWING_OIL_RATE_THRESHOLD_SM3D,
     MonthlyCRMPKovalModel,
+    _build_norne_ml_split_masks,
     _scale_seq_stat_pre_split,
     assert_norne_obs_conservation,
     build_norne_monthly_causal_dataset,
@@ -253,3 +255,96 @@ def test_monthly_portfolio_mc_conservation_and_no_leakage() -> None:
     oof_leak = _mock_panel(pd.date_range("2004-10-01", "2005-09-01", freq="MS"))
     with pytest.raises(ValueError, match="Post-cutoff residual leakage"):
         simulate_monthly_correlated_cumulative_oil(pred_df, oof_leak, n_sims=200, seed=42)
+
+
+def test_active_period_oil_training_mask_excludes_shutin_and_zero_anchor() -> None:
+    """Phase 3B-A2.1 regression test: Mode 2 oil training/val masks retain active-to-active rows only."""
+    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42, seed=11)
+    t_cut_ts = pd.Timestamp("2005-09-01")
+    val_start_ts = pd.Timestamp("2005-03-01")
+    months = sorted(obs_df["month_start"].unique())
+    test_end_ts = months[-1]
+
+    # Inject shut-in blocks in train (t=8,9,10 -> 0.0; t=11 -> 0.5 <= 1.0), val (t=24,25 -> 0.0),
+    # active restarts (t=12,26,27,28 -> >= 900.0 Sm3/d), and a blind shut-in (t=35 -> 0.0).
+    obs_mut = obs_df.copy()
+    is_interm = obs_mut["well"] == "W-INTERM"
+    for ti in (8, 9, 10, 24, 25, 35):
+        m = is_interm & (obs_mut["month_start"] == months[ti])
+        obs_mut.loc[m, ["oil_rate_obs", "water_rate_obs", "liq_rate_obs", "oil_vol_obs", "water_vol_obs"]] = 0.0
+        obs_mut.loc[m, "wc_obs"] = np.nan
+    m_sub = is_interm & (obs_mut["month_start"] == months[11])
+    days_11 = float(obs_mut.loc[m_sub, "days_in_period"].iloc[0])
+    obs_mut.loc[m_sub, "oil_rate_obs"] = 0.5
+    obs_mut.loc[m_sub, "water_rate_obs"] = 0.5
+    obs_mut.loc[m_sub, "liq_rate_obs"] = 1.0
+    obs_mut.loc[m_sub, "wc_obs"] = 0.5
+    obs_mut.loc[m_sub, "oil_vol_obs"] = 0.5 * days_11
+    obs_mut.loc[m_sub, "water_vol_obs"] = 0.5 * days_11
+    for ti in (12, 26, 27, 28):
+        m = is_interm & (obs_mut["month_start"] == months[ti])
+        days_t = float(obs_mut.loc[m, "days_in_period"].iloc[0])
+        obs_mut.loc[m, "oil_rate_obs"] = 900.0
+        obs_mut.loc[m, "water_rate_obs"] = 200.0
+        obs_mut.loc[m, "liq_rate_obs"] = 1100.0
+        obs_mut.loc[m, "wc_obs"] = 200.0 / 1100.0
+        obs_mut.loc[m, "oil_vol_obs"] = 900.0 * days_t
+        obs_mut.loc[m, "water_vol_obs"] = 200.0 * days_t
+
+    crmp = MonthlyCRMPKovalModel().fit(obs_mut, inj_df, eval_wells=wells, fit_cutoff=t_cut_ts)
+    for H in (1, 3):
+        ds = build_norne_monthly_causal_dataset(
+            obs_mut, inj_df, wells, horizon_months=H, crmp_model=crmp, seq_len=6, regime_map=rmap
+        )
+        meta = ds["meta_df"]
+        y_oil = ds["y_oil"]
+        masks = _build_norne_ml_split_masks(
+            meta,
+            train_end_excl=t_cut_ts,
+            val_start=val_start_ts,
+            test_start=t_cut_ts,
+            test_end_incl=test_end_ts,
+        )
+
+        # Unfiltered started masks genuinely contain shut-in targets, zero-anchor rows & +6..+8 spikes
+        assert (meta.loc[masks["tr_oil_started_nn"], "oil_actual"] <= FLOWING_OIL_RATE_THRESHOLD_SM3D).any()
+        assert (meta.loc[masks["tr_oil_started_nn"], "anchor_oil"] <= FLOWING_OIL_RATE_THRESHOLD_SM3D).any()
+        assert float(y_oil[masks["tr_oil_started_nn"]].max()) > 6.0
+        assert float(y_oil[masks["va_oil_started_nn"]].max()) > 6.0
+
+        # Filtered active-to-active oil masks strictly exclude shut-in targets & zero-anchor rows
+        for mname in ("tr_oil_nn", "va_oil_nn", "tr_oil_gbr"):
+            msk = masks[mname]
+            assert bool(msk.any()), f"Empty {mname} for H={H}m"
+            assert bool(meta.loc[msk, "has_started"].all()), f"Unstarted row in {mname} for H={H}m"
+            assert bool((meta.loc[msk, "oil_actual"] > FLOWING_OIL_RATE_THRESHOLD_SM3D).all()), mname
+            assert bool((meta.loc[msk, "anchor_oil"] > FLOWING_OIL_RATE_THRESHOLD_SM3D).all()), mname
+            assert float(np.max(np.abs(y_oil[msk]))) < 2.0, f"Unbounded |y_oil| in {mname} for H={H}m"
+
+        # Blind test mask remains unfiltered (still contains shut-in rows)
+        assert (meta.loc[masks["te_mask"], "oil_actual"] <= FLOWING_OIL_RATE_THRESHOLD_SM3D).any()
+
+        ml = fit_predict_norne_ml_split(
+            ds,
+            train_end_excl=t_cut_ts,
+            val_start=val_start_ts,
+            test_start=t_cut_ts,
+            test_end_incl=test_end_ts,
+            horizon_months=H,
+            seeds=(42,),
+            max_epochs=4,
+            device=torch.device("cpu"),
+        )
+        audit = ml["mask_audit"]
+        assert audit["n_tr_oil_nn_zero_anchor"] > 0
+        assert audit["n_tr_oil_nn_shutin_target"] > 0
+        assert audit["n_spikes_gt5p5_before"] > 0
+        assert audit["n_spikes_gt5p5_after"] == 0
+        assert audit["y_oil_tr_oil_gbr_max_after"] < 2.0
+
+        expected_obs_vol = float(meta.loc[masks["te_mask"], "oil_vol_obs"].sum())
+        for mn, pdf in ml["preds"].items():
+            assert len(pdf) == int(masks["te_mask"].sum()), mn
+            assert float(pdf["oil_vol_obs"].sum()) == pytest.approx(expected_obs_vol, abs=1e-6), mn
+            assert (pdf["oil_P90_low"] <= pdf["oil_P50_mid"] + 1e-9).all(), mn
+            assert (pdf["oil_P50_mid"] <= pdf["oil_P10_high"] + 1e-9).all(), mn
