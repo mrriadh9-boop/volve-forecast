@@ -1,6 +1,6 @@
-# Equinor Volve Oil & Water Cut Forecasting (`v0.4.0`)
+# Equinor Volve & Norne Oil & Water Cut Forecasting (`v0.5.0`)
 
-Zero-leakage, multi-well probabilistic forecasting (**P90 / P50 / P10**) for the **Equinor Volve field** (North Sea, 2008–2016), combining **asymmetric decoupled** sequence deep learning (**Quantile GRU** + **Causal Dilated TCN**), tabular gradient boosting (**Pooled Quantile HistGBR**), strictly causal **Capacitance-Resistance Modeling (CRMP)** + **Koval Fractional-Flow** reservoir physics, **Conformalized Quantile Regression with Adaptive Conformal Inference (CQR + ACI)**, a **2-Stage Calendar-Day Production Hurdle Model** (booked oil accounting), and **Correlated Portfolio Cumulative Monte Carlo** (`gaussian_ar1_bias`).
+Zero-leakage, multi-well probabilistic forecasting (**P90 / P50 / P10**) for the **Equinor Volve field** (North Sea, 2008–2016 — locked **`v0.4.0` baseline**) and a cross-field **Norne + OPM Flow** 3D black-oil reservoir simulation benchmark (**`v0.5.0`, Stop Line 2**), combining **asymmetric decoupled** sequence deep learning (**Quantile GRU** + **Causal Dilated TCN**), tabular gradient boosting (**Pooled Quantile HistGBR**), strictly causal **Capacitance-Resistance Modeling (CRMP)** + **Koval Fractional-Flow** reservoir physics, **Conformalized Quantile Regression with Adaptive Conformal Inference (CQR + ACI)**, a **2-Stage Calendar-Day Production Hurdle Model** (booked oil accounting), and **Correlated Portfolio Cumulative Monte Carlo** (`gaussian_ar1_bias`).
 
 All feature engineering, target formulations, asymmetric decoupled/pruning/monotonic ablations, CRMP/Koval physics parameters, horizon-routing rules (`asym_decoupled_v1` at `H <= 30`, `joint_v3_crm_physics` at `H = 90`), uptime predictors, calibration hyperparameters, and residual correlation/drift parameters were selected strictly via **pre-cutoff cross-validation (`< 2015-06-01`)**. The blind test set (**`>= 2015-06-01`, 1,724 active well-days / 2,226 calendar well-days**) was evaluated only after locking choices.
 
@@ -66,7 +66,7 @@ All feature engineering, target formulations, asymmetric decoupled/pruning/monot
 .
 ├── .github/workflows/ci.yml              # GitHub Actions CI (Ubuntu, Python 3.12, CPU PyTorch + pytest)
 ├── .gitignore
-├── pyproject.toml                        # v0.4.0
+├── pyproject.toml                        # v0.5.0
 ├── requirements.txt
 ├── README.md
 ├── PROJECT_STATE.md                      # Compact living project state ledger (<= 150 lines)
@@ -76,14 +76,19 @@ All feature engineering, target formulations, asymmetric decoupled/pruning/monot
 ├── PHASE2_1_HOTFIX.md                    # Phase 2.1 MC & Step 6C post-processing hotfix report
 ├── PHASE3A_BUILD_READY.md                # v0.4.0-dev CRMP/Koval build & pre-flight physics preview
 ├── PHASE3A_HANDOFF.md                    # Auto-generated Colab Pro L4 v0.4.0 (Phase 3A.1) report
+├── PHASE3B_FEASIBILITY.md                # Phase 3B Gate 0 feasibility & data/deck audit
+├── phase3b_colab_feasibility_report.md   # Colab CPU High-RAM OPM Flow + Norne feasibility report
 ├── notebooks/
 │   ├── colab_phase2_runner.ipynb         # Phase 2 Colab Pro L4 runner
-│   └── colab_phase3a_runner.ipynb        # Phase 3A + 3A.1 Hotfix Resume Colab Pro L4 runner
+│   ├── colab_phase3a_runner.ipynb        # Phase 3A + 3A.1 Hotfix Resume Colab Pro L4 runner
+│   ├── colab_phase3b_feasibility.ipynb   # Phase 3B Gate 0 OPM Flow feasibility notebook
+│   └── colab_phase3b_norne_opm.ipynb     # Phase 3B-A1 Norne OPM Flow blind-restart runner
 ├── data/raw/                             # Place Volve production data.xlsx here (gitignored)
 ├── models/                               # Cached .pt checkpoints, scalers, GBR, CRMP/Koval, DCA cache (gitignored)
 ├── outputs/
-│   ├── tables/                           # Verified CSV scoreboards, CV logs, CRMP/Koval, Step 6C, MC, Step 7B
-│   └── figures/                          # Publication-quality PNG figures (Agg backend, 160 DPI)
+│   ├── tables/                           # Locked v0.4.0 Volve CSV scoreboards, CV logs, CRMP/Koval, Step 6C, MC, Step 7B
+│   ├── figures/                          # Locked v0.4.0 Volve PNG figures (Agg backend, 160 DPI)
+│   └── phase3b_norne/                    # v0.5.0 Norne OPM + Mode 1/Mode 2 CSVs, PNGs & handoff reports
 ├── src/volve/
 │   ├── config.py                         # Typed configs, splits, seeds, PRUNING_PRESETS, horizon routing
 │   ├── data.py                           # Excel loader, field WI, gauge audit, 24h normalization
@@ -94,13 +99,17 @@ All feature engineering, target formulations, asymmetric decoupled/pruning/monot
 │   ├── calibration.py                    # Causal CQR+ACI + Jensen-centered correlated Portfolio MC
 │   ├── evaluation.py                     # Pre-cutoff Phase 1/2/3A CV, H=90 gate, Step 7A/7B, handoff report
 │   ├── plotting.py                       # Non-blocking matplotlib figures (incl. CRMP, Step 6C, Portfolio MC)
+│   ├── opm_norne.py                      # Pure-Python Norne OPM blind-restart deck builder & scoreboard
+│   ├── norne_benchmark.py                # Norne Mode 1 (open-loop) & Mode 2 (rolling causal ML) benchmark
 │   └── cli.py                            # Unified CLI (`python -m volve.cli`)
 └── tests/
     ├── test_leakage.py                   # Synthetic CI-safe leakage suite + real-data 1,724 count
     ├── test_calibration.py               # CQR+ACI causality, MC ordering/determinism/no-inflation/no-leakage
     ├── test_models_and_features.py       # Joint & single-target monotonic heads, pruning, DCA cache
     ├── test_uptime.py                    # Calendar-day uptime causality, Step 6C rate shift & exact identity
-    └── test_physics.py                   # CRMP recovery/constraints, Koval bounds, v3 leakage, H=90 routing
+    ├── test_physics.py                   # CRMP recovery/constraints, Koval bounds, v3 leakage, H=90 routing
+    ├── test_opm_norne.py                 # Norne schedule parsing, blind decks, conservation & stratification
+    └── test_norne_benchmark.py           # Norne causal alignment, active-period oil mask, CQR delay & MC
 ```
 
 ---
@@ -124,6 +133,9 @@ python -u -m volve.cli --steps physics phase3_cv phase3_train eval calibrate por
 python -u -m volve.cli --steps phase3_train --skip-train
 python -u -m volve.cli --steps step7b --skip-train --horizons 90 --merge-existing --resume
 python -u -m volve.cli --steps handoff --skip-train
+
+# Cross-field Norne Mode 1 + Mode 2 benchmark (re-runs from cached outputs/phase3b_norne/ panels)
+python -m volve.norne_benchmark
 ```
 
 **Useful flags:** `--skip-train`, `--smoke`, `--resume`, `--horizons H [H ...]`, `--merge-existing`, `--sync-dir DIR`, `--output-dir DIR`, `--models-dir DIR`, `--show`, `--amp`, `--device {auto,cuda,cpu}`, `--data-path PATH`.
@@ -247,12 +259,72 @@ python -u -m volve.cli --steps handoff --skip-train
 | `SingleTCN_wc` (×5 seeds) | 40,371 | 6.0 – 10.6 s | **9.0 – 10.3 ms** |
 | `PooledQuantileHistGBR` (6 quantile trees) | — | 5.5 s | **62.4 ms** |
 
-*Automated verification & CI:* **`65 passed` locally** (`python -m pytest -v`) and **`63 passed, 2 skipped` in CI mode** (`VOLVE_SKIP_REAL_DATA=1`, only the 2 real-Excel-gated tests skipped).
+*Automated verification & CI (`v0.5.0`):* **`83 passed` locally** (`python -m pytest -v`: 65 Volve + 12 Norne OPM + 6 Norne benchmark tests) and **`81 passed, 2 skipped` in CI mode** (`VOLVE_SKIP_REAL_DATA=1`, only the 2 real-Excel-gated tests skipped).
 
 ---
 
-## Limitations & Phase 3B Roadmap
+## Cross-Field Generalization & 3D Simulator Benchmark — Norne + OPM Flow (`v0.5.0`)
 
-- **Unpredictable operational shut-ins:** Human choke/intervention schedules dominate calendar-day booked-oil error on intermittent wells (`15/9-F-15 D`: 92.5% shut-in error share; `15/9-F-1 C`: 44.4% actual uptime), explaining why simple trailing 60-day persistence beats tabular GBDT classifiers on uptime.
-- **`H=90` neural Water Cut extrapolation:** While `joint_v3_crm_physics` improves blind `H=90` Oil cleanly (`28.02%` All-5 / `26.13%` Cont), `Q-GRU` extrapolates Koval features under late-life shift (`8.84 pts` WC vs. Koval `6.36` / GBR `6.65` / Naive `7.85`). Future work can test Koval-residual parameterization or bounded WC heads strictly via pre-cutoff CV.
-- **Phase 3B (Next):** Volve subsurface integration (well logs / petrophysics) + **OPM Flow (`Norne`)** physics-based reservoir simulation benchmark.
+To test whether the same zero-leakage analytical physics and probabilistic ML stack generalizes beyond Volve — and to benchmark it directly against a **3D black-oil reservoir simulator (OPM Flow)** — **`v0.5.0` (Stop Line 2)** evaluates the public **Norne** field dataset (`NORNE_ATW2013.DATA`) under strict observed-history parity. Full tables and audit logs live in [`outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md`](outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md).
+
+### Cohort, Zero-Leakage & Conservation Parity
+- **Blind Split:** `T_cut = 2005-09-01`, `15` blind monthly steps (`2005-09-01 .. 2006-11-01`).
+- **Cohort:** `10` scored producers (`6` continuous: `B-2H`, `B-4DH`, `D-1CH`, `D-2H`, `E-1H`, `E-3CH`; `4` intermittent: `B-1H`, `B-3H`, `D-4AH`, `E-2AH`); **`4` excluded post-only/zero-pre-cutoff wells** (`B-1AH`, `B-1BH`, `D-3BH`, `K-3H`).
+- **Exact Ground-Truth Conservation:** **`field_cum_oil_obs_ksm3 = 3,450.44 kSm³`** (`3450.4446`) verified across **every row** of Mode 1 and Mode 2 (`tol = 0.001 kSm³`).
+- **Zero-Leakage Boundary:** Analytical and ML models consume **only** observed monthly producer/injector rates (never OPM-simulated oil rates, water cuts, or WBHP). `wconhist_oracle` is WC-only and excluded from oil rankings.
+
+### Mode 1 — 15-Month Open-Loop from `T_cut` (Direct OPM Flow Parity)
+
+| Case | Oil Cont (6w, %) | Oil Vol-Wtd (10w, %) | WC Cont (6w, pts) | WC All-10 (pts) | Field Cum Err (%) | Runtime (s) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `wconhist_oracle` *(WC-only)* | — | — | 13.01 | 12.15 | — | 298.72 |
+| `opm_blind_bhp_frozen_inj` | 45.31% | 54.79% | 13.28 | 11.93 | +12.17% | 327.08 |
+| `opm_blind_lrat_frozen_inj` | 44.97% | 51.60% | 13.06 | 12.20 | -4.26% | 328.06 |
+| `opm_oracle_inj_bhp` | **42.75%** | **51.04%** | 12.80 | **11.67** | **+1.15%** | 329.69 |
+| `naive_frozen_tcut` | 98.80% | 105.05% | 12.14 | 18.87 | +85.46% | 0.02 |
+| `arps_dca_open_loop` | 63.67% | 82.67% | 12.14 | 18.87 | +49.50% | 0.05 |
+| `crmp_koval_open_loop_frozen_inj` | 60.64% | 77.07% | **10.76** | 18.59 | +14.90% | **0.26** |
+| `crmp_koval_open_loop_oracle_inj` | 60.44% | 74.58% | **10.61** | 18.41 | +6.59% | 0.30 |
+
+*Runtimes pulled verbatim from [`outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv`](outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv): OPM Flow reflects 4-rank CPU High-RAM Colab (`298.72 s` history checkpoint + `28.36–30.97 s` restarts); CRMP+Koval/DCA/Naive reflect local Windows GTX 1650.*
+
+- **Physics vs. Operational Schedule Split:** Replacing frozen pre-cutoff injection controls with the true post-`T_cut` injection schedule cuts OPM Flow cumulative oil error from **`+12.17%` to `+1.15%`** (and CRMP+Koval from `+14.90%` to `+6.59%`), isolating schedule uncertainty from reservoir physics.
+- **Speed vs. Accuracy Tradeoff:** `CRMP+Koval Frozen` runs in **`0.262 s` vs. `327.08 s`** for OPM Flow (**`~1,246×` faster**), beats OPM on **continuous-well WC (`10.76` vs. `13.28 pts`)**, while OPM Flow leads open-loop oil (`45.31%` vs. `60.64%` Cont) and all-10 WC (`11.93` vs. `18.59 pts`).
+
+![Norne Mode 1 Open-Loop OPM vs CRMP+Koval](outputs/phase3b_norne/norne_mode1_opm_vs_crmp_field_and_wells.png)
+
+### Mode 2 — Rolling Causal Multi-Horizon (`H=1m` & `H=3m`, Blind Test, GTX 1650)
+
+> *Stage-2 Active-Transition Note (Phase 3B-A2.1):* Mode 2 Stage-2 oil models are trained strictly on active-to-active monthly rate transitions (`oil_actual > 1.0` and `anchor_oil > 1.0` Sm³/d, matching Volve Stage-2 parity and eliminating all `+6..+8` zero-anchor target spikes), while blind evaluation scores all `15` months × `10` wells (conserving `field_cum_oil_obs_ksm3 = 3,450.44 kSm³`) and reports both active-month and full-calendar CQR+ACI coverage.
+
+| Horizon | Model | Oil Cont (6w, %) | Active-Only All-10 (%) | WC Cont / All-10 (pts) | Field Cum Err (%) | CQR Oil Act / Cal Cov (%) | CQR WC Cov (%) | MC `P90–P10` (kSm³, In?) | Runtime (s) |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`H=1m`** | `rolling_naive` | 26.72% | 47.53% | 2.75 / 5.65 | +8.77% | — | — | — | 0.01 |
+| **`H=1m`** | `rolling_dca` | **25.84%** | **45.75%** | 2.75 / 5.65 | **+3.18%** | — | — | — | 0.01 |
+| **`H=1m`** | `rolling_crmp_koval` | 27.70% | 61.42% | 3.81 / 6.46 | -3.89% | — | — | — | 0.23 |
+| **`H=1m`** | `Q-HistGBR` | 31.79% | 57.62% | 2.65 / 5.17 | +13.77% | 76.9% / 60.0% | 80.3% | 3,530–4,388 (No) | 1.25 |
+| **`H=1m`** | `Q-GRU` | 29.53% | 58.05% | 2.67 / 5.05 | +5.99% | 84.6% / 66.0% | 85.5% | **3,164–4,120 (Yes)** | 7.04 |
+| **`H=1m`** | `Q-TCN` | 31.19% | 55.83% | 3.11 / **4.76** | +12.11% | 81.2% / 63.3% | 88.9% | **3,299–4,667 (Yes)** | 8.20 |
+| **`H=1m`** | **`Blend (50/25/25)`** | 29.80% | 54.99% | **2.62** / 4.88 | +9.46% | **81.2% / 63.3%** | **86.3%** | **3,301–4,315 (Yes)** | 16.50 |
+| **`H=3m`** | `rolling_naive` | 51.55% | 69.87% | 6.31 / 15.89 | +29.21% | — | — | — | 0.01 |
+| **`H=3m`** | `rolling_dca` | 45.16% | 65.78% | 6.31 / 15.89 | +13.92% | — | — | — | 0.01 |
+| **`H=3m`** | `rolling_crmp_koval` | 44.08% | 63.48% | 7.44 / 17.07 | **-6.59%** | — | — | — | 0.28 |
+| **`H=3m`** | `Q-HistGBR` | **43.77%** | **54.59%** | 6.11 / **7.61** | +22.86% | 85.5% / 66.7% | 87.0% | **3,131–4,433 (Yes)** | 1.38 |
+| **`H=3m`** | `Q-GRU` | 44.71% | 56.53% | **5.14** / 9.30 | +12.41% | 85.5% / 66.7% | 77.4% | **2,515–4,664 (Yes)** | 4.42 |
+| **`H=3m`** | `Q-TCN` | 49.39% | 59.80% | 7.73 / 13.55 | +26.03% | 85.5% / 66.7% | 84.3% | **2,869–5,158 (Yes)** | 9.52 |
+| **`H=3m`** | **`Blend (50/25/25)`** | 44.95% | 56.27% | 5.83 / 9.72 | +18.43% | **84.6% / 66.0%** | **80.0%** | **2,800–4,558 (Yes)** | 15.33 |
+
+- **Honest Small-Sample Boundary:** With only `94` pre-cutoff monthly steps, **Rolling DCA leads `H=1m` oil (`25.84%` vs. Blend `29.80%`)**, while **ML wins water cut at both horizons (`4.76–5.17` vs. `5.65 pts` All-10 at `H=1m`; `Q-HistGBR/Q-GRU/Blend` `7.61–9.72` vs. `15.89 pts` All-10 at `H=3m`, with `Q-TCN` `13.55 pts`)**, **overtakes Naive/DCA on `H=3m` active oil (`54.6–56.3%` vs. `65.8–69.9%` active-only All-10; `Q-HistGBR` `43.77%` Cont)**, and delivers **calibrated intervals (`7/8` Portfolio MC bands enclosing actual `3,450.44 kSm³`: `4/4` at `H=3m`, `3/4` at `H=1m`)**.
+- **Pre-Cutoff 3-Fold CV (`2004-03 .. 2005-08`, `< T_cut`):** `H=1m` Cont Oil `Q-GRU 27.28%`, `Blend 28.04%` vs. `Naive 22.84%` (WC `Q-HistGBR 4.37` / `Blend 4.49` vs. `Naive 4.78 pts`); `H=3m` Cont Oil `Q-TCN 43.04%`, `Blend 44.09%` vs. `Naive 42.83%` (WC `Q-HistGBR 12.60` / `Blend 13.03` vs. `Naive 13.67 pts`).
+- **`D-1CH` Water-Cut Recovery:** OPM Flow over-predicts `D-1CH` WC (`77.04%` vs. observed `29.49%`, **`47.56 pts`** MAE; `wconhist_oracle` `41.28 pts`), whereas data-driven **`CRMP+Koval Frozen` (`4.98 pts`, `26.81%`)** and Mode 2 ML (**`4.09–4.23 pts` at `H=1m`**, **`5.31–6.54 pts` at `H=3m`**, Blend `4.17` / `5.75 pts`) recover the observed water-cut trajectory directly from history.
+
+![Norne Mode 2 Rolling CQR+ACI and Compute Tradeoff](outputs/phase3b_norne/norne_mode2_rolling_cqr_and_runtime.png)
+
+---
+
+## Limitations & Optional Future Roadmap
+
+- **Unpredictable operational shut-ins:** Human choke/intervention schedules dominate calendar-day booked-oil error on intermittent Volve wells (`15/9-F-15 D`: 92.5% shut-in error share; `15/9-F-1 C`: 44.4% actual uptime), explaining why simple trailing 60-day persistence beats tabular GBDT classifiers on uptime. In Norne Mode 1, open-loop models (`OPM`, `CRMP+Koval`, `Arps DCA`, `Naive`) have zero visibility into post-`T_cut` shut-ins (`B-1H` active 2/15 mo, `E-2AH` 6/15 mo, `D-4AH` 8/15 mo).
+- **`H=90` neural Water Cut extrapolation (Volve):** While `joint_v3_crm_physics` improves blind `H=90` Oil cleanly (`28.02%` All-5 / `26.13%` Cont), `Q-GRU` extrapolates Koval features under late-life shift (`8.84 pts` WC vs. Koval `6.36` / GBR `6.65` / Naive `7.85`). Future work can test Koval-residual parameterization or bounded WC heads strictly via pre-cutoff CV.
+- **Norne monthly sample size & WAG approximation:** Only `109` monthly steps (`94` pre-cutoff) exist; young wells (`E-2AH`, `E-3CH`) require fallbacks, and `tot_inj_rate = winj_rate + 0.004 * ginj_rate` approximates ~250 bar gas FVF without full EOS PVT coupling.
+- **Optional Future Work (Post-Stop Line 2):** Phase 3B Track B — Volve subsurface well-log petrophysics (`.las`/`.dlis`) integration for `15/9-F-14`, `15/9-F-4`, and `15/9-F-5`.

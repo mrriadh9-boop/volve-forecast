@@ -1,0 +1,4 @@
+,pre_fopr,post_step1_fopr,rel_change_pct,collapse_detected,status_msg
+opm_blind_bhp_frozen_inj,9024.294921875,9049.7265625,0.2818130485003697,False,OK: Step-1 FOPR change +0.3% (9024.3 -> 9049.7 Sm3/d)
+opm_blind_lrat_frozen_inj,9024.294921875,8743.2578125,-3.114227890466685,False,OK: Step-1 FOPR change -3.1% (9024.3 -> 8743.3 Sm3/d)
+opm_oracle_inj_bhp,9024.294921875,9049.7265625,0.2818130485003697,False,OK: Step-1 FOPR change +0.3% (9024.3 -> 9049.7 Sm3/d)

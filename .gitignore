@@ -50,3 +50,27 @@ models/phase3_cv_ckpt/
 phase3a_artifacts.zip
 phase2_artifacts/
 phase3a_artifacts/
+
+# Phase 3B subsurface well logs, OPM Flow decks/binaries & smoke/export artifacts
+data/subsurface/
+data/norne/
+*.las
+*.LAS
+*.dlis
+*.DLIS
+*.DATA
+!tests/**/*.DATA
+*.EGRID
+*.INIT
+*.UNSMRY
+*.SMSPEC
+*.UNRST
+*.PRT
+*.DBG
+*.RFT
+*.RSSPEC
+phase3b_artifacts*/
+phase3b_*artifacts*/
+phase3b_artifacts*.zip
+phase3b_*artifacts*.zip
+outputs_phase3b_smoke/

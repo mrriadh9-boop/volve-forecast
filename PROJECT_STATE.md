@@ -1,12 +1,12 @@
 # `volve-forecast` — Living Project State Ledger
 
-> **Updated:** 2026-12-22 | **Active Branch:** `main` (`v0.4.0`) | **Active `outputs/` Baseline:** `v0.4.0`
+> **Updated:** 2026-12-23 | **Active Branch:** `main` (`v0.5.0`) | **Active `outputs/` Baseline:** Volve `v0.4.0` + Norne `v0.5.0`
 
 ## 1. Repo & Environment
-- **Git & Versions:** `origin` = `github.com/mrriadh9-boop/volve-forecast.git`; branches: `main` *(active, `v0.4.0`)*, `phase3a-crm-physics` *(merged)*, `phase2-v0.3.0` (`443b07e`); tags: `v0.2.0` (`03b0ac0`), `v0.3.0` (`91a414e`), **`v0.4.0`** *(Phase 3A + 3A.1 release)*.
+- **Git & Versions:** `origin` = `github.com/mrriadh9-boop/volve-forecast.git`; branches: `main` (`v0.5.0`), `phase3b-subsurface-opm` *(merged)*, `phase3a-crm-physics` *(merged)*, `phase2-v0.3.0` (`443b07e`); tags: `v0.2.0` (`03b0ac0`), `v0.3.0` (`91a414e`), `v0.4.0` (`564cbe2`), **`v0.5.0`** *(Stop Line 2: Cross-Field Norne + OPM Flow Benchmark)*.
 - **Local Machine:** Windows, `C:\Python312\python.exe` (Python 3.12.3, **no `.venv`**), PyTorch `2.6.0+cu118`, `scikit-learn==1.8.0`, `scipy==1.17.0`, `pandas==3.0.0`, NVIDIA GTX 1650 (4 GB VRAM).
 - **Colab Pro L4:** 22 GB VRAM; `scikit-learn==1.8.0` pinned in `notebooks/colab_phase2_runner.ipynb` & `colab_phase3a_runner.ipynb` (CSV-cached fallbacks kept; final `v0.4.0` artifacts unpacked from `phase3a_artifacts (1).zip`).
-- **Pytest Counts:** Local full (`python -m pytest -v`, Excel present) = **`65 passed`** (`v0.4.0`; `v0.3.0` = `56`, `v0.2.0` = `32`); CI mode (`VOLVE_SKIP_REAL_DATA=1` / `.github/workflows/ci.yml`) = **`63 passed, 2 skipped`** (only the 2 real-Excel checks in `tests/test_leakage.py` skipped).
+- **Pytest Counts:** Local full (`python -m pytest -v`, Excel present) = **`83 passed`** *(65 `v0.4.0` + 12 `test_opm_norne.py` + 6 `test_norne_benchmark.py`)*; CI mode (`VOLVE_SKIP_REAL_DATA=1` / `.github/workflows/ci.yml`) = **`81 passed, 2 skipped`** (only the 2 real-Excel checks in `tests/test_leakage.py` skipped).
 
 ## 2. Non-Negotiable Guardrails
 - **Blind Test Cutoff (`>= 2015-06-01`):** `1,724` active well-days / `2,226` calendar well-days across 5 producers (val split `2015-03-01 .. 2015-05-31`). Every sequence/uptime row enforces `win_end_date == target_date - H` and lag gap in `[H, H + 10]` (causal forward-fill fallback on `> 10d` shut-ins for Stage-2 calendar inference). Scalers, regimes, physics (`CRMP`/`Koval`), uptime, CQR+ACI, and MC (`phi`, `R`, `gamma`) fit strictly `< 2015-06-01` (or `< val_start` inside CV/training).
@@ -16,7 +16,7 @@
   - *WC Mean Error (pts)* = unweighted macro well-mean MAE in percentage points: `(1/|W|) * sum_w (100/N_w * sum |w - w_hat|)`.
   - *Booked Calendar Oil (Step 6C):* exact identity `(u_hat*r_hat - u*r) = (u_hat - u)*r_hat + u*(r_hat - r)`; always report `MEAN |Well Err|` to prevent cross-well sign cancellation. Non-crossing quantiles enforced (`0 <= P90 <= P50 <= P10`, `WC in [0, 1]`).
 - **Zero-Leakage CV & Horizon Routing Gates:** Candidates promote strictly on 3-fold expanding pre-cutoff CV (`< 2015-06-01`, `N=1,100` active OOF / `1,365` uptime OOF). `H=90` routing in Step 7B is driven strictly by `phase3_cv_h90.csv` (all 4 metrics: Oil, WC, Oil Winkler, WC Winkler must beat `joint_v1_baseline_h90`), never blind-test metrics.
-- **`.gitignore` Hygiene:** Never track `data/raw/*.xlsx|xls|csv`, `models/*.pt|pth|pkl|joblib|npz|csv`, `models/manifest.json`, `outputs_smoke/`, `models_smoke/`, `models/*_cv_ckpt/`, `models/step7b_ckpt_*.csv`, `phase2_artifacts*/`, or `phase3a_artifacts*/`.
+- **`.gitignore` Hygiene:** Never track `data/raw/*.xlsx|xls|csv`, `data/subsurface/`, `data/norne/`, `*.las|LAS|dlis|DLIS`, `*.DATA` *(except `!tests/**/*.DATA`)*, `*.EGRID|INIT|UNSMRY|SMSPEC|UNRST|PRT|DBG|RFT|RSSPEC`, `models/*.pt|pth|pkl|joblib|npz|csv`, `models/manifest.json`, `outputs_smoke/`, `outputs_phase3b_smoke/`, `models_smoke/`, `models/*_cv_ckpt/`, `models/step7b_ckpt_*.csv`, `phase2_artifacts*/`, `phase3a_artifacts*/`, `phase3b_artifacts*/`, `phase3b_*artifacts*/`, or `phase3b_*artifacts*.zip`.
 
 ## 3. Compact Version Scoreboard
 | Version | Compute & Scope | Oil All-5 / Cont / F-1 C | WC All-5 | CQR Oil / WC Cov | Cum Oil / MC / Booked 6C / Step 7B | Pytest (Loc/CI) |
@@ -24,7 +24,8 @@
 | `v0.1.0` | GTX 1650; modular `src/volve/`, `blend_all` `50/25/25` | `18.09% / 13.29% / 37.29%` | `3.25 pts` | `76.0% / 81.4%` | Active `+5.57%` (`763.2 kSm3`) | `24 / —` |
 | `v0.2.0` | GTX 1650; Phase 1 audit, Rolling DCA (`19.35%`), TCN fix, CI *(no retrain)* | `18.09% / 13.29% / 37.29%` | `3.25 pts` | `76.0% / 81.4%` | Active `+5.57%` (`763.2 kSm3`) | `32 / 30+2` |
 | `v0.3.0` | Colab L4 + Ph 2.1; `joint_v1`, `gaussian_ar1_bias` | `17.82% / 13.15% / 36.51%` *(Naive `20.56%`)* | `3.30 pts` *(Naive `3.97`)* | `75.76% / 78.00%` *(raw `67.6`/`64.6`)* | Active `+5.48%` (`762.5`); MC `696.6–853.0` (5/5 IN, `-67.7%` W); 6C `+8.19%` (`12.58%`); 7B Oil `13.7/18.5/27.0%`, WC `2.4/3.3/6.2` | `56 / 54+2` |
-| **`v0.4.0`** | **Colab L4 Ph 3A + 3A.1 *(active `outputs/`)*; `asym_decoupled_v1` (`H<=30`) + `joint_v3_crm_physics` (`H=90`)** | **`17.40% / 12.86% / 35.54%`** | **`3.25 pts`** | **`75.77% / 78.48%`** *(raw `78.9`/`63.2`)* | Active **`+5.14%`** (`760.1`); MC **`700.5–833.0`** (5/5 IN, `-71.7%` W, `-0.07%` drift); 6C **`+7.73%`** (`11.35%`); 7B Oil `13.78/18.04/28.02%`, WC `2.23/3.34/8.12` | **`65 / 63+2`** |
+| `v0.4.0` | Colab L4 Ph 3A + 3A.1 *(Volve `outputs/` locked)*; `asym_decoupled_v1` (`H<=30`) + `joint_v3_crm_physics` (`H=90`) | `17.40% / 12.86% / 35.54%` | `3.25 pts` | `75.77% / 78.48%` *(raw `78.9`/`63.2`)* | Active `+5.14%` (`760.1`); MC `700.5–833.0` (5/5 IN, `-71.7%` W, `-0.07%` drift); 6C `+7.73%` (`11.35%`); 7B Oil `13.78/18.04/28.02%`, WC `2.23/3.34/8.12` | `65 / 63+2` |
+| **`v0.5.0`** | **Stop Line 2 *(Volve `v0.4.0` locked + Norne `outputs/phase3b_norne/`)*; OPM Flow vs. CRMP+Koval & Mode 2 ML (GTX 1650)** | **Norne M1:** OPM BHP `45.31%` Cont / Oracle Inj `42.75%` / CRMP `60.64%` (`0.26s`, `~1,246x`) | **M1 WC:** CRMP `10.76` (6w) / OPM `11.93` (10w) | **M2 Blend Cov:** `H=1m` Act `81.2%`/Cal `63.3%`, WC `86.3%`; `H=3m` Act `84.6%`/Cal `66.0%`, WC `80.0%` | **M1 Cum:** OPM `+12.17% -> +1.15%` oracle; **M2 Blend:** `H=1m` `29.80%`/`2.62 pts`, `H=3m` `44.95%`/`5.83 pts`; **`7/8` MC IN** (`3450.44 kSm3`); `D-1CH` `47.6 -> 4.1–5.8 pts` | **`83 / 81+2`** |
 
 - **`v0.4.0` Locked `selected_config.json`:** `target_mode=median_log1p`, `model_label=blend_gru50_tcn25_gbr25_asym_decoupled_v1` (`50/25/25`), `feature_set=v1_baseline`, `decoupled_targets=True`, `oil_pruning_preset=prune_moderate`, `oil_monotonic_quantiles=True`, `wc_pruning_preset=none`, `wc_monotonic_quantiles=False`, `aci_gamma=0.01`, `min_hist=15`, `max_hist=60`, `causal_val_warmup=True`, `asymmetric=False`, `uptime_model_selected=naive_trailing_60d`, `h90_config_label=joint_v3_crm_physics`, `h90_feature_set=v3_crm_physics`.
 - **Pre-Cutoff CV Gates (`< 2015-06-01`):**
@@ -40,17 +41,20 @@
 - **Portfolio MC — Jensen Centering + `gaussian_ar1_bias` LOCKED:** Analytical shift + pre-cutoff `gamma=0.200` cut blind drift to `-0.07%` (`5/5` wells + field IN band, `-71.7%` width).
 - **Phase 3A.1 Hotfix — MERGED:** Removed unconditional `--skip-train` stale Step 6C bypass, added `step6c_booked_calendar_oil.png` + OOF MC refresh in `phase3_train`, and wired horizon routing (`--horizons`, `--merge-existing`, `handoff`).
 - **TCN `cudnn.deterministic` Inference Fix — LOCKED:** Cuts GTX 1650 inference `~300–600x` (`12.5–26.1 ms`; `9.0–12.1 ms` on L4) with `max_abs_diff = 3.58e-7`.
+- **Phase 3B-A Norne Parity & Masking — LOCKED (`v0.5.0`):** `T_cut = 2005-09-01` (`15` blind months), `D-3BH` excluded alongside post-only `B-1AH`/`B-1BH`/`K-3H` (`10` scored / `4` excluded), `T_cut` anchor & schedule-date conservation (`field_cum_oil_obs_ksm3 = 3450.4446 kSm3` across every row), dead-well `WC = NaN`, and Phase 3B-A2.1 active-to-active Stage-2 oil training mask (`oil_actual > 1.0` & `anchor_oil > 1.0` Sm3/d; `0` spikes `> 5.5`; full `15m x 10` blind eval retained).
 
 ## 5. Role & Compute Routing
 - **Gemini (Top Orchestrator):** Architecture, research strategy, audit/promotion gates, phase specs, release sign-off.
 - **Antigravity — Neon Extra High + Helium High (Executor):** Code, tests, local smoke/post-processing, artifact packaging, git hygiene, docs.
 - **Local Laptop (Windows GTX 1650, `C:\Python312\python.exe`):** Builds, `pytest`, isolated `--smoke` checks, cached `--skip-train` post-processing.
-- **Colab Pro L4 (Primary account, `scikit-learn==1.8.0`):** Heavy CV sweeps, 5-seed training, Step 7B multi-horizon runs, atomic `--resume` / `--sync-dir`.
-- **2nd Colab Account:** Reserved strictly for **Phase 3B (OPM Flow)** reservoir simulation workloads.
+- **Primary Colab Pro (CPU High-RAM & L4, `scikit-learn==1.8.0`):** Handles **CPU High-RAM** (OPM Flow / Norne — no GPU needed) and **L4** (heavy multi-seed ML CV sweeps, 5-seed training, Step 7B multi-horizon runs, atomic `--resume` / `--sync-dir`).
+- **2nd Colab Account:** Optional overflow only.
 - **Workflow Reminder:** Update `PROJECT_STATE.md` (`<= 150` lines) at every phase handoff or hotfix.
 
 ## 6. Current Active Step & Watch-Items
-- **Active Step:** **`v0.4.0` released on `main`!** Ready to open **Phase 3B (Volve subsurface integration + OPM Flow `Norne` reservoir simulation benchmark on the reserved 2nd Colab account)**.
+- **Active Step:** **`v0.5.0` Released on `main` (Stop Line 2 Locked; optional Phase 3B Track B Volve subsurface logs parked pending decision).** Volve baseline remains locked at `v0.4.0` (`outputs/tables/`, `outputs/figures/`); Norne + OPM Flow cross-field benchmark locked at `v0.5.0` (`outputs/phase3b_norne/`, `PHASE3B_BENCHMARK_HANDOFF.md`). Key Stop Line 2 findings: exact `3,450.44 kSm3` conservation; Mode 1 OPM BHP `+12.17% -> +1.15%` with oracle injection (`327.08s` vs. CRMP+Koval `0.26s`, `~1,246x` faster, WC `10.76` vs. `13.28 pts` on 6 cont wells / `18.59` vs. `11.93` on all 10); Mode 2 small-sample boundary (Rolling DCA leads `H=1m` oil `25.84%` vs. Blend `29.80%`; ML wins WC at both horizons, overtakes Naive/DCA on `H=3m` active oil `54.6–56.3%` vs. `65.8–69.9%`, `7/8` MC bands IN); `D-1CH` WC recovery `47.56 -> 4.09–6.54 pts`.
+- **Watch — Norne Zero-Leakage Deck Rules:** `WCONHIST` is 93.4% `RESV` / 6.6% `ORAT` (must switch to predictive `WCONPROD` from `T_cut` restart); all 9 injectors use `WCONINJE` (`0` `WCONINJH`, 8 dual-role wells); irregular cadence (`median=12d`, `29` post-`T_cut` steps); CPU High-RAM exports plain CSV/Parquet (no `sklearn 1.6.1` pickles).
+- **Watch — Volve Subsurface LAS vs. DLIS Split:** No local `.las`/`.dlis`/petrophysical/tops/survey files yet (only `Volve production data.xlsx`). Verify LAS vs. DLIS availability, curves, and depth basis for `15/9-F-14`, `15/9-F-4`, and `15/9-F-5` upon Equinor Volve download.
 - **Finding / Watch — `H=90` Neural `Q-GRU` WC Extrapolation:** Under late-life regime shift, `joint_v3_crm_physics` `H=90` `Q-GRU` WC hit `8.84 pts` (pulling Blend to `8.12 pts` vs Naive `7.85 pts`), while `Q-HistGBR` (`6.65 pts`) and standalone Koval (`6.36 pts`) beat Naive by `1.2–1.5 pts`. Investigate Koval-residual / bounded WC parameterization via pre-cutoff CV in future work.
 - **Finding / Watch — `15/9-F-12` CRMP PDG Fallback (`r2_liq_train = -0.079`):** Post-`2010-10-11` PDG failure forces `J_bhp = 0.0` (`tau=365d`, `f_F4=0.784`, `f_F5=0.093`), yielding `25.89%` standalone CRMP Oil error on F-12 (vs `9.22%` on `15/9-F-11`, beating ML Blend `11.63%`).
 - **Finding / Watch — Young-Well Koval `K_val = 25.0` Bound:** `15/9-F-11` (`W_max=0.906 Mm3`) & `15/9-F-15 D` (`W_max=0.093 Mm3`) hit the `[1.05, 25.0]` upper bound pre-cutoff due to low cumulative water throughput.
