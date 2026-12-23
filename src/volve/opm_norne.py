@@ -2060,7 +2060,7 @@ def compute_norne_opm_scoreboard(
     t_cut_ts = pd.Timestamp(_coerce_date(t_cut))
     excl_set = set(excluded_wells)
     scored_wells = [w for w in eval_wells if w not in excl_set]
-    n_excluded = len(set(eval_wells) & excl_set)
+    n_excluded = len(excl_set)
 
     pred_df = pred_panel.copy()
     obs_df = obs_panel.copy()

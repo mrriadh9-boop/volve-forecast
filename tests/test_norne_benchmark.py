@@ -1,0 +1,255 @@
+"""Synthetic CI-safe unit tests for Phase 3B-A2 Norne head-to-head benchmark."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+from volve.norne_benchmark import (
+    MonthlyCRMPKovalModel,
+    _scale_seq_stat_pre_split,
+    assert_norne_obs_conservation,
+    build_norne_monthly_causal_dataset,
+    calibrate_norne_cqr_aci,
+    fit_predict_norne_ml_split,
+    run_mode1_open_loop_benchmark,
+    simulate_monthly_correlated_cumulative_oil,
+)
+
+
+def _make_synthetic_norne_monthly(
+    n_months: int = 42,
+    t_cut: str = "2005-09-01",
+    seed: int = 7,
+) -> tuple[pd.DataFrame, pd.DataFrame, list[str], dict[str, str]]:
+    """Build lightweight synthetic monthly producer + injector panels (zero real files)."""
+    rng = np.random.default_rng(seed)
+    t_cut_ts = pd.Timestamp(t_cut)
+    # 30 months pre-cutoff, 12 months blind (or exact split around t_cut)
+    start_m = t_cut_ts - pd.DateOffset(months=30)
+    months = pd.date_range(start=start_m, periods=n_months, freq="MS")
+    days_arr = np.array([float(m.days_in_month) for m in months], dtype=np.float64)
+
+    inj_wells = ["INJ-1", "INJ-2"]
+    inj_rows = []
+    for t, m in enumerate(months):
+        w1 = 4000.0 + 500.0 * np.sin(t / 4.0)
+        w2 = 2500.0 + 300.0 * np.cos(t / 5.0)
+        g1 = 200000.0 if (t % 3 == 0) else 50000.0
+        inj_rows.append(
+            {
+                "month_start": m,
+                "days_in_period": days_arr[t],
+                "winj_rate::INJ-1": w1,
+                "ginj_rate::INJ-1": g1,
+                "tot_inj_rate::INJ-1": w1 + 0.004 * g1,
+                "winj_rate::INJ-2": w2,
+                "ginj_rate::INJ-2": 0.0,
+                "tot_inj_rate::INJ-2": w2,
+                "field_winj_rate": w1 + w2,
+                "field_ginj_rate": g1,
+                "field_tot_inj_rate": w1 + w2 + 0.004 * g1,
+            }
+        )
+    inj_df = pd.DataFrame(inj_rows)
+
+    eval_wells = ["W-CONT-1", "W-CONT-2", "W-INTERM"]
+    regime_map = {"W-CONT-1": "continuous", "W-CONT-2": "continuous", "W-INTERM": "intermittent"}
+    obs_rows = []
+    for wi, w in enumerate(eval_wells):
+        base_liq = [2200.0, 1600.0, 1100.0][wi]
+        for t, m in enumerate(months):
+            if w == "W-INTERM" and (t in (10, 11, 35, 36, 37)):
+                oil, wat, liq, wc = 0.0, 0.0, 0.0, np.nan
+            else:
+                liq = max(100.0, base_liq * np.exp(-0.006 * t) + 120.0 * rng.standard_normal())
+                wc = float(np.clip(0.15 + 0.012 * t + 0.02 * wi + 0.015 * rng.standard_normal(), 0.02, 0.90))
+                oil = liq * (1.0 - wc)
+                wat = liq * wc
+            obs_rows.append(
+                {
+                    "month_start": m,
+                    "days_in_period": days_arr[t],
+                    "well": w,
+                    "oil_rate_obs": oil,
+                    "water_rate_obs": wat,
+                    "liq_rate_obs": liq,
+                    "wc_obs": wc,
+                    "oil_vol_obs": oil * days_arr[t],
+                    "water_vol_obs": wat * days_arr[t],
+                }
+            )
+    obs_df = pd.DataFrame(obs_rows)
+    return obs_df, inj_df, eval_wells, regime_map
+
+
+def test_causal_window_alignment_h1_and_h3() -> None:
+    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=36)
+    t_cut = pd.Timestamp("2005-09-01")
+    crmp = MonthlyCRMPKovalModel().fit(obs_df, inj_df, eval_wells=wells, fit_cutoff=t_cut)
+
+    for H in (1, 3):
+        ds = build_norne_monthly_causal_dataset(obs_df, inj_df, wells, horizon_months=H, crmp_model=crmp, seq_len=6, regime_map=rmap)
+        meta = ds["meta_df"]
+        assert not meta.empty
+        for r in meta.itertuples(index=False):
+            td = pd.Timestamp(r.target_date)
+            wd = pd.Timestamp(r.win_end_date)
+            expected_wd = td - pd.DateOffset(months=H)
+            assert wd == expected_wd, f"H={H}: expected win_end={expected_wd}, got {wd} for target={td}"
+            assert wd < td
+        assert ds["X_seq"].shape[1:] == (6, 12)
+
+
+def test_zero_leakage_pre_tcut_fit_invariance() -> None:
+    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42)
+    t_cut = "2005-09-01"
+    t_cut_ts = pd.Timestamp(t_cut)
+
+    # Wildly perturb ALL >= T_cut rows (oil, water, liq, WC, injection)
+    obs_pert = obs_df.copy()
+    inj_pert = inj_df.copy()
+    m_o = obs_pert["month_start"] >= t_cut_ts
+    obs_pert.loc[m_o, ["oil_rate_obs", "water_rate_obs", "liq_rate_obs", "oil_vol_obs", "water_vol_obs"]] = 99999.0
+    obs_pert.loc[m_o, "wc_obs"] = 0.99
+    m_i = inj_pert["month_start"] >= t_cut_ts
+    for col in inj_pert.columns:
+        if col not in ("month_start", "days_in_period"):
+            inj_pert.loc[m_i, col] = 88888.0
+
+    # 1. Mode 1 pre-T_cut predictions (naive, DCA, CRMP+Koval frozen_inj) MUST be bit-for-bit invariant
+    r_clean = run_mode1_open_loop_benchmark(obs_df, inj_df, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1",), t_cut=t_cut, regime_map=rmap)
+    r_pert = run_mode1_open_loop_benchmark(obs_pert, inj_pert, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1",), t_cut=t_cut, regime_map=rmap)
+
+    for cname in ("naive_frozen_tcut", "arps_dca_open_loop", "crmp_koval_open_loop_frozen_inj"):
+        pd.testing.assert_frame_equal(r_clean["pred_panels"][cname], r_pert["pred_panels"][cname], atol=1e-12, rtol=1e-12)
+
+    # 2. MonthlyCRMPKovalModel fitted parameters MUST be identical
+    for w in wells:
+        p1, p2 = r_clean["crmp_model"].params[w], r_pert["crmp_model"].params[w]
+        assert p1.tau_months == pytest.approx(p2.tau_months, abs=1e-12)
+        assert p1.q0 == pytest.approx(p2.q0, abs=1e-12)
+        assert p1.K_val == pytest.approx(p2.K_val, abs=1e-12)
+        assert p1.V_p == pytest.approx(p2.V_p, abs=1e-12)
+        for iw in p1.f_weights:
+            assert p1.f_weights[iw] == pytest.approx(p2.f_weights[iw], abs=1e-12)
+
+    # 3. Pre-split scalers MUST be bit-for-bit invariant to post-T_cut perturbation
+    ds1 = build_norne_monthly_causal_dataset(obs_df, inj_df, wells, horizon_months=1, crmp_model=r_clean["crmp_model"], regime_map=rmap)
+    ds2 = build_norne_monthly_causal_dataset(obs_pert, inj_pert, wells, horizon_months=1, crmp_model=r_pert["crmp_model"], regime_map=rmap)
+    tr_mask = (ds1["meta_df"]["target_date"] < t_cut_ts).to_numpy(dtype=bool) & ds1["meta_df"]["has_started"].to_numpy(dtype=bool)
+    _, _, sq1, st1 = _scale_seq_stat_pre_split(ds1["X_seq"], ds1["X_stat"], tr_mask, ds1["n_cont_stat"])
+    _, _, sq2, st2 = _scale_seq_stat_pre_split(ds2["X_seq"], ds2["X_stat"], tr_mask, ds2["n_cont_stat"])
+    np.testing.assert_allclose(sq1.mean_, sq2.mean_, atol=1e-12)
+    np.testing.assert_allclose(sq1.scale_, sq2.scale_, atol=1e-12)
+    np.testing.assert_allclose(st1.mean_, st2.mean_, atol=1e-12)
+    np.testing.assert_allclose(st1.scale_, st2.scale_, atol=1e-12)
+
+
+def test_exact_obs_conservation_mode1_and_guard() -> None:
+    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42)
+    t_cut = "2005-09-01"
+    res = run_mode1_open_loop_benchmark(obs_df, inj_df, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1", "EX-2"), t_cut=t_cut, regime_map=rmap)
+    sb = res["scoreboard_df"]
+    assert (sb["n_excluded_wells"] == 2).all()
+    exact_k = assert_norne_obs_conservation(sb, obs_df, eval_wells=wells, t_cut=t_cut, tol_ksm3=1e-3)
+    expected = float(obs_df.loc[(obs_df["month_start"] >= pd.Timestamp(t_cut)), "oil_vol_obs"].sum() / 1000.0)
+    assert exact_k == pytest.approx(expected, abs=1e-6)
+
+    # Perturbing one row's observed cum oil by > tol MUST raise ValueError
+    sb_bad = sb.copy()
+    sb_bad.loc[sb_bad.index[0], "field_cum_oil_obs_ksm3"] += 0.05
+    with pytest.raises(ValueError, match="conservation FAILED"):
+        assert_norne_obs_conservation(sb_bad, obs_df, eval_wells=wells, t_cut=t_cut, tol_ksm3=1e-3)
+
+
+def test_non_crossing_quantiles_and_cqr_aci_h_month_delay() -> None:
+    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42)
+    t_cut_ts = pd.Timestamp("2005-09-01")
+    val_start_ts = pd.Timestamp("2005-05-01")
+    test_end_ts = obs_df["month_start"].max()
+    crmp = MonthlyCRMPKovalModel().fit(obs_df, inj_df, eval_wells=wells, fit_cutoff=t_cut_ts)
+
+    for H in (1, 3):
+        ds = build_norne_monthly_causal_dataset(obs_df, inj_df, wells, horizon_months=H, crmp_model=crmp, seq_len=6, regime_map=rmap)
+        ml = fit_predict_norne_ml_split(
+            ds, train_end_excl=t_cut_ts, val_start=val_start_ts,
+            test_start=t_cut_ts, test_end_incl=test_end_ts,
+            horizon_months=H, seeds=(42,), max_epochs=8, device=torch.device("cpu"),
+        )
+        for mn, pdf in ml["preds"].items():
+            # Raw non-crossing & bounds
+            assert (pdf["oil_P90_low"] >= 0.0).all(), mn
+            assert (pdf["oil_P90_low"] <= pdf["oil_P50_mid"] + 1e-9).all(), mn
+            assert (pdf["oil_P50_mid"] <= pdf["oil_P10_high"] + 1e-9).all(), mn
+            wc_ok = pdf["wc_P50_mid"].notna()
+            assert (pdf.loc[wc_ok, "wc_P90_low"] >= 0.0).all(), mn
+            assert (pdf.loc[wc_ok, "wc_P90_low"] <= pdf.loc[wc_ok, "wc_P50_mid"] + 1e-9).all(), mn
+            assert (pdf.loc[wc_ok, "wc_P50_mid"] <= pdf.loc[wc_ok, "wc_P10_high"] + 1e-9).all(), mn
+            assert (pdf.loc[wc_ok, "wc_P10_high"] <= 1.0 + 1e-9).all(), mn
+
+        # CQR+ACI strict H-month causal delay check on Blend
+        blend_df = ml["preds"]["Blend (50/25/25)"]
+        cal_clean, uq = calibrate_norne_cqr_aci(blend_df, warmup_df=None, horizon_months=H, min_hist=3)
+        assert (cal_clean["oil_P90_cal"] <= cal_clean["oil_P50_mid"] + 1e-9).all()
+        assert (cal_clean["oil_P50_mid"] <= cal_clean["oil_P10_cal"] + 1e-9).all()
+        assert np.isfinite(uq["oil_winkler_cal"])
+
+        # Perturb observed targets strictly within the unresolved [m - (H-1), m] window
+        target_m = pd.Timestamp("2006-04-01")
+        delay_start = target_m - pd.DateOffset(months=H - 1)
+        blend_pert = blend_df.copy()
+        unres = (blend_pert["target_date"] >= delay_start) & (blend_pert["target_date"] <= target_m)
+        blend_pert.loc[unres, "oil_actual"] = 999999.0
+        blend_pert.loc[unres & blend_pert["wc_actual"].notna(), "wc_actual"] = 0.99
+        cal_pert, _ = calibrate_norne_cqr_aci(blend_pert, warmup_df=None, horizon_months=H, min_hist=3)
+
+        c1 = cal_clean.loc[cal_clean["target_date"] == target_m].sort_values("well").reset_index(drop=True)
+        c2 = cal_pert.loc[cal_pert["target_date"] == target_m].sort_values("well").reset_index(drop=True)
+        np.testing.assert_allclose(c1["oil_P90_cal"], c2["oil_P90_cal"], atol=1e-12)
+        np.testing.assert_allclose(c1["oil_P10_cal"], c2["oil_P10_cal"], atol=1e-12)
+        np.testing.assert_allclose(c1["wc_P90_cal"], c2["wc_P90_cal"], atol=1e-12)
+        np.testing.assert_allclose(c1["wc_P10_cal"], c2["wc_P10_cal"], atol=1e-12)
+
+
+def test_monthly_portfolio_mc_conservation_and_no_leakage() -> None:
+    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42)
+    t_cut_ts = pd.Timestamp("2005-09-01")
+    oof_months = pd.date_range("2004-09-01", "2005-08-01", freq="MS")
+    pred_months = pd.date_range("2005-09-01", "2006-08-01", freq="MS")
+
+    def _mock_panel(m_list: pd.DatetimeIndex, factor: float = 1.0) -> pd.DataFrame:
+        rows = []
+        for w in wells:
+            for m in m_list:
+                o = 1000.0
+                rows.append(
+                    {
+                        "well": w,
+                        "target_date": m,
+                        "days_in_period": float(m.days_in_month),
+                        "oil_actual": o * factor,
+                        "oil_vol_obs": o * factor * float(m.days_in_month),
+                        "oil_P90_low": 800.0,
+                        "oil_P50_mid": 1000.0,
+                        "oil_P10_high": 1200.0,
+                        "oil_P90_cal": 800.0,
+                        "oil_P10_cal": 1200.0,
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    oof_df = _mock_panel(oof_months, factor=1.02)
+    pred_df = _mock_panel(pred_months, factor=1.0)
+    mc = simulate_monthly_correlated_cumulative_oil(pred_df, oof_df, n_sims=1000, seed=42)
+    assert mc["mc_p90_ksm3"] <= mc["mc_p50_ksm3"] <= mc["mc_p10_ksm3"]
+    assert abs(mc["mc_p50_drift_pct"]) < 5.0
+    expected_act = float(pred_df["oil_vol_obs"].sum() / 1000.0)
+    assert mc["actual_total_ksm3"] == pytest.approx(expected_act, abs=1e-6)
+
+    # Leakage guard: OOF overlapping pred_min MUST raise ValueError
+    oof_leak = _mock_panel(pd.date_range("2004-10-01", "2005-09-01", freq="MS"))
+    with pytest.raises(ValueError, match="Post-cutoff residual leakage"):
+        simulate_monthly_correlated_cumulative_oil(pred_df, oof_leak, n_sims=200, seed=42)
