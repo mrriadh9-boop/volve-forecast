@@ -21,7 +21,7 @@ import pandas as pd
 # ---------------------------------------------------------------------------
 
 NORNE_DEFAULT_TCUT = dt.date(2005, 9, 1)
-NORNE_POST_ONLY_PRODUCERS: Tuple[str, ...] = ("B-1AH", "B-1BH", "K-3H")
+NORNE_POST_ONLY_PRODUCERS: Tuple[str, ...] = ("B-1AH", "B-1BH", "K-3H", "D-3BH")
 NORNE_DUAL_ROLE_WELLS: Tuple[str, ...] = (
     "C-1H",
     "C-3H",
@@ -357,12 +357,14 @@ def resolve_include_path(
 def parse_norne_schedule_dates_and_wells(
     deck_path: Path | str,
     t_cut: str | dt.date = NORNE_DEFAULT_TCUT,
+    summary_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """Parse Norne Eclipse deck + schedule ``INCLUDE`` files and compute zero-leakage cohorts.
 
     Freezes dual-role wells strictly in their **last pre-``T_cut``** operational role
-    (``producer`` vs. ``injector``) and separates shared active producers from
-    post-``T_cut``-only producers (e.g., ``B-1AH``, ``B-1BH``, ``K-3H``).
+    (``producer`` vs. ``injector``) and separates shared active producers (requiring
+    actual positive pre-``T_cut`` production, not just a zero-rate ``OPEN`` placeholder)
+    from excluded post-``T_cut``-only producers (e.g., ``B-1AH``, ``B-1BH``, ``K-3H``, ``D-3BH``).
     """
     deck_file = Path(deck_path).resolve()
     if not deck_file.is_file():
@@ -738,12 +740,19 @@ def parse_norne_schedule_dates_and_wells(
             "is_dual_role": well in dual_role_wells,
         }
 
-    # Pre/post OPEN producer cohorts (mirrors Gate 0 audit)
+    # Pre/post OPEN producer cohorts: require positive flow pre-T_cut (mirrors Volve F-5 rule)
     pre_open_producers = sorted(
         {
             ev["well"]
             for ev in state["wconhist_events"]
-            if ev["date"] is not None and ev["date"] <= t_cut_d and ev["status"] == "OPEN"
+            if ev["date"] is not None
+            and ev["date"] <= t_cut_d
+            and ev["status"] == "OPEN"
+            and (
+                (ev.get("orat") or 0.0) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+                or (ev.get("wrat") or 0.0) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+                or (ev.get("grat") or 0.0) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+            )
         }
     )
     post_open_producers = sorted(
@@ -755,6 +764,12 @@ def parse_norne_schedule_dates_and_wells(
     )
     shared_producers = sorted(set(pre_open_producers) & set(post_open_producers))
     post_only_producers = sorted(set(post_open_producers) - set(pre_open_producers))
+    zero_pre_tcut_producers: List[str] = []
+    if summary_df is not None:
+        shared_producers, zero_pre_tcut_producers = qualify_pre_tcut_active_producers(
+            shared_producers, summary_df=summary_df, t_cut=t_cut_d
+        )
+        post_only_producers = sorted(set(post_only_producers) | set(zero_pre_tcut_producers))
 
     frozen_producers_at_tcut = sorted(
         w for w, info in well_roles_at_tcut.items() if info["last_role"] == "producer"
@@ -777,6 +792,8 @@ def parse_norne_schedule_dates_and_wells(
         "post_tcut_open_producers": post_open_producers,
         "shared_producers": shared_producers,
         "post_only_producers": post_only_producers,
+        "excluded_post_only_producers": post_only_producers,
+        "zero_pre_tcut_producers": zero_pre_tcut_producers,
         "frozen_producers_at_tcut": frozen_producers_at_tcut,
         "frozen_injectors_at_tcut": frozen_injectors_at_tcut,
         "well_roles_at_tcut": well_roles_at_tcut,
@@ -799,11 +816,125 @@ def parse_norne_schedule_dates_and_wells(
 def _normalize_summary_index(summary_df: pd.DataFrame) -> pd.DataFrame:
     df = summary_df.copy()
     if "DATE" in df.columns and not isinstance(df.index, pd.DatetimeIndex):
-        df = df.set_index(pd.to_datetime(df["DATE"]))
+        df = df.set_index(pd.to_datetime(df["DATE"], format="mixed"))
     else:
-        df.index = pd.to_datetime(df.index)
+        df.index = pd.to_datetime(df.index, format="mixed")
     df = df.sort_index()
     return df
+
+
+def qualify_pre_tcut_active_producers(
+    candidate_wells: Sequence[str],
+    summary_df: pd.DataFrame,
+    t_cut: str | dt.date | pd.Timestamp,
+    min_cum_oil_sm3: float = 1.0,
+    min_flowing_rate_sm3d: float = FLOWING_OIL_RATE_THRESHOLD_SM3D,
+) -> Tuple[List[str], List[str]]:
+    """Qualify producers strictly with positive observed pre-``T_cut`` production.
+
+    Mirrors Volve's ``15/9-F-5`` rule: a well with only a zero-rate ``OPEN`` placeholder
+    before ``T_cut`` (like Norne ``D-3BH``) is moved to the excluded list.
+    """
+    df = _normalize_summary_index(summary_df)
+    t_cut_ts = pd.Timestamp(_coerce_date(t_cut))
+    pre_df = df.loc[df.index <= t_cut_ts]
+    if pre_df.empty:
+        return [], sorted(set(candidate_wells))
+
+    qualified: List[str] = []
+    excluded: List[str] = []
+    for well in sorted(set(candidate_wells)):
+        wopth = _get_well_series(pre_df, "WOPTH", well).dropna()
+        wopt = _get_well_series(pre_df, "WOPT", well).dropna()
+        woprh = _get_well_series(pre_df, "WOPRH", well).fillna(0.0)
+        wopr = _get_well_series(pre_df, "WOPR", well).fillna(0.0)
+
+        cum_obs = float(wopth.iloc[-1] - wopth.iloc[0]) if len(wopth) >= 2 else (float(wopth.max()) if not wopth.empty else 0.0)
+        if cum_obs <= 0.0 and not wopt.empty:
+            cum_obs = float(wopt.iloc[-1] - wopt.iloc[0]) if len(wopt) >= 2 else float(wopt.max())
+        n_flow_obs = int((woprh > min_flowing_rate_sm3d).sum())
+        n_flow_sim = int((wopr > min_flowing_rate_sm3d).sum())
+
+        if cum_obs > min_cum_oil_sm3 or n_flow_obs > 0 or (len(wopth) == 0 and int((woprh != 0).sum()) == 0 and n_flow_sim > 0):
+            qualified.append(well)
+        else:
+            excluded.append(well)
+    return qualified, excluded
+
+
+def prepend_tcut_anchor_row(
+    restart_df: pd.DataFrame,
+    base_df: pd.DataFrame,
+    t_cut: str | dt.date | pd.Timestamp,
+) -> pd.DataFrame:
+    """Prepend the exact ``T_cut`` anchor row from ``base_df`` to a restart summary if missing."""
+    r_df = _normalize_summary_index(restart_df)
+    b_df = _normalize_summary_index(base_df)
+    t_cut_ts = pd.Timestamp(_coerce_date(t_cut))
+
+    if r_df.index.min() <= t_cut_ts:
+        return r_df
+
+    if t_cut_ts in b_df.index:
+        anchor_row = b_df.loc[[t_cut_ts]].iloc[[-1]].copy()
+    else:
+        pre = b_df.loc[b_df.index <= t_cut_ts]
+        if pre.empty:
+            raise ValueError(f"base_df has no row at or before t_cut={t_cut_ts.date()} to anchor restart summary.")
+        anchor_row = pre.iloc[[-1]].copy()
+        anchor_row.index = pd.DatetimeIndex([t_cut_ts])
+
+    # Align anchor columns cleanly to restart_df columns (filling missing cols with NaN)
+    anchor_aligned = anchor_row.reindex(columns=r_df.columns)
+    combined = pd.concat([anchor_aligned, r_df], axis=0)
+    combined = combined.sort_index()
+    if combined.index.has_duplicates:
+        combined = combined.groupby(level=0, sort=True).last()
+    return combined
+
+
+def get_common_schedule_dates(
+    base_df: pd.DataFrame,
+    case_dfs: Sequence[pd.DataFrame],
+    t_cut: str | dt.date | pd.Timestamp,
+    schedule_dates: Optional[Sequence[str | dt.date | pd.Timestamp]] = None,
+) -> List[pd.Timestamp]:
+    """Return sorted exact schedule dates ``[T_cut, d1, d2, ...]`` shared across runs.
+
+    Filters out non-midnight internal Newton solver substeps when ``schedule_dates``
+    is not supplied so every case aligns onto identical report-step timestamps.
+    """
+    t_cut_ts = pd.Timestamp(_coerce_date(t_cut))
+    if schedule_dates is not None:
+        post = sorted({pd.Timestamp(_coerce_date(d)) for d in schedule_dates if pd.Timestamp(_coerce_date(d)) > t_cut_ts})
+        return [t_cut_ts] + post
+
+    b_df = _normalize_summary_index(base_df)
+    common = {ts for ts in b_df.index if ts > t_cut_ts and ts == ts.normalize()}
+    for cdf in case_dfs:
+        c_df = _normalize_summary_index(cdf)
+        c_set = {ts for ts in c_df.index if ts > t_cut_ts and ts == ts.normalize()}
+        common &= c_set
+    return [t_cut_ts] + sorted(common)
+
+
+def classify_norne_well_regimes(
+    obs_monthly_df: pd.DataFrame,
+    eval_wells: Sequence[str],
+    t_cut: str | dt.date | pd.Timestamp,
+    continuous_min_months: int = 12,
+) -> Dict[str, str]:
+    """Classify evaluated producers into ``continuous`` vs. ``intermittent`` blind regimes."""
+    t_cut_ts = pd.Timestamp(_coerce_date(t_cut))
+    df = obs_monthly_df.copy()
+    df["month_start"] = pd.to_datetime(df["month_start"], format="mixed")
+    blind = df.loc[df["month_start"] >= t_cut_ts]
+    regimes: Dict[str, str] = {}
+    for w in eval_wells:
+        g = blind.loc[blind["well"] == w]
+        active_m = int((pd.to_numeric(g["liq_rate_obs"], errors="coerce").fillna(0.0) > FLOWING_OIL_RATE_THRESHOLD_SM3D).sum())
+        regimes[w] = "continuous" if active_m >= continuous_min_months else "intermittent"
+    return regimes
 
 
 def _get_well_series(df: pd.DataFrame, prefix: str, well: str) -> pd.Series:
@@ -1668,6 +1799,8 @@ def aggregate_summary_to_monthly(
     summary_df: pd.DataFrame,
     wells: Sequence[str],
     include_history: bool = True,
+    anchor_df: Optional[pd.DataFrame] = None,
+    t_cut: Optional[str | dt.date | pd.Timestamp] = None,
 ) -> pd.DataFrame:
     """Compute exact **volume-weighted** monthly rates from irregular summary report steps.
 
@@ -1675,8 +1808,14 @@ def aggregate_summary_to_monthly(
     ``WWIT``/``WGIT``) onto calendar month boundaries so ``sum(rate * days_in_month)`` equals
     ``C(t_end) - C(t_start)`` to floating-point precision. Falls back to trapezoidal rate
     integration when a cumulative vector is absent.
+
+    When ``anchor_df`` and ``t_cut`` are provided, prepends the exact ``T_cut`` cumulative
+    anchor row before aggregation so restart summaries preserve month-1 volume and date alignment.
+    Sets ``wc_sim`` / ``wc_obs`` to ``NaN`` (never ``0.0``) when liquid rate is zero.
     """
     df = _normalize_summary_index(summary_df)
+    if anchor_df is not None and t_cut is not None:
+        df = prepend_tcut_anchor_row(df, anchor_df, t_cut)
     if len(df) < 2:
         raise ValueError("summary_df must contain at least 2 timestamps for monthly aggregation.")
     # Deduplicate identical timestamps keeping last value
@@ -1727,7 +1866,7 @@ def aggregate_summary_to_monthly(
             oil_rate = oil_vol / days_m
             wat_rate = wat_vol / days_m
             liq_rate = oil_rate + wat_rate
-            wc_sim = float(np.clip(wat_rate / liq_rate, 0.0, 1.0)) if liq_rate > 1e-9 else 0.0
+            wc_sim = float(np.clip(wat_rate / liq_rate, 0.0, 1.0)) if liq_rate > 1e-9 else np.nan
 
             rec: Dict[str, Any] = {
                 "month_start": b0.normalize(),
@@ -1759,7 +1898,7 @@ def aggregate_summary_to_monthly(
                         "oil_rate_obs": o_h_rate,
                         "water_rate_obs": w_h_rate,
                         "liq_rate_obs": l_h_rate,
-                        "wc_obs": float(np.clip(w_h_rate / l_h_rate, 0.0, 1.0)) if l_h_rate > 1e-9 else 0.0,
+                        "wc_obs": float(np.clip(w_h_rate / l_h_rate, 0.0, 1.0)) if l_h_rate > 1e-9 else np.nan,
                         "oil_method_obs": m_o_obs,
                         "water_method_obs": m_w_obs,
                     }
@@ -1773,48 +1912,92 @@ def extract_native_step_panel(
     summary_df: pd.DataFrame,
     wells: Sequence[str],
     include_history: bool = True,
+    target_dates: Optional[Sequence[pd.Timestamp | dt.date | str]] = None,
+    anchor_df: Optional[pd.DataFrame] = None,
+    t_cut: Optional[str | dt.date | pd.Timestamp] = None,
 ) -> pd.DataFrame:
-    """Extract per-well panel aligned to native Eclipse/OPM report-step dates."""
+    """Extract per-well panel aligned to exact Eclipse/OPM schedule report dates.
+
+    When ``target_dates`` is provided (sorted timestamps starting at ``T_cut``), interpolates
+    cumulative vectors onto those exact dates and differences consecutive steps so mismatched
+    internal Newton solver substeps never drop cumulative volume. Dead wells (``liq_rate <= 1e-9``)
+    receive ``wc_sim = NaN`` / ``wc_obs = NaN`` (never ``0.0``).
+    """
     df = _normalize_summary_index(summary_df)
+    if anchor_df is not None and t_cut is not None:
+        df = prepend_tcut_anchor_row(df, anchor_df, t_cut)
     if df.index.has_duplicates:
         df = df.groupby(level=0, sort=True).last()
-    dates = df.index
-    t_days = (dates - dates[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
-    dt_step = np.zeros(len(dates), dtype=np.float64)
-    if len(dates) > 1:
-        dt_step[1:] = np.diff(t_days)
+    src_dates = df.index
+    src_days = (src_dates - src_dates[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
+
+    use_target = target_dates is not None and len(target_dates) >= 2
+    if use_target:
+        out_dates = pd.DatetimeIndex(sorted({pd.Timestamp(d) for d in target_dates}))
+        out_days = (out_dates - src_dates[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
+    else:
+        out_dates = src_dates
+        out_days = src_days
+
+    dt_step = np.zeros(len(out_dates), dtype=np.float64)
+    if len(out_dates) > 1:
+        dt_step[1:] = np.diff(out_days)
 
     rows: List[Dict[str, Any]] = []
     for well in wells:
-        wopr = _get_well_series(df, "WOPR", well).fillna(0.0).to_numpy(dtype=np.float64)
-        wwpr = _get_well_series(df, "WWPR", well).fillna(0.0).to_numpy(dtype=np.float64)
-        wbhp = _get_well_series(df, "WBHP", well).to_numpy(dtype=np.float64)
-        c_o_sim, _ = _cumulative_from_vector_or_trapezoid(t_days, df, f"WOPT:{well}", f"WOPR:{well}")
-        c_w_sim, _ = _cumulative_from_vector_or_trapezoid(t_days, df, f"WWPT:{well}", f"WWPR:{well}")
-        dv_o = np.zeros(len(dates), dtype=np.float64)
-        dv_w = np.zeros(len(dates), dtype=np.float64)
-        if len(dates) > 1:
-            dv_o[1:] = np.diff(c_o_sim)
-            dv_w[1:] = np.diff(c_w_sim)
+        c_o_sim, _ = _cumulative_from_vector_or_trapezoid(src_days, df, f"WOPT:{well}", f"WOPR:{well}")
+        c_w_sim, _ = _cumulative_from_vector_or_trapezoid(src_days, df, f"WWPT:{well}", f"WWPR:{well}")
+        wbhp_src = _get_well_series(df, "WBHP", well).to_numpy(dtype=np.float64)
+
+        if use_target:
+            co_t = np.interp(out_days, src_days, c_o_sim)
+            cw_t = np.interp(out_days, src_days, c_w_sim)
+            dv_o = np.zeros(len(out_dates), dtype=np.float64)
+            dv_w = np.zeros(len(out_dates), dtype=np.float64)
+            dv_o[1:] = np.diff(co_t)
+            dv_w[1:] = np.diff(cw_t)
+            wopr = np.where(dt_step > 1e-12, dv_o / np.where(dt_step > 1e-12, dt_step, 1.0), 0.0)
+            wwpr = np.where(dt_step > 1e-12, dv_w / np.where(dt_step > 1e-12, dt_step, 1.0), 0.0)
+            # Sample WBHP directly if timestamp matches, else interpolate finite values
+            wbhp = np.interp(out_days, src_days, np.nan_to_num(wbhp_src, nan=0.0))
+        else:
+            wopr = _get_well_series(df, "WOPR", well).fillna(0.0).to_numpy(dtype=np.float64)
+            wwpr = _get_well_series(df, "WWPR", well).fillna(0.0).to_numpy(dtype=np.float64)
+            wbhp = wbhp_src
+            dv_o = np.zeros(len(out_dates), dtype=np.float64)
+            dv_w = np.zeros(len(out_dates), dtype=np.float64)
+            if len(out_dates) > 1:
+                dv_o[1:] = np.diff(c_o_sim)
+                dv_w[1:] = np.diff(c_w_sim)
 
         if include_history:
-            woprh = _get_well_series(df, "WOPRH", well).fillna(0.0).to_numpy(dtype=np.float64)
-            wwprh = _get_well_series(df, "WWPRH", well).fillna(0.0).to_numpy(dtype=np.float64)
-            c_o_obs, _ = _cumulative_from_vector_or_trapezoid(t_days, df, f"WOPTH:{well}", f"WOPRH:{well}")
-            c_w_obs, _ = _cumulative_from_vector_or_trapezoid(t_days, df, f"WWPTH:{well}", f"WWPRH:{well}")
-            dv_oh = np.zeros(len(dates), dtype=np.float64)
-            dv_wh = np.zeros(len(dates), dtype=np.float64)
-            if len(dates) > 1:
-                dv_oh[1:] = np.diff(c_o_obs)
-                dv_wh[1:] = np.diff(c_w_obs)
+            c_o_obs, _ = _cumulative_from_vector_or_trapezoid(src_days, df, f"WOPTH:{well}", f"WOPRH:{well}")
+            c_w_obs, _ = _cumulative_from_vector_or_trapezoid(src_days, df, f"WWPTH:{well}", f"WWPRH:{well}")
+            if use_target:
+                coh_t = np.interp(out_days, src_days, c_o_obs)
+                cwh_t = np.interp(out_days, src_days, c_w_obs)
+                dv_oh = np.zeros(len(out_dates), dtype=np.float64)
+                dv_wh = np.zeros(len(out_dates), dtype=np.float64)
+                dv_oh[1:] = np.diff(coh_t)
+                dv_wh[1:] = np.diff(cwh_t)
+                woprh = np.where(dt_step > 1e-12, dv_oh / np.where(dt_step > 1e-12, dt_step, 1.0), 0.0)
+                wwprh = np.where(dt_step > 1e-12, dv_wh / np.where(dt_step > 1e-12, dt_step, 1.0), 0.0)
+            else:
+                woprh = _get_well_series(df, "WOPRH", well).fillna(0.0).to_numpy(dtype=np.float64)
+                wwprh = _get_well_series(df, "WWPRH", well).fillna(0.0).to_numpy(dtype=np.float64)
+                dv_oh = np.zeros(len(out_dates), dtype=np.float64)
+                dv_wh = np.zeros(len(out_dates), dtype=np.float64)
+                if len(out_dates) > 1:
+                    dv_oh[1:] = np.diff(c_o_obs)
+                    dv_wh[1:] = np.diff(c_w_obs)
         else:
             woprh = wwprh = dv_oh = dv_wh = None
 
-        for idx in range(len(dates)):
+        for idx in range(len(out_dates)):
             liq_s = wopr[idx] + wwpr[idx]
-            wc_s = float(np.clip(wwpr[idx] / liq_s, 0.0, 1.0)) if liq_s > 1e-9 else 0.0
+            wc_s = float(np.clip(wwpr[idx] / liq_s, 0.0, 1.0)) if liq_s > 1e-9 else np.nan
             rec: Dict[str, Any] = {
-                "date": dates[idx],
+                "date": out_dates[idx],
                 "days_in_period": float(dt_step[idx]),
                 "well": well,
                 "oil_rate_sim": float(wopr[idx]),
@@ -1827,7 +2010,7 @@ def extract_native_step_panel(
             }
             if include_history and woprh is not None and wwprh is not None and dv_oh is not None and dv_wh is not None:
                 liq_o = woprh[idx] + wwprh[idx]
-                wc_o = float(np.clip(wwprh[idx] / liq_o, 0.0, 1.0)) if liq_o > 1e-9 else 0.0
+                wc_o = float(np.clip(wwprh[idx] / liq_o, 0.0, 1.0)) if liq_o > 1e-9 else np.nan
                 rec.update(
                     {
                         "oil_rate_obs": float(woprh[idx]),
@@ -1856,16 +2039,22 @@ def compute_norne_opm_scoreboard(
     case_name: str,
     excluded_wells: Sequence[str] = NORNE_POST_ONLY_PRODUCERS,
     cadence: str = "monthly",
+    regime_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
     """Compute exact macro well-mean Oil WAPE (%) and WC MAE (pts) across shared producers.
 
     Enforces:
-    - Post-``T_cut``-only wells (``excluded_wells``) are never scored.
-    - Exact ``PROJECT_STATE.md`` Section 2 formulas:
-      * ``Oil WAPE (%) = (sum |y - y_hat| / sum y) * 100`` (unweighted macro mean across wells)
-      * ``WC MAE (pts) = (100 / N_w) * sum |wc - wc_hat|`` (unweighted macro mean across wells)
+    - Post-``T_cut``-only & zero-pre-cutoff-flow wells (``excluded_wells``) are never scored.
+    - Exact ``PROJECT_STATE.md`` Section 2 formulas + Volve-parity regime stratification:
+      * ``oil_mean_error_pct`` = unweighted macro mean of per-well Oil WAPE (%)
+      * ``oil_wape_continuous_pct`` / ``wc_mae_continuous_pts`` = macro mean over continuous wells
+      * ``oil_wape_intermittent_pct`` = macro mean over intermittent/abandoned wells
+      * ``oil_wape_vol_weighted_pct`` = ``100 * sum |oil_vol_obs - oil_vol_sim| / sum oil_vol_obs``
+      * ``oil_wape_median_well_pct`` = median per-well Oil WAPE (%)
+      * ``active_only_oil_wape_all10_pct`` = macro mean of WAPE over active steps (``oil_rate_obs > 1``)
+    - Dead simulated wells (``wc_sim = NaN``) are NEVER scored as ``wc_sim = 0.0``.
     - When ``case_name == "wconhist_oracle"``, Oil metrics are masked to ``NaN`` and
-      ``blind_oil_eligible=False`` so oracle water-cut references cannot leak into blind Oil scoring.
+      ``blind_oil_eligible=False``.
     """
     time_col = "month_start" if cadence == "monthly" else "date"
     t_cut_ts = pd.Timestamp(_coerce_date(t_cut))
@@ -1875,8 +2064,8 @@ def compute_norne_opm_scoreboard(
 
     pred_df = pred_panel.copy()
     obs_df = obs_panel.copy()
-    pred_df[time_col] = pd.to_datetime(pred_df[time_col])
-    obs_df[time_col] = pd.to_datetime(obs_df[time_col])
+    pred_df[time_col] = pd.to_datetime(pred_df[time_col], format="mixed")
+    obs_df[time_col] = pd.to_datetime(obs_df[time_col], format="mixed")
 
     if cadence == "monthly":
         pred_df = pred_df.loc[pred_df[time_col] >= t_cut_ts]
@@ -1894,6 +2083,16 @@ def compute_norne_opm_scoreboard(
     )
     merged = merged.loc[merged["well"].isin(scored_wells)].copy()
 
+    # Fallback regime inference from current obs panel when regime_map not provided
+    eff_regimes: Dict[str, str] = {}
+    if regime_map is not None:
+        eff_regimes = dict(regime_map)
+    else:
+        for w in scored_wells:
+            gw = merged.loc[merged["well"] == w]
+            frac_act = float((gw["liq_rate_obs"] > FLOWING_OIL_RATE_THRESHOLD_SM3D).mean()) if not gw.empty else 0.0
+            eff_regimes[w] = "continuous" if frac_act >= 0.8 else "intermittent"
+
     per_well_rows: List[Dict[str, Any]] = []
     for well in scored_wells:
         g = merged.loc[merged["well"] == well]
@@ -1908,11 +2107,30 @@ def compute_norne_opm_scoreboard(
             else np.nan
         )
 
-        active_mask = g["liq_rate_obs"].to_numpy(dtype=np.float64) > 1.0
-        g_wc = g.loc[active_mask] if bool(active_mask.any()) else g
-        wc_obs = g_wc["wc_obs"].to_numpy(dtype=np.float64)
-        wc_pred = g_wc["wc_sim"].to_numpy(dtype=np.float64)
-        wc_mae = float(np.mean(np.abs(wc_obs - wc_pred)) * 100.0)
+        # Active-only oil rate WAPE (strictly steps where obs oil rate > 1.0 Sm3/d)
+        act_oil_mask = y_obs > FLOWING_OIL_RATE_THRESHOLD_SM3D
+        if not is_oracle and bool(act_oil_mask.any()) and float(np.sum(y_obs[act_oil_mask])) > 1e-9:
+            act_oil_wape = float(
+                np.sum(np.abs(y_obs[act_oil_mask] - y_pred[act_oil_mask]))
+                / np.sum(y_obs[act_oil_mask])
+                * 100.0
+            )
+        else:
+            act_oil_wape = np.nan
+
+        obs_act_mask = g["liq_rate_obs"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+        pred_act_mask = g["liq_rate_sim"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+        g_wc_obs = g.loc[obs_act_mask] if bool(obs_act_mask.any()) else g
+        valid_wc_mask = g_wc_obs["wc_obs"].notna() & g_wc_obs["wc_sim"].notna()
+        g_wc = g_wc_obs.loc[valid_wc_mask]
+
+        if not g_wc.empty:
+            wc_mae = float(np.mean(np.abs(g_wc["wc_obs"].to_numpy(float) - g_wc["wc_sim"].to_numpy(float))) * 100.0)
+            pred_mean_wc = float(g_wc["wc_sim"].mean() * 100.0)
+        else:
+            wc_mae = np.nan
+            pred_mean_wc = np.nan
+        obs_mean_wc = float(g_wc_obs["wc_obs"].dropna().mean() * 100.0) if g_wc_obs["wc_obs"].notna().any() else np.nan
 
         cum_obs_k = float(np.sum(g["oil_vol_obs"].to_numpy(dtype=np.float64)) / 1000.0)
         cum_pred_k = float(np.sum(g["oil_vol_sim"].to_numpy(dtype=np.float64)) / 1000.0)
@@ -1927,9 +2145,15 @@ def compute_norne_opm_scoreboard(
                 "case_name": case_name,
                 "cadence": cadence,
                 "well": well,
+                "regime": eff_regimes.get(well, "intermittent"),
                 "n_periods": int(len(g)),
+                "obs_active_steps": int(obs_act_mask.sum()),
+                "pred_active_steps": int(pred_act_mask.sum()),
                 "n_wc_periods": int(len(g_wc)),
+                "obs_mean_wc_pct": obs_mean_wc,
+                "pred_mean_wc_pct": pred_mean_wc,
                 "oil_wape_pct": oil_wape,
+                "active_only_oil_wape_pct": act_oil_wape,
                 "wc_mae_pts": wc_mae,
                 "cum_oil_obs_ksm3": cum_obs_k,
                 "cum_oil_pred_ksm3": cum_pred_k if not is_oracle else np.nan,
@@ -1947,7 +2171,13 @@ def compute_norne_opm_scoreboard(
             "n_excluded_wells": n_excluded,
             "blind_oil_eligible": not is_oracle,
             "oil_mean_error_pct": np.nan,
+            "oil_wape_continuous_pct": np.nan,
+            "oil_wape_intermittent_pct": np.nan,
+            "oil_wape_vol_weighted_pct": np.nan,
+            "oil_wape_median_well_pct": np.nan,
+            "active_only_oil_wape_all10_pct": np.nan,
             "wc_mean_error_pts": np.nan,
+            "wc_mae_continuous_pts": np.nan,
             "mean_abs_well_cum_err_pct": np.nan,
             "field_cum_oil_obs_ksm3": np.nan,
             "field_cum_oil_pred_ksm3": np.nan,
@@ -1956,13 +2186,33 @@ def compute_norne_opm_scoreboard(
         return summary, per_well_df
 
     field_obs = float(per_well_df["cum_oil_obs_ksm3"].sum())
+    cont_df = per_well_df.loc[per_well_df["regime"] == "continuous"]
+    inter_df = per_well_df.loc[per_well_df["regime"] == "intermittent"]
+    wc_macro = float(per_well_df["wc_mae_pts"].mean()) if per_well_df["wc_mae_pts"].notna().any() else np.nan
+    wc_cont = float(cont_df["wc_mae_pts"].mean()) if (not cont_df.empty and cont_df["wc_mae_pts"].notna().any()) else np.nan
+
     if is_oracle:
         oil_macro = np.nan
+        oil_cont = np.nan
+        oil_inter = np.nan
+        oil_vol_w = np.nan
+        oil_median = np.nan
+        act_oil_macro = np.nan
         mean_abs_cum = np.nan
         field_pred = np.nan
         field_err = np.nan
     else:
         oil_macro = float(per_well_df["oil_wape_pct"].mean())
+        oil_cont = float(cont_df["oil_wape_pct"].mean()) if not cont_df.empty else np.nan
+        oil_inter = float(inter_df["oil_wape_pct"].mean()) if not inter_df.empty else np.nan
+        obs_vol_total = float(merged["oil_vol_obs"].sum())
+        oil_vol_w = (
+            float(np.sum(np.abs(merged["oil_vol_obs"].to_numpy(float) - merged["oil_vol_sim"].to_numpy(float))) / obs_vol_total * 100.0)
+            if obs_vol_total > 1e-9
+            else np.nan
+        )
+        oil_median = float(per_well_df["oil_wape_pct"].median())
+        act_oil_macro = float(per_well_df["active_only_oil_wape_pct"].mean()) if per_well_df["active_only_oil_wape_pct"].notna().any() else np.nan
         mean_abs_cum = float(per_well_df["cum_oil_err_pct"].abs().mean())
         field_pred = float(per_well_df["cum_oil_pred_ksm3"].sum())
         field_err = float((field_pred - field_obs) / field_obs * 100.0) if abs(field_obs) > 1e-9 else np.nan
@@ -1974,13 +2224,247 @@ def compute_norne_opm_scoreboard(
         "n_excluded_wells": n_excluded,
         "blind_oil_eligible": not is_oracle,
         "oil_mean_error_pct": oil_macro,
-        "wc_mean_error_pts": float(per_well_df["wc_mae_pts"].mean()),
+        "oil_wape_continuous_pct": oil_cont,
+        "oil_wape_intermittent_pct": oil_inter,
+        "oil_wape_vol_weighted_pct": oil_vol_w,
+        "oil_wape_median_well_pct": oil_median,
+        "active_only_oil_wape_all10_pct": act_oil_macro,
+        "wc_mean_error_pts": wc_macro,
+        "wc_mae_continuous_pts": wc_cont,
         "mean_abs_well_cum_err_pct": mean_abs_cum,
         "field_cum_oil_obs_ksm3": field_obs,
         "field_cum_oil_pred_ksm3": field_pred,
         "field_cum_oil_err_pct": field_err,
     }
     return summary, per_well_df
+
+
+def verify_scoreboard_obs_conservation(
+    scoreboard_df: pd.DataFrame,
+    base_df: pd.DataFrame,
+    eval_wells: Sequence[str],
+    t_cut: str | dt.date | pd.Timestamp,
+    end_date: Optional[str | dt.date | pd.Timestamp] = None,
+    tol_ksm3: float = 1e-3,
+) -> float:
+    """Assert every scoreboard row shares the exact observed cumulative oil over ``[T_cut, end_date]``."""
+    b_df = _normalize_summary_index(base_df)
+    t_cut_ts = pd.Timestamp(_coerce_date(t_cut))
+    end_ts = pd.Timestamp(_coerce_date(end_date)) if end_date is not None else b_df.index.max()
+
+    expected_ksm3 = 0.0
+    for w in eval_wells:
+        col = f"WOPTH:{w}"
+        if col not in b_df.columns:
+            col = f"WOPT:{w}"
+        if col not in b_df.columns:
+            continue
+        t_days = (b_df.index - b_df.index[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
+        vals = pd.to_numeric(b_df[col], errors="coerce").ffill().bfill().fillna(0.0).to_numpy(dtype=np.float64)
+        d0 = (t_cut_ts - b_df.index[0]).total_seconds() / 86400.0
+        d1 = (end_ts - b_df.index[0]).total_seconds() / 86400.0
+        expected_ksm3 += (float(np.interp(d1, t_days, vals)) - float(np.interp(d0, t_days, vals))) / 1000.0
+
+    for _, row in scoreboard_df.iterrows():
+        got = float(row["field_cum_oil_obs_ksm3"])
+        if not np.isfinite(got) or abs(got - expected_ksm3) > tol_ksm3:
+            raise ValueError(
+                f"Observed cumulative oil conservation FAILED for {row['case_name']} ({row['cadence']}): "
+                f"got={got:.6f} kSm3 vs expected={expected_ksm3:.6f} kSm3 (tol={tol_ksm3})."
+            )
+    return expected_ksm3
+
+
+def recompute_norne_opm_outputs(
+    raw_dir: Path | str,
+    out_dir: Path | str,
+    t_cut: str | dt.date = NORNE_DEFAULT_TCUT,
+    tol_ksm3: float = 1e-3,
+) -> Dict[str, Any]:
+    """Locally recompute clean Phase 3B-A1.1 Norne outputs from already-exported Colab CSVs."""
+    src = Path(raw_dir).resolve()
+    dst = Path(out_dir).resolve()
+    dst.mkdir(parents=True, exist_ok=True)
+    t_cut_d = _coerce_date(t_cut)
+    t_cut_ts = pd.Timestamp(t_cut_d)
+
+    def _load_csv(name: str) -> pd.DataFrame:
+        df = pd.read_csv(src / name, index_col=0)
+        return _normalize_summary_index(df)
+
+    df_hist = _load_csv("norne_history_summary.csv")
+    case_files = {
+        "opm_blind_bhp_frozen_inj": "opm_blind_bhp_frozen_inj_summary.csv",
+        "opm_blind_lrat_frozen_inj": "opm_blind_lrat_frozen_inj_summary.csv",
+        "opm_oracle_inj_bhp": "opm_oracle_inj_bhp_summary.csv",
+    }
+    case_dfs = {k: _load_csv(v) for k, v in case_files.items() if (src / v).is_file()}
+    ctrl_df = pd.read_csv(src / "norne_tcut_frozen_controls.csv")
+    collapse_df = pd.read_csv(src / "norne_step1_collapse_checks.csv", index_col=0) if (src / "norne_step1_collapse_checks.csv").is_file() else pd.DataFrame()
+
+    # Determine candidate producers from frozen controls / previous observed monthly
+    if (src / "norne_observed_monthly.csv").is_file():
+        prev_obs = pd.read_csv(src / "norne_observed_monthly.csv")
+        candidates = sorted(prev_obs["well"].unique().tolist())
+    else:
+        candidates = sorted(ctrl_df.loc[ctrl_df["frozen_role"] == "producer", "well"].astype(str).tolist())
+
+    eval_wells, zero_pre_excluded = qualify_pre_tcut_active_producers(candidates, df_hist, t_cut=t_cut_d)
+    excluded_all = sorted(set(NORNE_POST_ONLY_PRODUCERS) | set(zero_pre_excluded))
+    eval_wells = [w for w in eval_wells if w not in set(zero_pre_excluded)]
+
+    # Common exact schedule dates (excludes mismatched Newton solver substeps)
+    target_dates = get_common_schedule_dates(df_hist, list(case_dfs.values()), t_cut=t_cut_d)
+
+    obs_monthly = aggregate_summary_to_monthly(df_hist, wells=eval_wells, include_history=True)
+    obs_native = extract_native_step_panel(df_hist, wells=eval_wells, include_history=True, target_dates=target_dates)
+    regime_map = classify_norne_well_regimes(obs_monthly, eval_wells=eval_wells, t_cut=t_cut_d, continuous_min_months=12)
+
+    all_cases: Dict[str, pd.DataFrame] = {"wconhist_oracle": df_hist}
+    all_cases.update(case_dfs)
+
+    sb_rows: List[Dict[str, Any]] = []
+    pw_parts: List[pd.DataFrame] = []
+    for cname, cdf in all_cases.items():
+        anc = None if cname == "wconhist_oracle" else df_hist
+        pred_m = aggregate_summary_to_monthly(cdf, wells=eval_wells, include_history=False, anchor_df=anc, t_cut=t_cut_d)
+        pred_n = extract_native_step_panel(cdf, wells=eval_wells, include_history=False, target_dates=target_dates, anchor_df=anc, t_cut=t_cut_d)
+        sm, pwm = compute_norne_opm_scoreboard(pred_m, obs_monthly, eval_wells, t_cut_d, cname, excluded_wells=excluded_all, cadence="monthly", regime_map=regime_map)
+        sn, pwn = compute_norne_opm_scoreboard(pred_n, obs_native, eval_wells, t_cut_d, cname, excluded_wells=excluded_all, cadence="native", regime_map=regime_map)
+        sb_rows.extend([sm, sn])
+        pw_parts.extend([pwm, pwn])
+
+    scoreboard_df = pd.DataFrame(sb_rows)
+    per_well_df = pd.concat(pw_parts, ignore_index=True)
+
+    # Hard conservation check across every scoreboard row
+    exact_obs_ksm3 = verify_scoreboard_obs_conservation(
+        scoreboard_df,
+        base_df=df_hist,
+        eval_wells=eval_wells,
+        t_cut=t_cut_d,
+        end_date=target_dates[-1],
+        tol_ksm3=tol_ksm3,
+    )
+
+    # Save lightweight clean deliverables (NO multi-MB raw summary copies)
+    ctrl_df.to_csv(dst / "norne_tcut_frozen_controls.csv", index=False)
+    obs_monthly.to_csv(dst / "norne_observed_monthly.csv", index=False)
+    scoreboard_df.to_csv(dst / "norne_opm_scoreboard.csv", index=False)
+    per_well_df.to_csv(dst / "norne_opm_per_well_metrics.csv", index=False)
+    if not collapse_df.empty:
+        collapse_df.to_csv(dst / "norne_step1_collapse_checks.csv")
+
+    # Check E-3CH deck BHP note
+    e3_row = ctrl_df.loc[ctrl_df["well"] == "E-3CH"]
+    e3_bhp = float(e3_row["frozen_wbhp_bara"].iloc[0]) if not e3_row.empty else np.nan
+
+    # Diagnostic 2x2 figure (lazy matplotlib import)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+    ax = axes[0, 0]
+    obs_f = df_hist["FOPRH"] if "FOPRH" in df_hist.columns else df_hist["FOPR"]
+    obs_f.loc[obs_f.index >= t_cut_ts - pd.Timedelta(days=365)].plot(ax=ax, color="black", lw=2, label="Observed (FOPRH)")
+    for cname, cdf in case_dfs.items():
+        if "FOPR" in cdf.columns:
+            c_anc = prepend_tcut_anchor_row(cdf, df_hist, t_cut_d)
+            c_anc["FOPR"].loc[c_anc.index >= t_cut_ts].plot(ax=ax, lw=1.6, label=cname)
+    ax.axvline(t_cut_ts, color="red", ls="--", lw=1.2, label="T_cut")
+    ax.set_title("Field Oil Production Rate (Sm3/d) — T_cut Anchored")
+    ax.legend(fontsize=8)
+    ax.grid(alpha=0.3)
+
+    ax = axes[0, 1]
+    obs_wc = df_hist["FWCTH"] if "FWCTH" in df_hist.columns else df_hist["FWCT"]
+    obs_wc.loc[obs_wc.index >= t_cut_ts - pd.Timedelta(days=365)].plot(ax=ax, color="black", lw=2, label="Observed")
+    for cname in list(case_dfs.keys()) + ["wconhist_oracle"]:
+        cdf = all_cases[cname]
+        if "FWCT" in cdf.columns:
+            c_anc = cdf if cname == "wconhist_oracle" else prepend_tcut_anchor_row(cdf, df_hist, t_cut_d)
+            c_anc["FWCT"].loc[c_anc.index >= t_cut_ts].plot(
+                ax=ax, lw=1.5, ls=("--" if cname == "wconhist_oracle" else "-"), label=cname
+            )
+    ax.axvline(t_cut_ts, color="red", ls="--", lw=1.2)
+    ax.set_title("Field Water Cut (fraction)")
+    ax.legend(fontsize=8)
+    ax.grid(alpha=0.3)
+
+    ax = axes[1, 0]
+    pw_m_oil = per_well_df[(per_well_df["cadence"] == "monthly") & (per_well_df["blind_oil_eligible"])]
+    if not pw_m_oil.empty:
+        pw_m_oil.pivot(index="well", columns="case_name", values="oil_wape_pct").plot(kind="bar", ax=ax)
+    ax.set_yscale("log")
+    ax.set_title("Per-Well Monthly Oil WAPE (%, log scale) — 10 Active Wells")
+    ax.set_ylabel("WAPE (%)")
+    ax.grid(axis="y", alpha=0.3)
+
+    ax = axes[1, 1]
+    pw_m_wc = per_well_df[per_well_df["cadence"] == "monthly"]
+    if not pw_m_wc.empty:
+        pw_m_wc.pivot(index="well", columns="case_name", values="wc_mae_pts").plot(kind="bar", ax=ax)
+    ax.set_title("Per-Well Monthly WC MAE (pts) — 10 Active Wells")
+    ax.set_ylabel("MAE (pts)")
+    ax.grid(axis="y", alpha=0.3)
+
+    plt.tight_layout()
+    fig.savefig(dst / "norne_opm_blind_diagnostics.png", dpi=150)
+    plt.close(fig)
+
+    # Full 10-well breakdown for primary Case 1 (monthly)
+    pw_c1_m = per_well_df[
+        (per_well_df["case_name"] == "opm_blind_bhp_frozen_inj") & (per_well_df["cadence"] == "monthly")
+    ].sort_values("oil_wape_pct", ascending=False)
+    pw_cols = [
+        "well", "regime", "obs_active_steps", "pred_active_steps",
+        "cum_oil_obs_ksm3", "cum_oil_pred_ksm3", "cum_oil_err_pct",
+        "oil_wape_pct", "active_only_oil_wape_pct", "obs_mean_wc_pct", "pred_mean_wc_pct", "wc_mae_pts",
+    ]
+    cont_wells = sorted(w for w, r in regime_map.items() if r == "continuous")
+    inter_wells = sorted(w for w, r in regime_map.items() if r == "intermittent")
+
+    report_lines = [
+        "# Phase 3B-A1.1 — Norne OPM Flow Blind-Restart Report (Clean Conserved Baseline)",
+        f"- **Branch:** `phase3b-subsurface-opm` | **T_cut:** `{t_cut_d}` (`15` complete months `2005-09-01 .. 2006-11-01`; `{len(target_dates) - 1}` shared schedule dates)",
+        f"- **Scored Producers ({len(eval_wells)}):** `{eval_wells}`",
+        f"  - Continuous (`>=12/15` active mo, `{len(cont_wells)}`): `{cont_wells}`",
+        f"  - Intermittent / Abandoned (`<12/15` active mo, `{len(inter_wells)}`): `{inter_wells}`",
+        f"- **Excluded Zero-Pre-Cutoff-Flow / Post-Only Producers (`{len(excluded_all)}`):** `{excluded_all}` *(mirrors Volve `15/9-F-5` rule; `D-3BH` had `0.0 Sm3/d` oil before `2005-09-01`, first production `2006-03-01`)*",
+        f"- **Exact Ground-Truth Conservation:** `field_cum_oil_obs_ksm3 = {exact_obs_ksm3:.4f} kSm3` **verified identical across ALL {len(scoreboard_df)} scoreboard rows** (tolerance `{tol_ksm3} kSm3`).",
+        f"- **Notable Deck Control Note:** `E-3CH` carries a `frozen_wbhp_bara = {e3_bhp:.5f} bara` floor directly from `NORNE_ATW2013.DATA` (atmospheric BHP limit in the public deck).",
+        "",
+        "## Scoreboard (Macro Well-Mean + Regime-Stratified + Volume-Weighted)",
+        "```text\n" + scoreboard_df.to_string(index=False) + "\n```",
+        "",
+        "## Primary Case 1 (`opm_blind_bhp_frozen_inj`) — Full 10-Well Monthly Breakdown",
+        "```text\n" + pw_c1_m[pw_cols].round(2).to_string(index=False) + "\n```",
+        "",
+    ]
+    if not collapse_df.empty:
+        report_lines += [
+            "## Step-1 Collapse Checks",
+            "```text\n" + collapse_df.to_string() + "\n```",
+            "",
+        ]
+    report_lines += [
+        "## Artifact Policy Check",
+        "- Lightweight CSV + PNG + Markdown report only (**zero sklearn pickles**, zero raw multi-MB summary copies in git).",
+    ]
+    report_path = dst / "PHASE3B_NORNE_OPM_REPORT.md"
+    report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+
+    return {
+        "eval_wells": eval_wells,
+        "excluded_wells": excluded_all,
+        "regime_map": regime_map,
+        "exact_obs_ksm3": exact_obs_ksm3,
+        "n_schedule_dates": len(target_dates) - 1,
+        "scoreboard_df": scoreboard_df,
+        "per_well_df": per_well_df,
+        "report_path": str(report_path),
+    }
 
 
 def check_step1_collapse(
