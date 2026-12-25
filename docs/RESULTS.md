@@ -6,16 +6,33 @@ This document contains the per-well tables, cross-validation logs, metric defini
 
 ## 1. Metric Definitions and Accounting Conventions
 
-- **Oil Mean Error (%)** (unweighted macro well-mean of per-well WAPE):
-  $$\text{Oil Mean Error (\%)} = \frac{1}{|W|} \sum_{w \in W} \left( \frac{\sum_{i \in w} |y_i - \hat{y}_i|}{\sum_{i \in w} y_i} \times 100 \right) = \frac{1}{|W|} \sum_{w \in W} \left( \frac{\text{MAE}_w}{\bar{y}_w} \times 100 \right)$$
-  Every well receives equal weight (`1/5` across all 5 wells, `1/4` across the 4 continuous wells). This is not micro row-mean MAPE or sMAPE.
-- **Water Cut Mean Error (pts)** (unweighted macro well-mean MAE in percentage points):
-  $$\text{WC Mean Error (pts)} = \frac{1}{|W|} \sum_{w \in W} \left( \frac{100}{N_w} \sum_{i \in w} |w_i - \hat{w}_i| \right)$$
-- **Active-Day 24h-Equivalent Oil vs. Calendar-Day Oil:** Active-day cumulative oil sums 24h-normalized deliverability on active producing days (`ON_STREAM_HRS >= 6.0` and `BORE_OIL_VOL > 0`, `1,724` producing well-days, `722.9 kSm³`). Calendar-day oil multiplies predicted uptime by predicted producing-day deliverability across all `2,226` post-cutoff calendar well-days (`727.4 kSm³` actual), with the exact decomposition:
-  $$\underbrace{\hat{u}_i \hat{r}_i - u_i r_i}_{\text{Total Calendar-Day Err}} = \underbrace{(\hat{u}_i - u_i)\hat{r}_i}_{\text{Shut-In / Uptime Err}} + \underbrace{u_i(\hat{r}_i - r_i)}_{\text{Active-Day Rate Err}}$$
-- **Winkler Interval Score** (lower is sharper and better covered, $\alpha = 0.20$):
-  $$S_\alpha(l, u; y) = (u - l) + \frac{2}{\alpha}(l - y)_+ + \frac{2}{\alpha}(y - u)_+$$
-  Evaluated in log-space for oil (`log(max(q, 1.0))`) and linear `[0, 1]` space for water cut.
+**Oil Mean Error (%)** (unweighted macro well-mean of per-well WAPE):
+
+$$
+\text{Oil Mean Error (\\%)} = \frac{1}{|W|} \sum_{w \in W} \left( \frac{\sum_{i \in w} |y_i - \hat{y}_i|}{\sum_{i \in w} y_i} \times 100 \right) = \frac{1}{|W|} \sum_{w \in W} \left( \frac{\text{MAE}_w}{\bar{y}_w} \times 100 \right)
+$$
+
+Every well receives equal weight (`1/5` across all 5 wells, `1/4` across the 4 continuous wells). This is not micro row-mean MAPE or sMAPE.
+
+**Water Cut Mean Error (pts)** (unweighted macro well-mean MAE in percentage points):
+
+$$
+\text{WC Mean Error (pts)} = \frac{1}{|W|} \sum_{w \in W} \left( \frac{100}{N_w} \sum_{i \in w} |w_i - \hat{w}_i| \right)
+$$
+
+**Active-Day 24h-Equivalent Oil vs. Calendar-Day Oil:** Active-day cumulative oil sums 24h-normalized deliverability on active producing days (`ON_STREAM_HRS >= 6.0` and `BORE_OIL_VOL > 0`, `1,724` producing well-days, `722.9 kSm³`). Calendar-day oil multiplies predicted uptime by predicted producing-day deliverability across all `2,226` post-cutoff calendar well-days (`727.4 kSm³` actual), with the exact decomposition:
+
+$$
+\underbrace{\hat{u}_i \hat{r}_i - u_i r_i}_{\text{Total Calendar-Day Err}} = \underbrace{(\hat{u}_i - u_i)\hat{r}_i}_{\text{Shut-In / Uptime Err}} + \underbrace{u_i(\hat{r}_i - r_i)}_{\text{Active-Day Rate Err}}
+$$
+
+**Winkler Interval Score** (lower is sharper and better covered, $\alpha = 0.20$):
+
+$$
+S_\alpha(l, u; y) = (u - l) + \frac{2}{\alpha}(l - y)_+ + \frac{2}{\alpha}(y - u)_+
+$$
+
+Evaluated in log-space for oil (`log(max(q, 1.0))`) and linear `[0, 1]` space for water cut.
 
 ---
 
