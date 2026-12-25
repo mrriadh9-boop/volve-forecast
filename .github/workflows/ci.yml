@@ -23,7 +23,7 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.0"
           python -m pip install -e ".[dev]" --no-build-isolation
 
-      - name: Run pytest suite (all 7 Volve & Norne test modules)
+      - name: Run pytest suite
         env:
           VOLVE_SKIP_REAL_DATA: "1"
         run: python -m pytest -v

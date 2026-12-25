@@ -1,4 +1,4 @@
-"""Workstream 2B: Strictly causal calendar-day uptime dataset, Stage-1 hurdle model & booked oil decomposition."""
+"""Strictly causal calendar-day uptime dataset, Stage-1 hurdle model & booked oil decomposition."""
 
 from __future__ import annotations
 
@@ -246,7 +246,7 @@ def build_calendar_uptime_dataset(
         warnings.warn(
             f"Quarantined {n_q} row(s) with ON_STREAM_HRS <= 0.0 and BORE_OIL_VOL > 0.0 "
             f"(total {vol_q:.2f} Sm3 preserved in meta['raw_zero_hr_oil_vol']; "
-            f"booked_oil_actual zeroed to preserve exact Step 6C identity).",
+            f"booked_oil_actual zeroed to preserve exact calendar-oil identity).",
             UserWarning,
             stacklevel=2,
         )

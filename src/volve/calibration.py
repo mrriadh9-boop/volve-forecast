@@ -514,7 +514,7 @@ def compute_cumulative_oil(
 
 
 # ============================================================================
-# Workstream 2C — Correlated Portfolio Cumulative P90 / P50 / P10
+# Correlated Portfolio Cumulative P90 / P50 / P10
 # ============================================================================
 
 

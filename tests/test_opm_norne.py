@@ -1,4 +1,4 @@
-"""Unit tests for pure-Python Norne OPM Flow blind-restart utilities (Phase 3B-A1).
+"""Unit tests for pure-Python Norne OPM Flow blind-restart utilities.
 
 All tests run on synthetic ``.DATA`` / schedule fixtures and synthetic summary DataFrames
 with **zero** dependency on live ``flow``, ``resdata``, ``res2df``, or ``opm`` binaries.
@@ -472,7 +472,7 @@ def test_list_unrst_report_steps_mocked_erst(tmp_path: Path, monkeypatch: pytest
 
 
 # ---------------------------------------------------------------------------
-# Phase 3B-A1.1 Regression Tests
+# Additional Conservation & Cadence Regression Tests
 # ---------------------------------------------------------------------------
 
 
@@ -660,7 +660,7 @@ def test_regime_stratification_vol_weighted_and_active_only_wape() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sprint v0.5.1-A Non-Circular Regression Tests
+# Non-Circular Control & Scoring Regression Tests
 # ---------------------------------------------------------------------------
 
 
@@ -871,7 +871,7 @@ END
 
 
 def test_injector_guard_dead_well_shut_and_e3ch_lrat_floor() -> None:
-    """Test W3-M7: producer-role injector skipped, dead fallback well SHUT, active well OPEN, E-3CH floor."""
+    """Producer-role injector skipped, dead fallback well SHUT, active well OPEN, E-3CH floor."""
     from volve.opm_norne import _build_wconprod_block
 
     dates = pd.to_datetime(["2005-05-01", "2005-06-01", "2005-08-15", "2005-09-01"])

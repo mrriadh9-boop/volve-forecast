@@ -1,4 +1,4 @@
-"""Synthetic CI-safe unit tests for Phase 3B-A2 Norne head-to-head benchmark."""
+"""Synthetic CI-safe unit tests for Norne head-to-head benchmark."""
 
 from __future__ import annotations
 
@@ -259,7 +259,7 @@ def test_monthly_portfolio_mc_conservation_and_no_leakage() -> None:
 
 
 def test_active_period_oil_training_mask_excludes_shutin_and_zero_anchor() -> None:
-    """Phase 3B-A2.1 regression test: Mode 2 oil training/val masks retain active-to-active rows only."""
+    """Regression test: Mode 2 oil training/val masks retain active-to-active rows only."""
     obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42, seed=11)
     t_cut_ts = pd.Timestamp("2005-09-01")
     val_start_ts = pd.Timestamp("2005-03-01")
@@ -515,7 +515,7 @@ def test_mode2_wc_scored_wells_parity_baselines_vs_ml() -> None:
 
 
 def test_mode2_dynamic_val_start_custom_tcut() -> None:
-    """Custom t_cut != 2005-09-01 must derive val_start_blind & CV folds dynamically (W4-07, W3-M1)."""
+    """Custom t_cut != 2005-09-01 must derive val_start_blind & CV folds dynamically."""
     custom_tcut = "2004-06-01"
     obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42, t_cut=custom_tcut, seed=31)
     res = run_mode2_rolling_benchmark(

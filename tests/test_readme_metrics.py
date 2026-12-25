@@ -18,12 +18,12 @@ def _load_readme() -> str:
 def test_readme_volve_headline_metrics_match_csvs() -> None:
     readme = _load_readme()
 
-    sb5 = pd.read_csv(REPO_ROOT / "outputs/tables/step5_scoreboard.csv").set_index("Well")
-    sb6 = pd.read_csv(REPO_ROOT / "outputs/tables/step6_scoreboard.csv").set_index("Well")
-    cum = pd.read_csv(REPO_ROOT / "outputs/tables/step6_cumulative.csv").set_index("Well")
-    mc = pd.read_csv(REPO_ROOT / "outputs/tables/step6_portfolio_mc.csv").set_index("Well")
-    bk = pd.read_csv(REPO_ROOT / "outputs/tables/step6c_booked_calendar_oil.csv").set_index("Well")
-    hor = pd.read_csv(REPO_ROOT / "outputs/tables/step7b_horizons.csv")
+    sb5 = pd.read_csv(REPO_ROOT / "outputs/tables/test_scoreboard.csv").set_index("Well")
+    sb6 = pd.read_csv(REPO_ROOT / "outputs/tables/calibration_scoreboard.csv").set_index("Well")
+    cum = pd.read_csv(REPO_ROOT / "outputs/tables/cumulative_active_oil.csv").set_index("Well")
+    mc = pd.read_csv(REPO_ROOT / "outputs/tables/portfolio_mc.csv").set_index("Well")
+    bk = pd.read_csv(REPO_ROOT / "outputs/tables/calendar_oil_summary.csv").set_index("Well")
+    hor = pd.read_csv(REPO_ROOT / "outputs/tables/horizon_benchmark.csv")
 
     h7 = hor[(hor["Horizon (days)"] == 7) & (hor["Scope"] == "All 5 wells")].iloc[0]
     h90 = hor[(hor["Horizon (days)"] == 90) & (hor["Scope"] == "All 5 wells")].iloc[0]
@@ -83,8 +83,8 @@ def test_readme_volve_headline_metrics_match_csvs() -> None:
 def test_readme_norne_headline_metrics_match_csvs() -> None:
     readme = _load_readme()
 
-    n1 = pd.read_csv(REPO_ROOT / "outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv").set_index("case_name")
-    n2 = pd.read_csv(REPO_ROOT / "outputs/phase3b_norne/norne_mode2_rolling_scoreboard.csv")
+    n1 = pd.read_csv(REPO_ROOT / "outputs/norne/open_loop_scoreboard.csv").set_index("case_name")
+    n2 = pd.read_csv(REPO_ROOT / "outputs/norne/rolling_scoreboard.csv")
     n2_1 = n2[n2["horizon_months"] == 1].set_index("case_name")
     n2_3 = n2[n2["horizon_months"] == 3].set_index("case_name")
 

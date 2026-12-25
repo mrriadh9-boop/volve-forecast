@@ -1,4 +1,4 @@
-"""Pre-cutoff temporal CV, scoreboards, bootstrap CIs, Step 7A importance, and Step 7B horizons."""
+"""Pre-cutoff temporal CV, scoreboards, bootstrap CIs, permutation importance, and multi-horizon benchmarks."""
 
 from __future__ import annotations
 
@@ -279,7 +279,7 @@ def _add_summary_rows(df: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([df, pd.DataFrame(summary)], ignore_index=True)
 
 
-def build_step5_scoreboard(
+def build_test_scoreboard(
     out_df: pd.DataFrame,
     all_seed_oil_p50: Optional[np.ndarray] = None,
     extra_oil_cols: Optional[Dict[str, str]] = None,
@@ -324,7 +324,7 @@ def build_step5_scoreboard(
     return _add_summary_rows(pd.DataFrame(rows))
 
 
-def build_step6_scoreboard(cal_df: pd.DataFrame) -> pd.DataFrame:
+def build_calibration_scoreboard(cal_df: pd.DataFrame) -> pd.DataFrame:
     """Build per-well + regime summary scoreboard for CQR+ACI calibrated intervals."""
     order = cal_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
     rows = []
@@ -700,7 +700,7 @@ def run_pre_cutoff_cv(
     folds_v1 = _build_cv_folds(ds_v1, cfg)
     folds_v2 = _build_cv_folds(ds_v2, cfg)
 
-    # Save exact per-well fold counts (Guardrail 2)
+    # Save exact per-well fold counts
     fold_sum_df, fold_counts_str = _make_fold_count_summary(ds_v1, folds_v1)
     fold_sum_df.to_csv(cfg.paths.tables_dir / "cv_fold_summary.csv", index=False)
     fold_well_cols = _fold_well_columns(fold_sum_df)
@@ -1216,7 +1216,7 @@ def run_pre_cutoff_cqr_and_dca_checks(
         "wc_cov_pct": float(asym_r["WC Cov (%)"]),
         "oil_winkler": float(asym_r["Oil Winkler (log)"]),
         "wc_winkler": float(asym_r["WC Winkler"]),
-        "cv_note": "Phase 1 ablation: two-sided alpha/2 failed Fold 3 OOF gate vs symmetric",
+        "cv_note": "Ablation: two-sided alpha/2 failed Fold 3 OOF gate vs symmetric",
         "fold_well_counts_tr_va": fold_counts_str,
         **fold_well_cols,
     }
@@ -1259,7 +1259,7 @@ def run_blend_permutation_importance(
     custom_pruning_spec: Optional[Dict[str, Any]] = None,
     wc_target_mode: str = "anchor_delta",
 ) -> pd.DataFrame:
-    """Step 7A (Blend): Within-well grouped permutation importance on the full CV-selected blend."""
+    """Within-well grouped permutation importance on the full CV-selected blend."""
     wg, wt, wb = blend_weights
     X_seq_all, static_all, _, _ = scaler.transform(dataset)
     meta_te = dataset.meta.loc[te_mask].copy().reset_index(drop=True)
@@ -1390,7 +1390,7 @@ def run_permutation_importance(
     custom_pruning_spec: Optional[Dict[str, Any]] = None,
     wc_target_mode: str = "anchor_delta",
 ) -> pd.DataFrame:
-    """Step 7A: Within-well grouped permutation importance on the flagship P50 ensemble."""
+    """Within-well grouped permutation importance on the flagship P50 ensemble."""
     X_seq_all, static_all, _, _ = scaler.transform(dataset)
     meta_te = dataset.meta.loc[te_mask].copy().reset_index(drop=True)
     X_seq_te = X_seq_all[te_mask].copy()
@@ -1658,347 +1658,6 @@ def _run_cv_neural_variant(
     return results
 
 
-def run_phase2_cv(
-    prod_all: pd.DataFrame,
-    field_wi_df: pd.DataFrame,
-    cfg: PipelineConfig,
-    smoke: bool = False,
-    resume: bool = False,
-    sync_dir: Optional[Path] = None,
-) -> Dict[str, Any]:
-    """Workstream 2A + 2B strictly pre-cutoff CV (< 2015-06-01) with atomic `--resume` checkpointing."""
-    device = resolve_device(cfg.model.device)
-    cfg.paths.ensure_dirs()
-    tc = pd.Timestamp(cfg.splits.test_cutoff)
-
-    cv_seeds = (42,) if smoke else cfg.model.horizon_seeds
-    max_ep = 3 if smoke else cfg.model.horizon_max_epochs
-    es_pat = 2 if smoke else cfg.model.horizon_early_stop_patience
-    lr_pat = 1 if smoke else cfg.model.horizon_lr_patience
-    target_mode = cfg.features.target_mode
-    feat_set = cfg.features.feature_set
-    wg = float(cfg.model.blend_gru_weight)
-    wt = float(cfg.model.blend_tcn_weight)
-    wb = float(cfg.model.blend_gbr_weight)
-    if wg + wt + wb <= 0:
-        wg, wt, wb = 0.5, 0.25, 0.25
-
-    ds = build_horizon_dataset(
-        prod_all,
-        field_wi_df,
-        horizon_days=cfg.features.horizon_days,
-        feature_set=feat_set,
-        seq_len=cfg.features.seq_len,
-        lag_tolerance_days=cfg.features.lag_tolerance_days,
-        min_well_samples=cfg.features.min_well_samples,
-        min_on_stream_hrs=cfg.features.min_on_stream_hrs,
-        excluded_producers=cfg.features.excluded_producers,
-    )
-    folds = _build_cv_folds(ds, cfg)
-    fold_sum_df, fold_counts_str = _make_fold_count_summary(ds, folds)
-    fold_well_cols = _fold_well_columns(fold_sum_df)
-
-    ckpt_dir = cfg.paths.models_dir / "phase2_cv_ckpt"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
-    def _run_or_load_variant(
-        name: str,
-        decoupled: bool,
-        pruning: str,
-        monotonic: bool,
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-        sig = (
-            f"v={name}|tm={target_mode}|fs={feat_set}|dec={decoupled}|pr={pruning}|"
-            f"mono={monotonic}|folds={cfg.splits.cv_val_starts}|seeds={cv_seeds}|ep={max_ep}|smoke={smoke}"
-        )
-        sig_hash = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
-        ckpt_path = ckpt_dir / f"{name}.pkl"
-        if resume:
-            hydrate_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
-            if ckpt_path.exists():
-                try:
-                    payload = joblib.load(ckpt_path)
-                    if payload.get("sig_hash") == sig_hash:
-                        print(f"  [resume] Loaded Phase 2 CV variant '{name}' from {ckpt_path.name}", flush=True)
-                        return payload["gru"], payload["tcn"], payload["gbr"]
-                except (OSError, ValueError, KeyError, EOFError, pickle.UnpicklingError) as exc:
-                    warnings.warn(
-                        f"Failed to load Phase 2 CV checkpoint {ckpt_path}: {type(exc).__name__}: {exc}. Recomputing.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-
-        print(
-            f"  [Phase2 CV] Running '{name}' (decoupled={decoupled}, pruning={pruning}, "
-            f"monotonic={monotonic}, folds={len(folds)}, seeds={list(cv_seeds)}, ep={max_ep})",
-            flush=True,
-        )
-        gru_cv = _run_cv_neural_variant(
-            ds, folds, cfg, device, target_mode, "gru", cv_seeds,
-            decoupled_targets=decoupled, pruning_preset=pruning, monotonic_quantiles=monotonic,
-            max_epochs=max_ep, early_stop_patience=es_pat, lr_patience=lr_pat,
-        )
-        tcn_cv = _run_cv_neural_variant(
-            ds, folds, cfg, device, target_mode, "tcn", cv_seeds,
-            decoupled_targets=decoupled, pruning_preset=pruning, monotonic_quantiles=monotonic,
-            max_epochs=max_ep, early_stop_patience=es_pat, lr_patience=lr_pat,
-        )
-        gbr_cv = _run_cv_neural_variant(
-            ds, folds, cfg, device, target_mode, "gbr", cv_seeds,
-            decoupled_targets=decoupled, pruning_preset=pruning, monotonic_quantiles=False,
-        )
-        atomic_save_joblib({"sig_hash": sig_hash, "gru": gru_cv, "tcn": tcn_cv, "gbr": gbr_cv}, ckpt_path)
-        sync_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
-        return gru_cv, tcn_cv, gbr_cv
-
-    print("\n=== Phase 2A — Pre-Cutoff Ablation CV (Decoupled + Pruning + Monotonic Quantiles) ===", flush=True)
-    if smoke:
-        variant_specs = [
-            ("joint_v1", False, "none", False),
-            ("decoupled_prune_light", True, "prune_light", False),
-            ("decoupled_prune_light_monotonic", True, "prune_light", True),
-        ]
-    else:
-        variant_specs = [
-            ("joint_v1", False, "none", False),
-            ("decoupled_full", True, "none", False),
-            ("decoupled_prune_light", True, "prune_light", False),
-            ("decoupled_prune_moderate", True, "prune_moderate", False),
-            ("decoupled_prune_aggressive", True, "prune_aggressive", False),
-            ("decoupled_full_monotonic", True, "none", True),
-        ]
-
-    ablation_rows: List[Dict[str, Any]] = []
-    blend_oof_by_variant: Dict[str, List[pd.DataFrame]] = {}
-    spec_by_name: Dict[str, Tuple[bool, str, bool]] = {}
-
-    def _eval_and_record(name: str, decoupled: bool, pruning: str, monotonic: bool) -> Dict[str, Any]:
-        gru_cv, tcn_cv, gbr_cv = _run_or_load_variant(name, decoupled, pruning, monotonic)
-        blend_dfs = []
-        for rg, rt, rb in zip(gru_cv, tcn_cv, gbr_cv):
-            bq = blend_quantile_predictions(
-                [rg["pred_q_raw"], rt["pred_q_raw"], rb["pred_q_raw"]],
-                [wg, wt, wb],
-            )
-            blend_dfs.append(_preds_to_df(rg["meta_va"], rg["reg_va"], bq, target_mode=target_mode))
-
-        row_b = _eval_oof_bundle(blend_dfs, "Phase2A_Blend", name, fold_counts_str, fold_well_cols)
-        row_b["decoupled_targets"] = decoupled
-        row_b["pruning_preset"] = pruning
-        row_b["monotonic_quantiles"] = monotonic
-        ablation_rows.append(row_b)
-
-        row_g = _eval_oof_bundle([r["df"] for r in gru_cv], "Phase2A_GRU", f"{name}_gru", fold_counts_str, fold_well_cols)
-        row_g["decoupled_targets"] = decoupled
-        row_g["pruning_preset"] = pruning
-        row_g["monotonic_quantiles"] = monotonic
-        ablation_rows.append(row_g)
-
-        blend_oof_by_variant[name] = blend_dfs
-        spec_by_name[name] = (decoupled, pruning, monotonic)
-        print(
-            f"    -> {name:32s} | Blend Oil={row_b['oil_all_pct']:.2f}% | WC={row_b['wc_all_pts']:.2f} pts "
-            f"| OilWk={row_b['oil_winkler']:.3f} | WCWk={row_b['wc_winkler']:.3f} "
-            f"|| GRU Oil={row_g['oil_all_pct']:.2f}% | WC={row_g['wc_all_pts']:.2f} pts",
-            flush=True,
-        )
-        return row_b
-
-    blend_rows: Dict[str, Dict[str, Any]] = {}
-    for vname, dec, pr, mono in variant_specs:
-        blend_rows[vname] = _eval_and_record(vname, dec, pr, mono)
-
-    # Full mode: also test monotonic_quantiles=True on best pruned preset (if different from 'none')
-    if not smoke:
-        pruned_names = ["decoupled_prune_light", "decoupled_prune_moderate", "decoupled_prune_aggressive"]
-        best_pruned = min(
-            pruned_names,
-            key=lambda n: blend_rows[n]["oil_all_pct"] + 2.0 * blend_rows[n]["wc_all_pts"],
-        )
-        mono_name = f"{best_pruned}_monotonic"
-        pr_preset = spec_by_name[best_pruned][1]
-        blend_rows[mono_name] = _eval_and_record(mono_name, True, pr_preset, True)
-
-    # Strict pre-cutoff promotion gate vs joint_v1
-    base_row = blend_rows["joint_v1"]
-
-    def _comp_score(r: Dict[str, Any]) -> float:
-        return float(r["oil_all_pct"] + 2.0 * r["wc_all_pts"])
-
-    def _wk_score(r: Dict[str, Any]) -> float:
-        return float(r["oil_winkler"] + 5.0 * r["wc_winkler"])
-
-    s_base = _comp_score(base_row)
-    w_base = _wk_score(base_row)
-    eligible = []
-    for vname, r in blend_rows.items():
-        if vname == "joint_v1":
-            continue
-        p50_win = (
-            (_comp_score(r) < s_base - 0.05)
-            and (r["oil_all_pct"] <= base_row["oil_all_pct"] + 0.15)
-            and (r["wc_all_pts"] <= base_row["wc_all_pts"] + 0.05)
-        )
-        wk_win = (
-            (r["oil_all_pct"] <= base_row["oil_all_pct"] + 0.05)
-            and (r["wc_all_pts"] <= base_row["wc_all_pts"] + 0.02)
-            and (_wk_score(r) < w_base - 0.02)
-        )
-        if p50_win or wk_win:
-            eligible.append((vname, _comp_score(r), _wk_score(r)))
-
-    if eligible:
-        eligible.sort(key=lambda x: (round(x[1], 2), x[2]))
-        winner_name = eligible[0][0]
-        promo_reason = "Promoted over joint_v1 on pre-cutoff CV."
-    else:
-        winner_name = "joint_v1"
-        promo_reason = "Retained joint_v1 baseline (no decoupled/pruned/monotonic candidate cleared promotion gate)."
-
-    win_dec, win_pr, win_mono = spec_by_name[winner_name]
-    win_row = blend_rows[winner_name]
-    promo_note = (
-        f"{promo_reason} Winner={winner_name} (decoupled={win_dec}, pruning={win_pr}, monotonic={win_mono}): "
-        f"Oil={win_row['oil_all_pct']:.2f}% (vs {base_row['oil_all_pct']:.2f}%), "
-        f"WC={win_row['wc_all_pts']:.2f} pts (vs {base_row['wc_all_pts']:.2f}), "
-        f"OilWk={win_row['oil_winkler']:.3f} (vs {base_row['oil_winkler']:.3f}), "
-        f"WCWk={win_row['wc_winkler']:.3f} (vs {base_row['wc_winkler']:.3f})."
-    )
-    print(f"\n  -> Phase 2A Gate: {promo_note}", flush=True)
-
-    # Re-check CQR+ACI on winning variant & persist full 3-fold OOF predictions for Portfolio MC (2C)
-    win_folds = blend_oof_by_variant[winner_name]
-    if len(win_folds) >= 3:
-        oof_f12: Optional[pd.DataFrame] = pd.concat(win_folds[:-1], ignore_index=True)
-        oof_f3 = win_folds[-1].copy()
-    else:
-        oof_f12 = None
-        oof_f3 = win_folds[-1].copy()
-    oof_all = pd.concat(win_folds, ignore_index=True).sort_values(["well", "target_date"]).reset_index(drop=True)
-    assert oof_all["target_date"].max() < tc, "Pre-cutoff leakage in Phase 2 OOF bundle!"
-
-    best_cal = (cfg.calibration.aci_gamma, cfg.calibration.min_hist, cfg.calibration.max_hist, oof_f12 is not None, False)
-    best_cal_obj = float("inf")
-    gammas = (0.01, 0.02) if smoke else (0.01, 0.02, 0.03, 0.05)
-    max_hs = (90,) if smoke else (60, 90, 120)
-    warms = (False,) if oof_f12 is None else (False, True)
-    for gamma in gammas:
-        for use_warm in warms:
-            min_hs = (15,) if use_warm else ((15,) if smoke else (15, 20, 25))
-            for min_h in min_hs:
-                for max_h in max_hs:
-                    for asym in (False, True):
-                        cal_f3 = apply_causal_cqr_aci(
-                            oof_f3,
-                            horizon_days=cfg.features.horizon_days,
-                            alpha=cfg.calibration.alpha,
-                            min_hist=min_h,
-                            max_hist=max_h,
-                            use_aci=True,
-                            aci_gamma=gamma,
-                            warmup_df=oof_f12 if use_warm else None,
-                            asymmetric=asym,
-                        )
-                        oc = float(np.mean([((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0 for _, g in cal_f3.groupby("well")]))
-                        wc = float(np.mean([((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0 for _, g in cal_f3.groupby("well")]))
-                        owk = float(np.mean([winkler_interval_score(np.log(g["oil_actual"].clip(lower=1.0)), np.log(g["oil_P90_cal"].clip(lower=1.0)), np.log(g["oil_P10_cal"].clip(lower=1.0)), alpha=cfg.calibration.alpha) for _, g in cal_f3.groupby("well")]))
-                        wwk = float(np.mean([winkler_interval_score(g["wc_actual"], g["wc_P90_cal"], g["wc_P10_cal"], alpha=cfg.calibration.alpha) for _, g in cal_f3.groupby("well")]))
-                        obj = abs(oc - 80.0) + abs(wc - 80.0) + 2.5 * owk + 5.0 * wwk
-                        if obj < best_cal_obj:
-                            best_cal_obj = obj
-                            best_cal = (gamma, min_h, max_h, use_warm, asym)
-
-    best_gamma, best_min_h, best_max_h, best_warm, best_asym = best_cal
-    cv_oof_cal = apply_causal_cqr_aci(
-        oof_all,
-        horizon_days=cfg.features.horizon_days,
-        alpha=cfg.calibration.alpha,
-        min_hist=best_min_h,
-        max_hist=best_max_h,
-        use_aci=True,
-        aci_gamma=best_gamma,
-        warmup_df=None,
-        asymmetric=best_asym,
-    )
-    assert cv_oof_cal["target_date"].max() < tc
-    model_label_str = f"blend_gru{int(wg*100)}_tcn{int(wt*100)}_gbr{int(wb*100)}_{winner_name}"
-    cv_oof_cal["model_label"] = model_label_str
-    cv_oof_path = cfg.paths.models_dir / "cv_oof_predictions.csv"
-    atomic_save_csv(cv_oof_cal, cv_oof_path)
-    sync_artifact(cv_oof_path, cfg.paths.models_dir, sync_dir)
-
-    oof_val_df = validate_portfolio_mc_calibration(
-        cv_oof_cal,
-        window_days=(30, 90),
-        step_days=7,
-        n_sims=200 if smoke else 500,
-        seed=cfg.calibration.mc_seed,
-        methods=("gaussian_ar1", "gaussian_ar1_bias", "moving_block"),
-        block_days=cfg.calibration.mc_block_days,
-        alpha=cfg.calibration.alpha,
-    )
-    atomic_save_csv(oof_val_df, cfg.paths.tables_dir / "step6_portfolio_mc_oof_validation.csv")
-
-    # Save Phase 2A CV table
-    p2_cv_df = pd.DataFrame(ablation_rows)
-    p2_cv_path = cfg.paths.tables_dir / "phase2_cv_experiments.csv"
-    atomic_save_csv(p2_cv_df, p2_cv_path)
-
-    # Workstream 2B — Stage-1 Calendar-Day Uptime Pre-Cutoff CV
-    print("\n=== Phase 2B — Calendar-Day Stage-1 Uptime Pre-Cutoff CV ===", flush=True)
-    uptime_ds = build_calendar_uptime_dataset(
-        prod_all,
-        field_wi_df,
-        horizon_days=cfg.features.horizon_days,
-        seq_len=cfg.features.seq_len,
-        min_on_stream_hrs=cfg.features.min_on_stream_hrs,
-        min_well_samples=cfg.features.min_well_samples,
-        excluded_producers=cfg.features.excluded_producers,
-    )
-    uptime_cv_df, up_sel, up_best_ml, up_best_naive = run_uptime_pre_cutoff_cv(uptime_ds, cfg)
-    atomic_save_csv(uptime_cv_df, cfg.paths.tables_dir / "uptime_cv.csv")
-    print(uptime_cv_df.to_string(index=False, float_format=lambda x: f"{x:.2f}"), flush=True)
-    print(f"  -> Stage-1 Uptime selected={up_sel} (best_ml={up_best_ml}, best_naive={up_best_naive})", flush=True)
-
-    # Update selected_config.json atomically
-    sel_path = cfg.paths.tables_dir / "selected_config.json"
-    selected: Dict[str, Any] = {}
-    if sel_path.exists():
-        with open(sel_path, "r", encoding="utf-8") as fh:
-            selected = json.load(fh)
-    selected.update(
-        {
-            "target_mode": target_mode,
-            "feature_set": feat_set,
-            "model_family": cfg.model.model_family,
-            "model_label": model_label_str,
-            "blend_gru_weight": float(wg),
-            "blend_tcn_weight": float(wt),
-            "blend_gbr_weight": float(wb),
-            "decoupled_targets": bool(win_dec),
-            "pruning_preset": str(win_pr),
-            "monotonic_quantiles": bool(win_mono),
-            "aci_gamma": float(best_gamma),
-            "min_hist": int(best_min_h),
-            "max_hist": int(best_max_h),
-            "causal_val_warmup": bool(best_warm),
-            "asymmetric": bool(best_asym),
-            "uptime_model_selected": up_sel,
-            "uptime_ml_model": up_best_ml,
-            "uptime_naive_model": up_best_naive,
-            "phase2_promotion_note": promo_note,
-            "cv_selection_note": "Selected strictly on expanding pre-cutoff CV (< 2015-06-01).",
-        }
-    )
-    atomic_write_json(selected, sel_path)
-    return {
-        "selected": selected,
-        "phase2_cv_df": p2_cv_df,
-        "uptime_cv_df": uptime_cv_df,
-        "cv_oof_df": cv_oof_cal,
-    }
-
-
 def _fit_per_fold_physics_models(
     prod_all: pd.DataFrame,
     inj_df: pd.DataFrame,
@@ -2023,14 +1682,14 @@ def _fit_per_fold_physics_models(
 
 
 def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
-    """Evaluate pre-cutoff H=90 promotion gate strictly from `phase3_cv_h90.csv`.
+    """Evaluate pre-cutoff H=90 promotion gate strictly from `cv_ablation_h90.csv`.
 
     Promotes the top `v3_crm_physics` H=90 candidate into `h90_config` ONLY when it
     strictly beats `joint_v1_baseline_h90` on ALL 4 metrics: Oil WAPE, WC MAE,
     Oil Winkler, and WC Winkler.
     """
     if h90_df is None or len(h90_df) == 0 or "variant" not in h90_df.columns:
-        return {"h90_promoted": False, "h90_promotion_note": "No phase3_cv_h90 results available."}
+        return {"h90_promoted": False, "h90_promotion_note": "No cv_ablation_h90 results available."}
 
     base_sub = h90_df[h90_df["variant"].astype(str) == "joint_v1_baseline_h90"]
     cand_sub = h90_df[
@@ -2039,7 +1698,7 @@ def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
     if len(base_sub) == 0 or len(cand_sub) == 0:
         return {
             "h90_promoted": False,
-            "h90_promotion_note": "Missing joint_v1_baseline_h90 or physics candidate row in phase3_cv_h90.csv.",
+            "h90_promotion_note": "Missing joint_v1_baseline_h90 or physics candidate row in cv_ablation_h90.csv.",
         }
 
     base = base_sub.iloc[0]
@@ -2106,10 +1765,10 @@ def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
         "wc_monotonic_quantiles": h90_wmono,
         "wc_physics_reg_weight": h90_wreg,
         "wc_target_mode": h90_wctm,
-        "source": "phase3_cv_h90.csv",
+        "source": "cv_ablation_h90.csv",
     }
     note = (
-        f"Promoted {cfg_label} for H=90 strictly on pre-cutoff phase3_cv_h90.csv (beat joint_v1_baseline_h90 on all 4 metrics): "
+        f"Promoted {cfg_label} for H=90 strictly on pre-cutoff cv_ablation_h90.csv (beat joint_v1_baseline_h90 on all 4 metrics): "
         f"Oil {float(cand['oil_all_pct']):.2f}% vs {float(base['oil_all_pct']):.2f}%, "
         f"WC {float(cand['wc_all_pts']):.2f} vs {float(base['wc_all_pts']):.2f} pts, "
         f"OilWk {float(cand['oil_winkler']):.3f} vs {float(base['oil_winkler']):.3f}, "
@@ -2152,7 +1811,7 @@ def _clear_stale_h90_selected_keys(selected: Dict[str, Any], h90_gate: Dict[str,
             selected.pop(k, None)
 
 
-def merge_step7b_horizons_df(
+def merge_horizon_benchmark_df(
     existing_df: pd.DataFrame,
     new_df: pd.DataFrame,
     cfg: PipelineConfig,
@@ -2194,7 +1853,7 @@ def merge_step7b_horizons_df(
     return merged
 
 
-def run_phase3_cv(
+def run_ablation_cv(
     prod_all: pd.DataFrame,
     field_wi_df: pd.DataFrame,
     inj_df: pd.DataFrame,
@@ -2203,7 +1862,7 @@ def run_phase3_cv(
     resume: bool = False,
     sync_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Workstream 3A-3: Strictly pre-cutoff CRMP+Koval physics hybrid & asymmetric decoupled CV ablation.
+    """Strictly pre-cutoff CRMP+Koval physics hybrid & asymmetric decoupled CV ablation.
 
     Every CRMP and Koval model is re-fit strictly `< fold_val_start` inside EACH CV fold so
     zero validation or blind-test data leaks into `f_ij`, `tau_j`, `J_j`, `K_val`, or `V_p`.
@@ -2254,7 +1913,7 @@ def run_phase3_cv(
     fold_sum_df, fold_counts_str = _make_fold_count_summary(ds_v1, folds)
     fold_well_cols = _fold_well_columns(fold_sum_df)
 
-    # Derive zero-snooping cv_derived pruning spec strictly from pre-cutoff CV (< test_cutoff)
+    # Derive cv_derived pruning spec strictly from pre-cutoff CV (< test_cutoff)
     pre_m_v1 = (pd.to_datetime(ds_v1.meta["target_date"]) < tc).to_numpy()
     ds_v1_pre = HorizonDataset(
         X_seq_raw=ds_v1.X_seq_raw[pre_m_v1],
@@ -2270,7 +1929,7 @@ def run_phase3_cv(
         well_names=ds_v1.well_names,
     )
     folds_pre = _build_cv_folds(ds_v1_pre, cfg)
-    print(f"\n=== Phase 3A — Pre-Cutoff CV Feature-Group Importance (< {cfg.splits.test_cutoff}) ===", flush=True)
+    print(f"\n=== Pre-Cutoff CV Feature-Group Importance (< {cfg.splits.test_cutoff}) ===", flush=True)
     cv_imp_res = compute_pre_cutoff_cv_group_importance(
         ds_v1_pre,
         folds_pre,
@@ -2289,7 +1948,7 @@ def run_phase3_cv(
     )
 
     print(
-        f"\n=== Phase 3A — Fitting Per-Fold CRMP + Koval Strictly < fold_val_start "
+        f"\n=== Fitting Per-Fold CRMP + Koval Strictly < fold_val_start "
         f"(refine_tau={refine_tau}, throughput_mode={throughput_mode}, k_ridge={k_ridge}) ===",
         flush=True,
     )
@@ -2344,7 +2003,7 @@ def run_phase3_cv(
             out_dfs.append(df_p)
         return out_dfs
 
-    ckpt_dir = cfg.paths.models_dir / "phase3_cv_ckpt"
+    ckpt_dir = cfg.paths.models_dir / "cv_ckpt"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     def _run_or_load_p3(
@@ -2376,17 +2035,17 @@ def run_phase3_cv(
                 try:
                     payload = joblib.load(ckpt_path)
                     if payload.get("sig_hash") == sig_hash:
-                        print(f"  [resume] Loaded Phase 3A CV '{horizon_tag}/{name}' from {ckpt_path.name}", flush=True)
+                        print(f"  [resume] Loaded ablation CV '{horizon_tag}/{name}' from {ckpt_path.name}", flush=True)
                         return payload["gru"], payload["tcn"], payload["gbr"]
                 except (OSError, ValueError, KeyError, EOFError, pickle.UnpicklingError) as exc:
                     warnings.warn(
-                        f"Failed to load Phase 3A CV checkpoint {ckpt_path}: {type(exc).__name__}: {exc}. Recomputing.",
+                        f"Failed to load ablation CV checkpoint {ckpt_path}: {type(exc).__name__}: {exc}. Recomputing.",
                         UserWarning,
                         stacklevel=2,
                     )
 
         print(
-            f"  [Phase3A CV {horizon_tag}] Running '{name}' (fs={feat_set}, dec={decoupled}, wctm={wc_target_mode}, "
+            f"  [Ablation CV {horizon_tag}] Running '{name}' (fs={feat_set}, dec={decoupled}, wctm={wc_target_mode}, "
             f"oil={oil_pr}/mono={oil_mono}, wc={wc_pr}/mono={wc_mono}, physreg={wc_phys_reg}, "
             f"folds={len(folds_ref)}, seeds={list(cv_seeds)}, ep={max_ep})",
             flush=True,
@@ -2424,7 +2083,7 @@ def run_phase3_cv(
         sync_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
         return gru_cv, tcn_cv, gbr_cv
 
-    # Sprint v0.6.0-B zero-snooping H=30 CV grid:
+    # Pre-cutoff H=30 CV ablation grid:
     # (name, feat_set, decoupled, oil_pr, wc_pr, oil_mono, wc_mono, wc_phys_reg, wc_target_mode)
     variant_specs = [
         ("joint_v1_baseline", "v1_baseline", False, "none", "none", False, False, 0.0, "anchor_delta"),
@@ -2442,7 +2101,7 @@ def run_phase3_cv(
 
     # Standalone physics reference row (non-promotable)
     phys_dfs_h30 = _eval_standalone_physics(ds_v1, folds, fold_phys_models)
-    phys_row_h30 = _eval_oof_bundle(phys_dfs_h30, "Phase3A_PhysicsBaseline", "crmp_koval_physics", fold_counts_str, fold_well_cols)
+    phys_row_h30 = _eval_oof_bundle(phys_dfs_h30, "Physics_Baseline", "crmp_koval_physics", fold_counts_str, fold_well_cols)
     phys_row_h30.update({
         "horizon_days": int(cfg.features.horizon_days),
         "feature_set": "v3_crm_physics",
@@ -2461,7 +2120,7 @@ def run_phase3_cv(
         flush=True,
     )
 
-    print(f"\n=== Phase 3A — Pre-Cutoff H={cfg.features.horizon_days}d Ablation CV (< {cfg.splits.test_cutoff}) ===", flush=True)
+    print(f"\n=== Pre-Cutoff H={cfg.features.horizon_days}d Ablation CV (< {cfg.splits.test_cutoff}) ===", flush=True)
     for vname, fs, dec, opr, wpr, omono, wmono, wreg, wctm in variant_specs:
         fds = fold_ds_v3 if fs == "v3_crm_physics" else None
         gru_cv, tcn_cv, gbr_cv = _run_or_load_p3(
@@ -2489,11 +2148,11 @@ def run_phase3_cv(
             "wc_physics_reg_weight": wreg,
             "wc_target_mode": wctm,
         }
-        row_b = _eval_oof_bundle(blend_dfs, "Phase3A_Blend", vname, fold_counts_str, fold_well_cols)
+        row_b = _eval_oof_bundle(blend_dfs, "Ablation_Blend", vname, fold_counts_str, fold_well_cols)
         row_b.update(meta_cols)
         ablation_rows.append(row_b)
 
-        row_g = _eval_oof_bundle([r["df"] for r in gru_cv], "Phase3A_GRU", f"{vname}_gru", fold_counts_str, fold_well_cols)
+        row_g = _eval_oof_bundle([r["df"] for r in gru_cv], "Ablation_GRU", f"{vname}_gru", fold_counts_str, fold_well_cols)
         row_g.update(meta_cols)
         ablation_rows.append(row_g)
 
@@ -2534,10 +2193,10 @@ def run_phase3_cv(
     if eligible:
         eligible.sort(key=lambda x: (round(x[1], 2), x[2]))
         winner_name = eligible[0][0]
-        promo_reason = "Promoted over joint_v1_baseline on pre-cutoff Phase 3A CV."
+        promo_reason = "Promoted over joint_v1_baseline on pre-cutoff ablation CV."
     else:
         winner_name = "joint_v1_baseline"
-        promo_reason = "Retained joint_v1_baseline (no Phase 3A candidate cleared promotion gate without Winkler degradation)."
+        promo_reason = "Retained joint_v1_baseline (no ablation candidate cleared promotion gate without Winkler degradation)."
 
     win_fs, win_dec, win_opr, win_wpr, win_omono, win_wmono, win_wreg, win_wctm = spec_by_name[winner_name]
     win_row = blend_rows[winner_name]
@@ -2549,10 +2208,10 @@ def run_phase3_cv(
         f"OilWk={win_row['oil_winkler']:.3f} (vs {base_row['oil_winkler']:.3f}), "
         f"WCWk={win_row['wc_winkler']:.3f} (vs {base_row['wc_winkler']:.3f})."
     )
-    print(f"\n  -> Phase 3A Gate: {promo_note}", flush=True)
+    print(f"\n  -> CV Gate: {promo_note}", flush=True)
 
     # Dedicated H=90 pre-cutoff CV check: top v3_crm_physics candidate vs joint_v1_baseline + CRMP+Koval
-    print(f"\n=== Phase 3A — Dedicated H=90 Pre-Cutoff CV Check (< {cfg.splits.test_cutoff}) ===", flush=True)
+    print(f"\n=== Dedicated H=90 Pre-Cutoff CV Check (< {cfg.splits.test_cutoff}) ===", flush=True)
     v3_candidates = [n for n, sp in spec_by_name.items() if sp[0] == "v3_crm_physics"]
     top_v3_name = min(v3_candidates, key=lambda n: _comp_score(blend_rows[n]))
     top_v3_spec = spec_by_name[top_v3_name]
@@ -2599,7 +2258,7 @@ def run_phase3_cv(
 
     h90_rows: List[Dict[str, Any]] = []
     phys_dfs_h90 = _eval_standalone_physics(ds_v1_h90, folds_h90, fold_phys_h90)
-    pr90 = _eval_oof_bundle(phys_dfs_h90, "Phase3A_H90_Check", "crmp_koval_physics_h90", fstr_h90, fcols_h90)
+    pr90 = _eval_oof_bundle(phys_dfs_h90, "H90_Check", "crmp_koval_physics_h90", fstr_h90, fcols_h90)
     pr90.update({"horizon_days": 90, "feature_set": "v3_crm_physics"})
     h90_rows.append(pr90)
     ablation_rows.append(pr90)
@@ -2640,7 +2299,7 @@ def run_phase3_cv(
             )
             for rg, rt, rb in zip(g90, t90, b90)
         ]
-        r90 = _eval_oof_bundle(dfs90, "Phase3A_H90_Check", cname, fstr_h90, fcols_h90)
+        r90 = _eval_oof_bundle(dfs90, "H90_Check", cname, fstr_h90, fcols_h90)
         r90.update({
             "horizon_days": 90,
             "feature_set": fs90,
@@ -2661,13 +2320,13 @@ def run_phase3_cv(
         )
 
     h90_df = pd.DataFrame(h90_rows)
-    atomic_save_csv(h90_df, cfg.paths.tables_dir / "phase3_cv_h90.csv")
+    atomic_save_csv(h90_df, cfg.paths.tables_dir / "cv_ablation_h90.csv")
     h90_gate = evaluate_h90_promotion_gate(h90_df)
-    print(f"  -> Phase 3A H=90 Gate: {h90_gate['h90_promotion_note']}", flush=True)
+    print(f"  -> H=90 CV Gate: {h90_gate['h90_promotion_note']}", flush=True)
 
-    # Save full Phase 3A ablation table
-    p3_cv_df = pd.DataFrame(ablation_rows)
-    atomic_save_csv(p3_cv_df, cfg.paths.tables_dir / "phase3_cv_experiments.csv")
+    # Save full CV ablation table
+    cv_ablation_df = pd.DataFrame(ablation_rows)
+    atomic_save_csv(cv_ablation_df, cfg.paths.tables_dir / "cv_ablation_h30.csv")
 
     # Re-check CQR+ACI on winning H=30 variant & persist full OOF predictions for Portfolio MC
     win_folds = blend_oof_by_variant[winner_name]
@@ -2678,7 +2337,7 @@ def run_phase3_cv(
         oof_f12 = None
         oof_f3 = win_folds[-1].copy()
     oof_all = pd.concat(win_folds, ignore_index=True).sort_values(["well", "target_date"]).reset_index(drop=True)
-    assert oof_all["target_date"].max() < tc, "Pre-cutoff leakage in Phase 3A OOF bundle!"
+    assert oof_all["target_date"].max() < tc, "Pre-cutoff leakage in CV OOF bundle!"
 
     best_cal = (cfg.calibration.aci_gamma, cfg.calibration.min_hist, cfg.calibration.max_hist, oof_f12 is not None, False)
     best_cal_obj = float("inf")
@@ -2739,7 +2398,7 @@ def run_phase3_cv(
         block_days=cfg.calibration.mc_block_days,
         alpha=cfg.calibration.alpha,
     )
-    atomic_save_csv(oof_val_df, cfg.paths.tables_dir / "step6_portfolio_mc_oof_validation.csv")
+    atomic_save_csv(oof_val_df, cfg.paths.tables_dir / "portfolio_mc_oof_validation.csv")
 
     # Stage-1 Uptime CV
     uptime_ds = build_calendar_uptime_dataset(
@@ -2791,8 +2450,8 @@ def run_phase3_cv(
             "uptime_model_selected": up_sel,
             "uptime_ml_model": up_best_ml,
             "uptime_naive_model": up_best_naive,
-            "phase3a_promotion_note": promo_note,
-            "phase3a_top_v3_h90_candidate": top_v3_name,
+            "cv_promotion_note": promo_note,
+            "top_physics_h90_candidate": top_v3_name,
             **h90_gate,
             "cv_selection_note": "Selected strictly on expanding pre-cutoff CV (< 2015-06-01).",
         }
@@ -2800,8 +2459,8 @@ def run_phase3_cv(
     atomic_write_json(selected, sel_path)
     return {
         "selected": selected,
-        "phase3_cv_df": p3_cv_df,
-        "phase3_h90_df": h90_df,
+        "cv_ablation_df": cv_ablation_df,
+        "cv_h90_df": h90_df,
         "pre_cutoff_cv_importance_df": cv_imp_df,
         "cv_pruning_spec": cv_pruning_spec,
         "crmp_params_df": crmp_df,
@@ -2821,7 +2480,7 @@ def run_horizon_benchmark(
     inj_df: Optional[pd.DataFrame] = None,
     horizons_override: Optional[Sequence[int]] = None,
 ) -> pd.DataFrame:
-    """Step 7B: Multi-horizon forecast decay benchmark with pre-cutoff horizon routing."""
+    """Multi-horizon forecast decay benchmark with pre-cutoff horizon routing."""
     device = resolve_device(cfg.model.device)
     horizons_to_run = (
         tuple(int(h) for h in horizons_override)
@@ -2871,9 +2530,9 @@ def run_horizon_benchmark(
             f"w=({cfg.model.blend_gru_weight},{cfg.model.blend_tcn_weight},{cfg.model.blend_gbr_weight})"
         )
         sig_h = hashlib.sha256(f"{sig_base_h}|H={H}".encode("utf-8")).hexdigest()[:12]
-        ckpt_path = cfg.paths.models_dir / f"step7b_ckpt_H{H}_{sig_h}.csv"
+        ckpt_path = cfg.paths.models_dir / f"horizon_ckpt_H{H}_{sig_h}.csv"
         print(
-            f"  [Step 7B] H={H}d -> config={h_label} | fs={h_fs} | decoupled={decoupled} | "
+            f"  [Horizons] H={H}d -> config={h_label} | fs={h_fs} | decoupled={decoupled} | "
             f"oil={oil_pr}/mono={oil_mono} | wc={wc_pr}/mono={wc_mono}",
             flush=True,
         )
@@ -2894,7 +2553,7 @@ def run_horizon_benchmark(
                         h_fs,
                     )
                 rows.extend(cached_df.to_dict(orient="records"))
-                print(f"  [resume] Loaded Step 7B horizon H={H}d from {ckpt_path.name}", flush=True)
+                print(f"  [resume] Loaded horizon H={H}d from {ckpt_path.name}", flush=True)
                 continue
 
         use_v3_h = h_fs == "v3_crm_physics"
@@ -3158,50 +2817,6 @@ def run_horizon_benchmark(
     return pd.DataFrame(rows)
 
 
-def generate_phase2_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path:
-    """Auto-generate concise PHASE2_HANDOFF.md summarizing Phase 2 Colab L4 results."""
-    tables = cfg.paths.tables_dir
-    lines: List[str] = [
-        "# Phase 2 Handoff Report — `volve-forecast` v0.3.0",
-        "",
-        f"**Test Cutoff:** `{cfg.splits.test_cutoff}` | **Tables Dir:** `{tables}`",
-        "",
-    ]
-    sel_path = tables / "selected_config.json"
-    if sel_path.exists():
-        with open(sel_path, "r", encoding="utf-8") as fh:
-            sel = json.load(fh)
-        lines.extend([
-            "## 1. Selected Configuration (Strictly Pre-Cutoff CV)",
-            "",
-            "```json",
-            json.dumps(sel, indent=2),
-            "```",
-            "",
-        ])
-
-    def _append_csv(title: str, fname: str, max_rows: int = 30) -> None:
-        p = tables / fname
-        if not p.exists():
-            return
-        df = pd.read_csv(p).head(max_rows)
-        lines.extend([f"## {title}", "", f"Source: `{fname}`", "", "```text", df.to_string(index=False), "```", ""])
-
-    _append_csv("2. Workstream 2A — Decoupled / Pruning / Monotonic CV", "phase2_cv_experiments.csv")
-    _append_csv("3. Workstream 2B — Stage-1 Calendar-Day Uptime CV", "uptime_cv.csv")
-    _append_csv("4. Step 5 — Blind-Test Raw P50 Scoreboard", "step5_scoreboard.csv")
-    _append_csv("5. Step 6A — Causal CQR + ACI Scoreboard", "step6_scoreboard.csv")
-    _append_csv("6. Step 6B — Active-Day Cumulative Oil", "step6_cumulative.csv")
-    _append_csv("7. Step 6C — 2-Stage Calendar-Day Booked Oil & Error Decomposition", "step6c_booked_calendar_oil.csv")
-    _append_csv("8. Workstream 2C — Pre-Cutoff Rolling OOF MC Calibration", "step6_portfolio_mc_oof_validation.csv")
-    _append_csv("9. Workstream 2C — Correlated Portfolio Cumulative MC (Blind Test)", "step6_portfolio_mc.csv")
-    _append_csv("10. Step 7A — Blend Permutation Importance", "step7a_importance.csv")
-    _append_csv("11. Step 7B — Multi-Horizon Forecast Decay", "step7b_horizons.csv")
-
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return out_path
-
-
 def compute_pre_cutoff_cv_group_importance(
     dataset: HorizonDataset,
     folds: List[Dict[str, Any]],
@@ -3215,7 +2830,7 @@ def compute_pre_cutoff_cv_group_importance(
 
     Uses `PooledQuantileHistGBR` per CV fold (fast, deterministic, CPU-safe) and asserts
     `target_date < test_cutoff` on every single row used for training or importance evaluation.
-    Zero blind-test provenance (retires W2-H1).
+    No blind-test rows are ever accessed.
     """
     tc = pd.Timestamp(cfg.splits.test_cutoff)
     td_all = pd.to_datetime(dataset.meta["target_date"])
@@ -3365,8 +2980,8 @@ def compute_pre_cutoff_cv_group_importance(
     }
 
 
-def generate_phase3a_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path:
-    """Auto-generate concise PHASE3A_HANDOFF.md summarizing Phase 3A Colab L4 results."""
+def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
+    """Generate a concise summary report markdown from cached tables."""
     import subprocess
 
     import volve
@@ -3391,7 +3006,7 @@ def generate_phase3a_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path
     except ValueError:
         tables_display = str(tables)
     lines: List[str] = [
-        f"# Phase 3A Handoff Report — `volve-forecast` {ver_label}",
+        f"# Summary Report — volve-forecast {ver_label}",
         "",
         f"**Test Cutoff:** `{cfg.splits.test_cutoff}` | **Tables Dir:** `{tables_display}`",
         "",
@@ -3420,21 +3035,21 @@ def generate_phase3a_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path
         lines.extend([f"## {sec_num}. {title}", "", f"Source: `{fname}`", "", "```text", df.to_string(index=False), "```", ""])
         sec_num += 1
 
-    _append_csv("Workstream 3A-1 — CRMP Connectivity Parameters (< 2015-06-01)", "crmp_parameters.csv")
-    _append_csv("Workstream 3A-2 — Koval Fractional-Flow Parameters (< 2015-06-01)", "koval_parameters.csv")
+    _append_csv("CRMP Connectivity Parameters (< 2015-06-01)", "crmp_parameters.csv")
+    _append_csv("Koval Fractional-Flow Parameters (< 2015-06-01)", "koval_parameters.csv")
     _append_csv("Pre-Cutoff CV Feature-Group Importance (< 2015-06-01)", "pre_cutoff_cv_importance.csv")
-    _append_csv("Workstream 3A-3 — Phase 3A Pre-Cutoff CV Ablation", "phase3_cv_experiments.csv")
-    _append_csv("Workstream 3A-3 — Dedicated H=90 Pre-Cutoff CV Check", "phase3_cv_h90.csv")
+    _append_csv("Pre-Cutoff CV Ablation (H=30)", "cv_ablation_h30.csv")
+    _append_csv("Pre-Cutoff CV Check (H=90)", "cv_ablation_h90.csv")
     _append_csv("Stage-1 Calendar-Day Uptime CV", "uptime_cv.csv")
-    _append_csv("Step 5 — Blind-Test Raw P50 Scoreboard (incl. CRMP+Koval)", "step5_scoreboard.csv")
-    _append_csv("Step 6A — Causal CQR + ACI Scoreboard", "step6_scoreboard.csv")
-    _append_csv("Step 6B — Active-Day Cumulative Oil", "step6_cumulative.csv")
-    _append_csv("Step 6C — 2-Stage Calendar-Day Booked Oil & Error Decomposition", "step6c_booked_calendar_oil.csv")
-    _append_csv("Pre-Cutoff Rolling OOF MC Calibration", "step6_portfolio_mc_oof_validation.csv")
-    _append_csv("Blind-Test Rolling OOF MC Calibration", "step6_portfolio_mc_blind_rolling.csv")
-    _append_csv("Correlated Portfolio Cumulative MC (Blind Test)", "step6_portfolio_mc.csv")
-    _append_csv("Step 7A — Blend Permutation Importance", "step7a_importance.csv")
-    _append_csv("Step 7B — Multi-Horizon Forecast Decay (incl. CRMP+Koval)", "step7b_horizons.csv")
+    _append_csv("Test Raw P50 Scoreboard (incl. CRMP+Koval)", "test_scoreboard.csv")
+    _append_csv("Causal CQR + ACI Calibration Scoreboard", "calibration_scoreboard.csv")
+    _append_csv("Active-Day Cumulative Oil", "cumulative_active_oil.csv")
+    _append_csv("Calendar-Day Booked Oil & Error Decomposition", "calendar_oil_summary.csv")
+    _append_csv("Pre-Cutoff Rolling OOF MC Calibration", "portfolio_mc_oof_validation.csv")
+    _append_csv("Test Rolling Portfolio MC Calibration", "portfolio_mc_test_rolling.csv")
+    _append_csv("Correlated Portfolio Cumulative MC (Test Split)", "portfolio_mc.csv")
+    _append_csv("Blend Permutation Importance", "permutation_importance.csv")
+    _append_csv("Multi-Horizon Forecast Decay (incl. CRMP+Koval)", "horizon_benchmark.csv")
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path

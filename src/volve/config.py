@@ -102,7 +102,7 @@ class ModelConfig:
     wc_physics_reg_weight: float = 0.0
     wc_physics_drop_tol: float = 0.05
     model_label: str = ""
-    # Optional horizon-routed override for H >= 90 (strictly from pre-cutoff phase3_cv_h90.csv)
+    # Optional horizon-routed override for H >= 90 (strictly from pre-cutoff cv_ablation_h90.csv)
     h90_config_label: Optional[str] = None
     h90_feature_set: Optional[str] = None
     h90_decoupled_targets: Optional[bool] = None
@@ -144,14 +144,14 @@ class CalibrationConfig:
     sm3_to_bbl: float = 6.28981077
 
 
-# Target-specific feature pruning presets grounded in Phase 1 Step 7A blend permutation importance.
+# Target-specific feature pruning presets based on blend permutation importance.
 PRUNING_PRESETS: Dict[str, Dict[str, Dict[str, Tuple[str, ...]]]] = {
     "none": {
         "oil": {"drop_seq": (), "drop_static": (), "drop_tab": ()},
         "wc": {"drop_seq": (), "drop_static": (), "drop_tab": ()},
     },
     "prune_light": {
-        # Drops strongest negative Step 7A group per target:
+        # Drops strongest negative importance group per target:
         # Oil: Water Cut Dynamics (-0.25%); WC: Surface & Choke (-0.04 pts)
         "oil": {
             "drop_seq": ("wc_rel", "wc_ff"),
@@ -165,7 +165,7 @@ PRUNING_PRESETS: Dict[str, Dict[str, Dict[str, Tuple[str, ...]]]] = {
         },
     },
     "prune_moderate": {
-        # Drops top 2 negative Step 7A groups per target:
+        # Drops top 2 negative importance groups per target:
         # Oil: WC + PDG; WC: Surface/Choke + Cyclic Shut-In/Restart
         "oil": {
             "drop_seq": ("wc_rel", "wc_ff", "pdg_ff", "pdg_miss"),
@@ -401,7 +401,7 @@ def get_feature_groups(
     n_wells_oh: int,
     tab_names: Optional[List[str]] = None,
 ) -> Dict[str, Dict[str, object]]:
-    """Build Step 7A feature-group index mapping dynamically from feature names."""
+    """Build feature-group index mapping dynamically from feature names."""
     groups: Dict[str, Dict[str, object]] = {
         name: {"seq": [], "stat": [], "tab": [], "label": label}
         for name, label in _GROUP_DISPLAY_LABELS.items()

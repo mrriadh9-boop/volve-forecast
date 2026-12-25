@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 # ---------------------------------------------------------------------------
-# Locked Phase 3B-A1 Norne Constants
+# Locked Norne Constants
 # ---------------------------------------------------------------------------
 
 NORNE_DEFAULT_TCUT = dt.date(2005, 9, 1)
@@ -989,7 +989,7 @@ def extract_pre_tcut_flowing_controls(
 ) -> pd.DataFrame:
     """Extract strictly pre-``T_cut`` active flowing controls for OPM restart decks.
 
-    Guardrails enforced:
+    Constraints enforced:
     1. Strictly slices ``summary_df.index <= t_cut`` first (zero future peeking).
     2. For producers, computes the **median** ``WBHP`` and ``WLPR = WOPR + WWPR`` across
        active flowing steps (``WOPR > oil_rate_thresh`` and ``WBHP > 0``) within the trailing
@@ -1276,7 +1276,7 @@ def _ensure_summary_vectors_lines(summary_lines: Sequence[str]) -> List[str]:
                 add_block.append("/")
     if not add_block:
         return list(summary_lines)
-    return list(summary_lines) + ["", "-- Phase 3B-A1 ensured summary vectors"] + add_block + [""]
+    return list(summary_lines) + ["", "-- Required summary vectors"] + add_block + [""]
 
 
 def _build_pre_tcut_schedule_lines(
@@ -2416,7 +2416,7 @@ def recompute_norne_opm_outputs(
     t_cut: str | dt.date = NORNE_DEFAULT_TCUT,
     tol_ksm3: float = 1e-3,
 ) -> Dict[str, Any]:
-    """Locally recompute clean Phase 3B-A1.1 Norne outputs from already-exported Colab CSVs."""
+    """Locally recompute clean Norne OPM outputs from already-exported Colab CSVs."""
     src = Path(raw_dir).resolve()
     dst = Path(out_dir).resolve()
     dst.mkdir(parents=True, exist_ok=True)
@@ -2434,12 +2434,12 @@ def recompute_norne_opm_outputs(
         "opm_oracle_inj_bhp": "opm_oracle_inj_bhp_summary.csv",
     }
     case_dfs = {k: _load_csv(v) for k, v in case_files.items() if (src / v).is_file()}
-    ctrl_df = pd.read_csv(src / "norne_tcut_frozen_controls.csv")
-    collapse_df = pd.read_csv(src / "norne_step1_collapse_checks.csv", index_col=0) if (src / "norne_step1_collapse_checks.csv").is_file() else pd.DataFrame()
+    ctrl_df = pd.read_csv(src / "frozen_controls.csv")
+    collapse_df = pd.read_csv(src / "opm_collapse_checks.csv", index_col=0) if (src / "opm_collapse_checks.csv").is_file() else pd.DataFrame()
 
     # Determine candidate producers from frozen controls / previous observed monthly
-    if (src / "norne_observed_monthly.csv").is_file():
-        prev_obs = pd.read_csv(src / "norne_observed_monthly.csv")
+    if (src / "observed_monthly.csv").is_file():
+        prev_obs = pd.read_csv(src / "observed_monthly.csv")
         candidates = sorted(prev_obs["well"].unique().tolist())
     else:
         candidates = sorted(ctrl_df.loc[ctrl_df["frozen_role"] == "producer", "well"].astype(str).tolist())
@@ -2483,12 +2483,12 @@ def recompute_norne_opm_outputs(
     )
 
     # Save lightweight clean deliverables (NO multi-MB raw summary copies)
-    ctrl_df.to_csv(dst / "norne_tcut_frozen_controls.csv", index=False)
-    obs_monthly.to_csv(dst / "norne_observed_monthly.csv", index=False)
-    scoreboard_df.to_csv(dst / "norne_opm_scoreboard.csv", index=False)
-    per_well_df.to_csv(dst / "norne_opm_per_well_metrics.csv", index=False)
+    ctrl_df.to_csv(dst / "frozen_controls.csv", index=False)
+    obs_monthly.to_csv(dst / "observed_monthly.csv", index=False)
+    scoreboard_df.to_csv(dst / "opm_scoreboard.csv", index=False)
+    per_well_df.to_csv(dst / "opm_per_well_metrics.csv", index=False)
     if not collapse_df.empty:
-        collapse_df.to_csv(dst / "norne_step1_collapse_checks.csv")
+        collapse_df.to_csv(dst / "opm_collapse_checks.csv")
 
     # Check E-3CH deck BHP note
     e3_row = ctrl_df.loc[ctrl_df["well"] == "E-3CH"]
@@ -2545,7 +2545,7 @@ def recompute_norne_opm_outputs(
     ax.grid(axis="y", alpha=0.3)
 
     plt.tight_layout()
-    fig.savefig(dst / "norne_opm_blind_diagnostics.png", dpi=150)
+    fig.savefig(dst / "opm_diagnostics.png", dpi=150)
     plt.close(fig)
 
     # Full 10-well breakdown for primary Case 1 (monthly)
@@ -2561,8 +2561,8 @@ def recompute_norne_opm_outputs(
     inter_wells = sorted(w for w, r in regime_map.items() if r == "intermittent")
 
     report_lines = [
-        "# Phase 3B-A1.1 — Norne OPM Flow Blind-Restart Report (Clean Conserved Baseline)",
-        f"- **Branch:** `phase3b-subsurface-opm` | **T_cut:** `{t_cut_d}` (`15` complete months `2005-09-01 .. 2006-11-01`; `{len(target_dates) - 1}` shared schedule dates)",
+        "# Norne OPM Flow Blind-Restart Report",
+        f"- **Branch:** `main` | **T_cut:** `{t_cut_d}` (`15` complete months `2005-09-01 .. 2006-11-01`; `{len(target_dates) - 1}` shared schedule dates)",
         f"- **Scored Producers ({len(eval_wells)}):** `{eval_wells}`",
         f"  - Continuous (`>=12/15` active mo, `{len(cont_wells)}`): `{cont_wells}`",
         f"  - Intermittent / Abandoned (`<12/15` active mo, `{len(inter_wells)}`): `{inter_wells}`",
@@ -2587,7 +2587,7 @@ def recompute_norne_opm_outputs(
         "## Artifact Policy Check",
         "- Lightweight CSV + PNG + Markdown report only (**zero sklearn pickles**, zero raw multi-MB summary copies in git).",
     ]
-    report_path = dst / "PHASE3B_NORNE_OPM_REPORT.md"
+    report_path = dst / "opm_report.md"
     report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
 
     return {

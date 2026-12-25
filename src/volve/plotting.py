@@ -97,7 +97,7 @@ def plot_field_history_and_gauges(
     plt.close(fig)
 
 
-def plot_step5_raw_forecast(
+def plot_raw_forecast(
     pred_df: pd.DataFrame,
     scoreboard_df: pd.DataFrame,
     out_path: Path,
@@ -152,7 +152,7 @@ def plot_step5_raw_forecast(
     plt.close(fig)
 
 
-def plot_step6_calibrated(
+def plot_cqr_intervals(
     cal_df: pd.DataFrame,
     scoreboard_df: pd.DataFrame,
     out_path: Path,
@@ -237,7 +237,7 @@ def plot_step6_calibrated(
     plt.close(fig)
 
 
-def plot_step6_highlight(
+def plot_cqr_highlight(
     cal_df: pd.DataFrame,
     scoreboard_df: pd.DataFrame,
     out_path: Path,
@@ -322,7 +322,7 @@ def plot_step6_highlight(
     plt.close(fig)
 
 
-def plot_step7a_importance(
+def plot_permutation_importance(
     perm_df: pd.DataFrame,
     out_path: Path,
     show: bool = False,
@@ -369,7 +369,7 @@ def plot_step7a_importance(
     plt.close(fig)
 
 
-def plot_step7b_horizons(
+def plot_horizon_decay(
     hor_df: pd.DataFrame,
     out_path: Path,
     show: bool = False,
@@ -425,7 +425,7 @@ def plot_step7b_horizons(
     plt.close(fig)
 
 
-def plot_step6_portfolio_cumulative_mc(
+def plot_cumulative_mc(
     sim_bundle: Dict[str, Any],
     oof_val_df: Optional[pd.DataFrame],
     out_path: Path,
@@ -525,7 +525,7 @@ def plot_step6_portfolio_cumulative_mc(
     plt.close(fig)
 
 
-def plot_step6c_booked_calendar_oil(
+def plot_calendar_oil(
     booked_df: pd.DataFrame,
     out_path: Path,
     show: bool = False,

@@ -1,9 +1,9 @@
-"""Phase 3B-A2 Norne head-to-head benchmark: OPM Flow vs. Analytical Physics & Probabilistic ML.
+"""Norne head-to-head benchmark: OPM Flow vs. analytical physics and probabilistic ML.
 
 Strictly Windows/CI-safe (zero hard ``resdata`` or ``opm`` imports). All models consume ONLY
 observed producer/injector history — never OPM-simulated oil rates, water cuts, or WBHP.
 
-Two explicitly separated modes share the exact Phase 3B-A1.1 monthly volume-weighted cohort
+Two explicitly separated modes share the exact monthly volume-weighted cohort
 (10 scored producers, 4 excluded, T_cut = 2005-09-01, 15 blind months, conserved
 ``field_cum_oil_obs_ksm3 = 3450.4446 kSm3``):
 - Mode 1: Pure 15-month open-loop forecast from ``T_cut`` (direct OPM Flow parity).
@@ -63,7 +63,7 @@ from volve.physics import (
 )
 
 # ---------------------------------------------------------------------------
-# Locked Phase 3B-A1.1 / A2 Constants
+# Locked Norne Benchmark Constants
 # ---------------------------------------------------------------------------
 
 NORNE_TCUT: str = NORNE_DEFAULT_TCUT
@@ -118,7 +118,7 @@ NORNE_REGIME_MAP: Dict[str, str] = {
 # Approximate reservoir gas formation volume factor (rm3/Sm3) at ~250 bar for WAG voidage equivalence
 BG_RES_EQUIV: float = 0.004
 
-# Verified Sprint B Colab CPU High-RAM wall-clock seconds: (history_ckpt_sec, restart_sec, total_sec)
+# Reference Colab CPU High-RAM wall-clock seconds: (history_ckpt_sec, restart_sec, total_sec)
 OPM_RUNTIME_SEC: Dict[str, Tuple[float, float, float]] = {
     "wconhist_oracle": (215.42, 0.0, 215.42),
     "opm_blind_bhp_frozen_inj": (215.42, 24.83, 240.25),
@@ -126,17 +126,17 @@ OPM_RUNTIME_SEC: Dict[str, Tuple[float, float, float]] = {
     "opm_oracle_inj_bhp": (215.42, 39.85, 255.27),
 }
 
-# Symmetric target / inverse log1p-delta bounds for Mode 2 Stage-2 oil training (W3-M4)
+# Symmetric target / inverse log1p-delta bounds for Mode 2 Stage-2 oil training
 OIL_DELTA_CLIP_LO: float = -8.5
 OIL_DELTA_CLIP_HI: float = 2.0
 
 
 def _load_opm_runtime_sec(opm_dir: Optional[Path | str]) -> Dict[str, Tuple[float, float, float]]:
-    """Parse Sprint B OPM case timings from PHASE3B_NORNE_OPM_REPORT.md when available."""
+    """Parse OPM case timings from opm_report.md when available."""
     timings = dict(OPM_RUNTIME_SEC)
     if opm_dir is None:
         return timings
-    report_path = Path(opm_dir) / "PHASE3B_NORNE_OPM_REPORT.md"
+    report_path = Path(opm_dir) / "opm_report.md"
     if not report_path.is_file():
         return timings
     try:
@@ -223,16 +223,16 @@ def extract_norne_injector_monthly(
 
 
 def load_norne_panels(
-    norne_dir: Path | str = "outputs/phase3b_norne",
-    raw_summary_csv: Optional[Path | str] = "phase3b_norne_opm_artifacts/outputs/phase3b_norne/norne_history_summary.csv",
+    norne_dir: Path | str = "outputs/norne",
+    raw_summary_csv: Optional[Path | str] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Load verified monthly observed producer panel and lightweight injector monthly table."""
     d = Path(norne_dir)
-    obs = pd.read_csv(d / "norne_observed_monthly.csv")
+    obs = pd.read_csv(d / "observed_monthly.csv")
     obs["month_start"] = pd.to_datetime(obs["month_start"], format="mixed")
     obs = obs.sort_values(["well", "month_start"]).reset_index(drop=True)
 
-    inj_csv = d / "norne_injector_monthly.csv"
+    inj_csv = d / "injector_monthly.csv"
     if inj_csv.is_file():
         inj = pd.read_csv(inj_csv)
         inj["month_start"] = pd.to_datetime(inj["month_start"], format="mixed")
@@ -774,7 +774,7 @@ class MonthlyCRMPKovalModel:
                 fin_wc = wc_hist[np.isfinite(wc_hist)]
                 wc_cur = float(np.clip(fin_wc[-1], 0.0, 1.0)) if len(fin_wc) > 0 else 0.0
                 if liq_arr[wi_end] <= FLOWING_OIL_RATE_THRESHOLD_SM3D:
-                    # Carry forward last valid observed WC on started wells for Mode 2 WC parity (W3-H2)
+                    # Carry forward last valid observed WC on started wells for Mode 2 WC parity
                     rows.append(_make_pred_row(tm, days_t, w, 0.0, 0.0, wc_cur, allow_zero_liq_wc=True))
                     continue
 
@@ -858,7 +858,7 @@ def _fit_predict_arps_open_loop(
 def run_mode1_open_loop_benchmark(
     obs_monthly: pd.DataFrame,
     inj_monthly: pd.DataFrame,
-    opm_dir: Optional[Path | str] = "outputs/phase3b_norne",
+    opm_dir: Optional[Path | str] = "outputs/norne",
     eval_wells: Sequence[str] = NORNE_SCORED_WELLS,
     excluded_wells: Sequence[str] = NORNE_EXCLUDED_WELLS,
     t_cut: str | dt.date | pd.Timestamp = NORNE_TCUT,
@@ -876,10 +876,10 @@ def run_mode1_open_loop_benchmark(
     pw_parts: List[pd.DataFrame] = []
     pred_panels: Dict[str, pd.DataFrame] = {}
 
-    # Load verified Phase 3B-A1.1 OPM Flow monthly rows when available
+    # Load OPM Flow monthly rows when available
     opm_timings = _load_opm_runtime_sec(opm_dir)
-    if opm_dir is not None and (Path(opm_dir) / "norne_opm_scoreboard.csv").is_file():
-        opm_sb = pd.read_csv(Path(opm_dir) / "norne_opm_scoreboard.csv")
+    if opm_dir is not None and (Path(opm_dir) / "opm_scoreboard.csv").is_file():
+        opm_sb = pd.read_csv(Path(opm_dir) / "opm_scoreboard.csv")
         opm_sb_m = opm_sb.loc[opm_sb["cadence"] == "monthly"].copy()
         for _, r in opm_sb_m.iterrows():
             cn = str(r["case_name"])
@@ -891,7 +891,7 @@ def run_mode1_open_loop_benchmark(
             d["infer_sec"] = r_sec
             d["total_runtime_sec"] = tot_sec
             sb_rows.append(d)
-        opm_pw_path = Path(opm_dir) / "norne_opm_per_well_metrics.csv"
+        opm_pw_path = Path(opm_dir) / "opm_per_well_metrics.csv"
         if opm_pw_path.is_file():
             opm_pw = pd.read_csv(opm_pw_path)
             pw_parts.append(opm_pw.loc[opm_pw["cadence"] == "monthly"].copy())
@@ -1398,8 +1398,8 @@ def fit_predict_norne_ml_split(
 
     When ``ds_nn`` is provided (built from a ``MonthlyCRMPKovalModel`` fit strictly before
     ``val_start``), neural models use ``ds_nn`` so early-stopping ``va_nn`` never sees
-    in-sample physics features (W3-M5). Active oil training targets are clipped to
-    ``[OIL_DELTA_CLIP_LO, OIL_DELTA_CLIP_HI]`` matching the inverse transform (W3-M4).
+    in-sample physics features. Active oil training targets are clipped to
+    ``[OIL_DELTA_CLIP_LO, OIL_DELTA_CLIP_HI]`` matching the inverse transform.
     """
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ds_nn_eff = ds_nn if ds_nn is not None else ds
@@ -1636,8 +1636,8 @@ def calibrate_norne_cqr_aci(
 
     Oil CQR scores and ACI updates are scoped strictly to resolved active-to-active
     well-months (``has_started & oil_actual > 1.0 & anchor_oil > 1.0``) with optional
-    physical ``max_oil_cap`` (W3-B1), matching Stage-2 training and Volve's active-day
-    Step 6A/6B contract without peeking at the current row's outcome. WC is calibrated
+    physical ``max_oil_cap``, matching Stage-2 training and Volve's active-day
+    calibration contract without peeking at the current row's outcome. WC is calibrated
     strictly on active finite-WC rows so shut-in ``NaN`` never pollutes ``conformal_quantile``.
     """
     h_days = CAUSAL_CQR_HORIZON_DAYS.get(int(horizon_months), int(horizon_months) * 28)
@@ -1814,7 +1814,7 @@ def simulate_monthly_correlated_cumulative_oil(
         )
 
     # Fit monthly residual AR(1), cross-well correlation R, and 3-month persistent bias gamma
-    # Exclude shut-in and unstarted rows from _z residual fitting (W3-M3)
+    # Exclude shut-in and unstarted rows from _z residual fitting
     oof_active_mask = (oof["oil_actual"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D) & (
         oof["oil_P50_mid"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D
     )
@@ -1984,7 +1984,7 @@ def _classify_window_regimes(
     eval_wells: Sequence[str],
     min_active_frac: float = 0.80,
 ) -> Dict[str, str]:
-    """Classify wells strictly from observed activity inside ``obs_window`` (W3-M1)."""
+    """Classify wells strictly from observed activity inside ``obs_window``."""
     n_tot = max(1, int(obs_window["month_start"].nunique()))
     min_active_m = int(np.ceil(float(min_active_frac) * n_tot))
     regimes: Dict[str, str] = {}
@@ -2081,7 +2081,7 @@ def _resolve_pre_tcut_cv_folds(
     t_cut_ts: pd.Timestamp,
     cv_folds: Optional[Sequence[Tuple[str, str]]],
 ) -> Tuple[Tuple[str, str], ...]:
-    """Return explicit CV folds, locked defaults for Norne T_cut, or dynamic pre-t_cut folds (W4-07)."""
+    """Return explicit CV folds, locked defaults for Norne T_cut, or dynamic pre-t_cut folds."""
     if cv_folds is not None:
         return tuple(cv_folds)
     if t_cut_ts == pd.Timestamp(NORNE_TCUT):
@@ -2136,7 +2136,7 @@ def run_mode2_rolling_benchmark(
     blind_end = blind_months[-1]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Pre-cutoff physical cap strictly from < t_cut_ts observed rates (W3-B1)
+    # Pre-cutoff physical cap strictly from < t_cut_ts observed rates
     pre_obs = obs.loc[(obs["month_start"] < t_cut_ts) & (obs["well"].isin(list(eval_wells)))]
     max_train_oil_rate = max(1000.0, float(pre_obs["oil_rate_obs"].max()) if not pre_obs.empty else 1000.0)
     max_oil_cap = 2.5 * max_train_oil_rate
@@ -2162,7 +2162,7 @@ def run_mode2_rolling_benchmark(
 
             t0 = time.perf_counter()
             crmp_f = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=vs_ts)
-            # Fit separate CRMP+Koval strictly before inner_val_start for early-stopping va_nn (W3-M5)
+            # Fit separate CRMP+Koval strictly before inner_val_start for early-stopping va_nn
             crmp_val_f = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=inner_val_start)
             ds_f = build_norne_monthly_causal_dataset(obs, inj_monthly, eval_wells, H, crmp_f, seq_len=seq_len, regime_map=eff_regimes)
             ds_nn_f = build_norne_monthly_causal_dataset(obs, inj_monthly, eval_wells, H, crmp_val_f, seq_len=seq_len, regime_map=eff_regimes)
@@ -2184,7 +2184,7 @@ def run_mode2_rolling_benchmark(
                 oof_by_model[mn].append(mdf)
             print(f"  Fold {fi} ({vs_str}..{ve_str}) done in {time.perf_counter() - t0:.1f}s")
 
-        # Score pre-cutoff OOF across all 7 models using strictly CV-window regime stratification (W3-M1)
+        # Score pre-cutoff OOF across all 7 models using strictly CV-window regime stratification
         oof_concat: Dict[str, pd.DataFrame] = {mn: pd.concat(lst, ignore_index=True) for mn, lst in oof_by_model.items()}
         cv_obs_start = pd.Timestamp(eff_cv_folds[0][0])
         cv_obs_end = pd.Timestamp(eff_cv_folds[-1][1])
@@ -2210,7 +2210,7 @@ def run_mode2_rolling_benchmark(
         t0 = time.perf_counter()
         crmp_blind = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=t_cut_ts)
         crmp_fit_s = time.perf_counter() - t0
-        # Fit separate CRMP+Koval strictly before val_start_blind for early-stopping va_nn (W3-M5)
+        # Fit separate CRMP+Koval strictly before val_start_blind for early-stopping va_nn
         crmp_val_blind = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=val_start_blind)
 
         ds_b = build_norne_monthly_causal_dataset(obs, inj_monthly, eval_wells, H, crmp_blind, seq_len=seq_len, regime_map=eff_regimes)
@@ -2263,7 +2263,7 @@ def run_mode2_rolling_benchmark(
             pw_parts.append(pwm)
 
         for mn, mdf in ml_blind["preds"].items():
-            # Apply strictly pre-cutoff CQR+ACI to OOF so MC residual fitting shares consistent band scaling (W3-M3)
+            # Apply strictly pre-cutoff CQR+ACI to OOF so MC residual fitting shares consistent band scaling
             oof_cal_df, _ = calibrate_norne_cqr_aci(
                 oof_concat[mn], warmup_df=None, horizon_months=H,
                 alpha=0.20, min_hist=12, max_hist=60, aci_gamma=0.02, max_oil_cap=max_oil_cap,
@@ -2313,7 +2313,7 @@ def run_mode2_rolling_benchmark(
 
 
 # ---------------------------------------------------------------------------
-# Publication-Grade Figures & Handoff Report
+# Figures & Summary Report
 # ---------------------------------------------------------------------------
 
 
@@ -2620,15 +2620,15 @@ def _plot_mode2_figure(
 
 
 def regenerate_norne_figures_from_cache(
-    norne_dir: Path | str = "outputs/phase3b_norne",
+    norne_dir: Path | str = "outputs/norne",
     t_cut: str = NORNE_TCUT,
 ) -> None:
     """Regenerate both Norne PNG figures strictly from cached CSVs (zero PyTorch, zero OPM, zero CSV writes)."""
     d = Path(norne_dir)
     obs, inj = load_norne_panels(norne_dir=d, raw_summary_csv=None)
-    sb1_cached = pd.read_csv(d / "norne_mode1_open_loop_scoreboard.csv")
-    sb2_cached = pd.read_csv(d / "norne_mode2_rolling_scoreboard.csv")
-    pw_all = pd.read_csv(d / "norne_per_well_comparison.csv")
+    sb1_cached = pd.read_csv(d / "open_loop_scoreboard.csv")
+    sb2_cached = pd.read_csv(d / "rolling_scoreboard.csv")
+    pw_all = pd.read_csv(d / "per_well_comparison.csv")
     pw1_cached = pw_all.loc[pw_all["mode"] == "mode1_open_loop"].copy()
 
     # Deterministic analytical Mode 1 curves in memory only (~0.4s); CSV metrics come strictly from cache.
@@ -2643,11 +2643,11 @@ def regenerate_norne_figures_from_cache(
         "mc_bundles": {},
         "blind_preds_by_h": {},
     }
-    _plot_mode1_figure(obs, mode1_for_plot, mode2_for_plot, d / "norne_mode1_opm_vs_crmp_field_and_wells.png", pd.Timestamp(t_cut))
-    _plot_mode2_figure(mode1_for_plot, mode2_for_plot, d / "norne_mode2_rolling_cqr_and_runtime.png")
+    _plot_mode1_figure(obs, mode1_for_plot, mode2_for_plot, d / "open_loop_opm_vs_crmp.png", pd.Timestamp(t_cut))
+    _plot_mode2_figure(mode1_for_plot, mode2_for_plot, d / "rolling_cqr_and_runtime.png")
 
 
-def write_phase3b_benchmark_handoff(
+def write_norne_summary_report(
     mode1_res: Dict[str, Any],
     mode2_res: Dict[str, Any],
     per_well_cmp: pd.DataFrame,
@@ -2686,8 +2686,8 @@ def write_phase3b_benchmark_handoff(
 
     audit_by_h = mode2_res.get("mask_audit_by_h", {})
     audit_lines: List[str] = [
-        "## Bugfix Audit Note (Phase 3B-A2.1)",
-        "- **Root Cause (Strict Parity Bugfix — NOT Blind-Test Tuning):** In Phase 3B-A2 (`e3b37dd`), Mode 2 oil masks (`tr_oil_nn`, `va_oil_nn`, `tr_oil_gbr`) filtered only on `has_started`, admitting shut-in targets (`oil_actual <= 1.0` Sm3/d) and zero-anchor restart rows (`anchor_oil <= 1.0` Sm3/d), producing `+6..+8` `y_oil` spikes that contradicted the inverse delta clip (`<= 2.0`) and broke parity with Volve Stage-2 active-only training and Norne's own `tr_wc` mask.",
+        "## Active-Mask Parity Note",
+        "- **Root Cause:** Early Mode 2 oil masks (`tr_oil_nn`, `va_oil_nn`, `tr_oil_gbr`) filtered only on `has_started`, admitting shut-in targets (`oil_actual <= 1.0` Sm3/d) and zero-anchor restart rows (`anchor_oil <= 1.0` Sm3/d), producing `+6..+8` `y_oil` spikes that contradicted the inverse delta clip (`<= 2.0`) and broke parity with Volve Stage-2 active-only training and Norne's own `tr_wc` mask.",
         "- **Fix Applied:** `_build_norne_ml_split_masks()` now restricts `tr_oil_nn`, `va_oil_nn`, and `tr_oil_gbr` strictly to active-to-active transitions (`oil_actual > 1.0` AND `anchor_oil > 1.0` Sm3/d). Model architecture (`hidden=32`), seeds `(42, 43, 44)`, hyperparameters, `clip(-8.5, 2.0)`, `tr_wc_*` masks, Mode 1, CQR+ACI, Portfolio MC, and the blind evaluation cohort (`15` months x `10` wells, `3450.4446 kSm3`) are completely unchanged.",
     ]
     if audit_by_h:
@@ -2715,13 +2715,13 @@ def write_phase3b_benchmark_handoff(
             )
         audit_lines.append("```text\n" + pd.DataFrame(audit_rows).to_string(index=False) + "\n```")
 
-    opm_t = _load_opm_runtime_sec("outputs/phase3b_norne")
+    opm_t = _load_opm_runtime_sec("outputs/norne")
     h_t = opm_t["wconhist_oracle"][0]
     r_lo = min(opm_t[c][1] for c in ("opm_blind_bhp_frozen_inj", "opm_blind_lrat_frozen_inj", "opm_oracle_inj_bhp"))
     r_hi = max(opm_t[c][1] for c in ("opm_blind_bhp_frozen_inj", "opm_blind_lrat_frozen_inj", "opm_oracle_inj_bhp"))
     lines = [
-        "# Phase 3B-C (`v0.5.1`) — Norne Head-to-Head Benchmark Handoff",
-        f"- **Branch:** `main` (`v0.5.1`) | **T_cut:** `{t_cut}` (`15` blind months `2005-09-01 .. 2006-11-01`)",
+        "# Norne Head-to-Head Benchmark Summary",
+        f"- **Branch:** `main` | **T_cut:** `{t_cut}` (`15` blind months `2005-09-01 .. 2006-11-01`)",
         f"- **Cohort Parity:** `10` scored wells (`6` continuous, `4` intermittent); `4` excluded (`{list(NORNE_EXCLUDED_WELLS)}`)",
         f"- **Exact Ground-Truth Conservation:** `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3` **verified across EVERY row** of Mode 1 & Mode 2 (`tol = 0.001 kSm3`).",
         "- **Zero-Leakage Note:** Analytical & ML models consume ONLY observed producer/injector monthly data (never OPM-simulated rates, WC, or WBHP). `wconhist_oracle` is WC-only and excluded from Oil rankings.",
@@ -2730,11 +2730,11 @@ def write_phase3b_benchmark_handoff(
         "```text\n" + sb1[m1_cols].round(2).to_string(index=False) + "\n```",
         "",
         "## Mode 2 — Pre-Cutoff 3-Fold Expanding CV (`2004-03 .. 2005-08`, Strictly `< T_cut`)",
-        "> *CV Regime Stratification (`W3-M1`):* `cv_regime_map` is computed strictly from CV-window observed activity (`>= 80%` active months), never applying blind-period `NORNE_REGIME_MAP` backward.",
+        "> *CV Regime Stratification:* `cv_regime_map` is computed strictly from CV-window observed activity (`>= 80%` active months), never applying blind-period `NORNE_REGIME_MAP` backward.",
         "```text\n" + cv_df[cv_cols].round(2).to_string(index=False) + "\n```",
         "",
         "## Mode 2 — Blind Test Rolling Causal Multi-Horizon (`H=1m` & `H=3m`)",
-        f"> *Sprint C (`v0.5.1`) Fixes:* Column-scaled SLSQP (`W3-B2`/`W4-04`), strictly causal active-to-active CQR+ACI with `max_oil_cap = 2.5 * max_train_oil_rate` (`W3-B1`), clipped-support Jensen-centered Portfolio MC using pre-cutoff calibrated OOF (`W3-M3`/`W4-02`), carried-forward WC parity across all 7 models (`W3-H2`), dynamic `val_start_blind` (`W4-07`), clipped active oil target `[-8.5, 2.0]` (`W3-M4`), and `val_start`-fit neural physics features (`W3-M5`). Blind evaluation conserves `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3`.",
+        f"> *Calibration & Modeling Notes:* Column-scaled SLSQP, strictly causal active-to-active CQR+ACI with `max_oil_cap = 2.5 * max_train_oil_rate`, clipped-support Jensen-centered Portfolio MC using pre-cutoff calibrated OOF, carried-forward WC parity across all 7 models, dynamic `val_start_blind`, clipped active oil target `[-8.5, 2.0]`, and `val_start`-fit neural physics features. Blind evaluation conserves `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3`.",
         "```text\n" + sb2[m2_cols].round(2).to_string(index=False) + "\n```",
         "",
         *audit_lines,
@@ -2747,19 +2747,19 @@ def write_phase3b_benchmark_handoff(
         "- **Young-Well & Small-Sample Monthly Panel:** Only `109` monthly steps (`94` pre-cutoff) exist; `E-2AH` (`1` active pre-cutoff month) and `E-3CH` (`4` active pre-cutoff months) require CRMP/Koval/DCA fallbacks and unstarted masking for `E-2AH` at `H=3m` (`2005-09`, `2005-10`).",
         "- **WAG Gas Equivalence Approximation:** `tot_inj_rate = winj_rate + 0.004 * ginj_rate` approximates ~250 bar reservoir gas FVF without full EOS PVT coupling, whereas OPM Flow solves 3-phase black-oil + gas dissolution rigorously.",
         "- **Deck Artifact (`E-3CH`):** `NORNE_ATW2013.DATA` enforces an atmospheric `1.01325 bara` BHP floor on `E-3CH`.",
-        f"- **Compute Context:** OPM Flow runtimes reflect 4-rank CPU High-RAM Colab Sprint B (`{h_t:.2f}s` history checkpoint + `{r_lo:.2f}–{r_hi:.2f}s` restarts); CRMP+Koval and Mode 2 ML runtimes reflect local Windows GTX 1650.",
+        f"- **Compute Context:** OPM Flow runtimes reflect 4-rank CPU High-RAM Colab (`{h_t:.2f}s` history checkpoint + `{r_lo:.2f}–{r_hi:.2f}s` restarts); CRMP+Koval and Mode 2 ML runtimes reflect local Windows GTX 1650.",
     ]
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_phase3b_norne_benchmark(
-    norne_dir: Path | str = "outputs/phase3b_norne",
-    raw_summary_csv: Optional[Path | str] = "phase3b_norne_opm_artifacts/outputs/phase3b_norne/norne_history_summary.csv",
+def run_norne_benchmark(
+    norne_dir: Path | str = "outputs/norne",
+    raw_summary_csv: Optional[Path | str] = None,
     t_cut: str = NORNE_TCUT,
     seeds: Sequence[int] = (42, 43, 44),
     max_epochs: int = 60,
 ) -> Dict[str, Any]:
-    """Execute complete Phase 3B-A2 Mode 1 + Mode 2 benchmark and export all deliverables."""
+    """Execute complete Norne Mode 1 + Mode 2 benchmark and export all deliverables."""
     out_dir = Path(norne_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     obs, inj = load_norne_panels(norne_dir=out_dir, raw_summary_csv=raw_summary_csv)
@@ -2768,29 +2768,29 @@ def run_phase3b_norne_benchmark(
     mode2_res = run_mode2_rolling_benchmark(obs, inj, horizons=(1, 3), t_cut=t_cut, seeds=seeds, max_epochs=max_epochs)
 
     # Export clean CSVs
-    mode1_res["scoreboard_df"].to_csv(out_dir / "norne_mode1_open_loop_scoreboard.csv", index=False)
-    mode2_res["cv_df"].to_csv(out_dir / "norne_mode2_pre_tcut_cv.csv", index=False)
-    mode2_res["scoreboard_df"].to_csv(out_dir / "norne_mode2_rolling_scoreboard.csv", index=False)
+    mode1_res["scoreboard_df"].to_csv(out_dir / "open_loop_scoreboard.csv", index=False)
+    mode2_res["cv_df"].to_csv(out_dir / "rolling_cv_scoreboard.csv", index=False)
+    mode2_res["scoreboard_df"].to_csv(out_dir / "rolling_scoreboard.csv", index=False)
 
     pw1 = mode1_res["per_well_df"].copy()
     pw1["mode"] = "mode1_open_loop"
     pw2 = mode2_res["per_well_df"].copy()
     pw2["mode"] = pw2["horizon_months"].apply(lambda h: f"mode2_rolling_h{int(h)}m")
     per_well_cmp = pd.concat([pw1, pw2], ignore_index=True)
-    per_well_cmp.to_csv(out_dir / "norne_per_well_comparison.csv", index=False)
+    per_well_cmp.to_csv(out_dir / "per_well_comparison.csv", index=False)
 
     # Figures
-    _plot_mode1_figure(obs, mode1_res, mode2_res, out_dir / "norne_mode1_opm_vs_crmp_field_and_wells.png", pd.Timestamp(t_cut))
-    _plot_mode2_figure(mode1_res, mode2_res, out_dir / "norne_mode2_rolling_cqr_and_runtime.png")
+    _plot_mode1_figure(obs, mode1_res, mode2_res, out_dir / "open_loop_opm_vs_crmp.png", pd.Timestamp(t_cut))
+    _plot_mode2_figure(mode1_res, mode2_res, out_dir / "rolling_cqr_and_runtime.png")
 
-    # Handoff report
-    write_phase3b_benchmark_handoff(mode1_res, mode2_res, per_well_cmp, out_dir / "PHASE3B_BENCHMARK_HANDOFF.md", t_cut=t_cut)
+    # Summary report
+    write_norne_summary_report(mode1_res, mode2_res, per_well_cmp, out_dir / "summary_report.md", t_cut=t_cut)
 
     return {"mode1": mode1_res, "mode2": mode2_res, "per_well_cmp": per_well_cmp}
 
 
 if __name__ == "__main__":
     t_start = time.perf_counter()
-    res = run_phase3b_norne_benchmark()
-    print(f"\n[DONE] Phase 3B-A2 Norne Benchmark completed in {time.perf_counter() - t_start:.1f}s")
-    print(Path("outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md").read_text(encoding="utf-8"))
+    res = run_norne_benchmark()
+    print(f"\n[DONE] Norne benchmark completed in {time.perf_counter() - t_start:.1f}s")
+    print(Path("outputs/norne/summary_report.md").read_text(encoding="utf-8"))

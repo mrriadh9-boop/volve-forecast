@@ -38,20 +38,15 @@ Thumbs.db
 .idea/
 *.log
 
-# Phase 2 smoke runs, CV checkpoints & Colab export bundles
+# Smoke runs, CV checkpoints & Colab export bundles
 outputs_smoke/
 models_smoke/
-models/phase2_cv_ckpt/
-models/step7b_ckpt_*.csv
-phase2_artifacts.zip
+models/cv_ckpt/
+models/horizon_ckpt_*.csv
+*_artifacts/
+*_artifacts*.zip
 
-# Phase 3A CV checkpoints & Colab export bundles
-models/phase3_cv_ckpt/
-phase3a_artifacts.zip
-phase2_artifacts/
-phase3a_artifacts/
-
-# Phase 3B subsurface well logs, OPM Flow decks/binaries & smoke/export artifacts
+# Subsurface well logs & OPM Flow decks/binaries
 data/subsurface/
 data/norne/
 *.las
@@ -69,25 +64,8 @@ data/norne/
 *.DBG
 *.RFT
 *.RSSPEC
-phase3b_artifacts*/
-phase3b_*artifacts*/
-phase3b_artifacts*.zip
-phase3b_*artifacts*.zip
-outputs_phase3b_smoke/
 
-# v0.6.0-dev Colab CV & production export bundles
-v060_*artifacts*/
-v060_*artifacts*.zip
-
-# Local audit scratch files
-ZERO_TRUST_WAVE*_REPORT.md
-scripts/zero_trust_wave*.py
-volve_repo_snapshot.zip
-
-ANTIGRAVITY_TOOLS.md
-
-# Internal workflow ledgers, handoff exports & review snapshots
-docs/PROJECT_STATE.md
-evaluation_package/
-outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md
-outputs/phase3b_norne/PHASE3B_NORNE_OPM_REPORT.md
+# Generated summary reports
+outputs/summary_report.md
+outputs/norne/summary_report.md
+outputs/norne/opm_report.md

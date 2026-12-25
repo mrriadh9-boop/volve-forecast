@@ -3,7 +3,7 @@
 [![CI](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml/badge.svg)](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`volve-forecast` predicts oil rate and water cut for each producing well in the offshore Volve field 7, 30, and 90 days ahead, with 80% prediction intervals. It tests physics and machine learning models against a last-observed-value baseline under a strict June 2015 time split, and benchmarks the same workflow against the 3D OPM Flow simulator on the Norne field. The repository is complete at v0.6.0 with 115 passing tests.
+`volve-forecast` predicts oil rate and water cut for each producing well in the offshore Volve field 7, 30, and 90 days ahead, with 80% prediction intervals. It tests physics and machine learning models against a last-observed-value baseline under a strict June 2015 time split, and benchmarks the same workflow against the 3D OPM Flow simulator on the Norne field. The repository is complete at v0.7.0 with 115 passing tests.
 
 ## Results
 
@@ -24,9 +24,9 @@ After online CQR + ACI calibration, 30-day 80% prediction interval coverage reac
 
 Predicted active-day cumulative field oil totals 763.6 kSm³ against 722.9 kSm³ actual (+5.6%). The simulated Monte Carlo P90–P10 range is 699.5–849.1 kSm³, which is 69.3% narrower than summing daily bounds and encloses all 5 wells. Across all 2,226 calendar well-days, 30-day calendar-day oil totals 788.4 kSm³ against 727.4 kSm³ actual (+8.4%), with a mean absolute well error of 12.9% versus 14.0% for the last observed value.
 
-![Calibrated 30-day highlight for 15/9-F-12 and 15/9-F-1 C](outputs/figures/step6_cqr_highlight.png)
+![Calibrated 30-day highlight for 15/9-F-12 and 15/9-F-1 C](outputs/figures/cqr_highlight.png)
 
-![Correlated Monte Carlo cumulative active-day field oil](outputs/figures/step6_portfolio_cumulative_mc.png)
+![Correlated Monte Carlo cumulative active-day field oil](outputs/figures/cumulative_mc.png)
 
 ### Norne benchmark
 
@@ -55,7 +55,7 @@ With 94 pre-cutoff training months, decline curve analysis leads 1-month oil err
 | Ensemble | 29.6% | 43.5% | 2.6 pts | 5.7 pts |
 | Last observed value | 26.7% | 51.7% | 2.7 pts | 6.3 pts |
 
-![Norne open-loop OPM Flow vs CRMP + Koval comparison](outputs/phase3b_norne/norne_mode1_opm_vs_crmp_field_and_wells.png)
+![Norne open-loop OPM Flow vs CRMP + Koval comparison](outputs/norne/open_loop_opm_vs_crmp.png)
 
 See [docs/RESULTS.md](docs/RESULTS.md) for per-well tables, cross-validation logs, equations, and full diagnostics.
 
@@ -74,7 +74,7 @@ With `Volve production data.xlsx` placed in `data/raw/`, run all 115 tests and r
 
 ```powershell
 python -m pytest -v
-python -m volve.cli --steps step6c portfolio_mc --skip-train
+python -m volve.cli --steps calendar_oil portfolio_mc --skip-train
 python -m volve.cli --steps eval calibrate --skip-train
 ```
 
@@ -83,11 +83,11 @@ python -m volve.cli --steps eval calibrate --skip-train
 The commands below rerun the full Volve training pipeline and the Norne monthly benchmark from raw inputs.
 
 ```powershell
-python -u -m volve.cli --steps physics phase3_cv phase3_train eval calibrate portfolio_mc step7a step7b --resume
+python -u -m volve.cli --steps physics cv train eval calibrate portfolio_mc importance horizons --resume
 python -m volve.norne_benchmark
 ```
 
-For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks/`: `colab_v060_cv_runner.ipynb`, `colab_v060_train_runner.ipynb`, and `colab_phase3b_norne_opm.ipynb`.
+For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks/`: `volve_cv.ipynb`, `volve_train.ipynb`, and `norne_opm_benchmark.ipynb`.
 
 ```text
 .
@@ -100,7 +100,7 @@ For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks
 ├── models/         # Cached checkpoints and scalers (gitignored)
 ├── CITATION.cff    # Citation metadata (CFF 1.2.0)
 ├── LICENSE         # MIT License for source code
-├── pyproject.toml  # Package metadata (v0.6.0)
+├── pyproject.toml  # Package metadata (v0.7.0)
 └── requirements.txt
 ```
 
@@ -108,7 +108,7 @@ For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks
 
 The Volve daily production dataset (2008–2016) was released by Equinor and the former Volve licence partners under the [Volve data licence](https://www.equinor.com/energy/volve-data-sharing). Download `Volve production data.xlsx` and place it in `data/raw/`. The raw Excel file is gitignored and not redistributed in this repository.
 
-The Norne benchmark uses `NORNE_ATW2013.DATA`, originally released by Equinor (Statoil) and the Norne licence partners and distributed through [OPM open datasets](https://github.com/OPM/opm-data) under the Open Database License (ODbL 1.0) and Database Contents License (DbCL 1.0). The derived monthly tables tracked in `outputs/phase3b_norne/norne_observed_monthly.csv` and `outputs/phase3b_norne/norne_injector_monthly.csv` are attributed to Equinor (Statoil), the Norne licence partners, and OPM, and remain licensed under ODbL 1.0 and DbCL 1.0 (Share-Alike).
+The Norne benchmark uses `NORNE_ATW2013.DATA`, originally released by Equinor (Statoil) and the Norne licence partners and distributed through [OPM open datasets](https://github.com/OPM/opm-data) under the Open Database License (ODbL 1.0) and Database Contents License (DbCL 1.0). The derived monthly tables tracked in `outputs/norne/observed_monthly.csv` and `outputs/norne/injector_monthly.csv` are attributed to Equinor (Statoil), the Norne licence partners, and OPM, and remain licensed under ODbL 1.0 and DbCL 1.0 (Share-Alike).
 
 ## Method
 
@@ -128,4 +128,4 @@ The Norne benchmark uses `NORNE_ATW2013.DATA`, originally released by Equinor (S
 
 ## License
 
-The source code in this repository is released under the MIT License ([LICENSE](LICENSE)). Source datasets and derived CSV outputs remain subject to their respective source data licences: the Equinor Volve data licence for Volve, and ODbL 1.0 / DbCL 1.0 (Share-Alike) for the Norne dataset and the derived Norne CSVs tracked in `outputs/phase3b_norne/` (`norne_observed_monthly.csv` and `norne_injector_monthly.csv`), attributed to Equinor (Statoil), the Norne licence partners, and OPM.
+The source code in this repository is released under the MIT License ([LICENSE](LICENSE)). Source datasets and derived CSV outputs remain subject to their respective source data licences: the Equinor Volve data licence for Volve, and ODbL 1.0 / DbCL 1.0 (Share-Alike) for the Norne dataset and the derived Norne CSVs tracked in `outputs/norne/` (`observed_monthly.csv` and `injector_monthly.csv`), attributed to Equinor (Statoil), the Norne licence partners, and OPM.

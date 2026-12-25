@@ -12,7 +12,7 @@ from volve.config import ModelConfig, PipelineConfig, resolve_horizon_config
 from volve.data import build_field_water_injection, prepare_producer_daily
 from volve.evaluation import (
     evaluate_h90_promotion_gate,
-    merge_step7b_horizons_df,
+    merge_horizon_benchmark_df,
     predict_bundle_quantiles,
 )
 from volve.features import (
@@ -252,7 +252,7 @@ def test_physics_strict_zero_leakage_future_perturbation():
         inj_df=inj_1, crmp_model=crmp_1, koval_model=kov_1,
     )
 
-    # Guardrail: missing both fitted models and explicit cutoff must raise ValueError
+    # Missing both fitted models and explicit cutoff must raise ValueError
     with pytest.raises(ValueError, match="physics_fit_cutoff"):
         build_horizon_dataset(prod_1, wi_1, horizon_days=30, feature_set="v3_crm_physics", inj_df=inj_1)
 
@@ -524,7 +524,7 @@ def test_horizon_routing_and_h90_pre_cutoff_promotion_gate():
             {"Horizon (days)": 90, "Scope": "All 5 wells", "Config": "joint_v3_crm_physics", "Feature_Set": "v3_crm_physics", "Oil Blend (%)": 25.5},
         ]
     )
-    merged = merge_step7b_horizons_df(existing, new_h90, cfg)
+    merged = merge_horizon_benchmark_df(existing, new_h90, cfg)
     assert list(merged["Horizon (days)"]) == [7, 7, 30, 30, 90, 90]
     assert list(merged["Scope"]) == ["Continuous", "All 5 wells"] * 3
     assert list(merged["Config"]) == [
@@ -953,11 +953,11 @@ def test_cv_derived_pruning_slices_and_physics_config_persistence():
     assert cfg.model.cv_pruning_spec == good_spec
 
 
-def test_generate_phase3a_handoff_report_dynamic_version_and_cv_importance(tmp_path, monkeypatch):
-    """Handoff report uses dynamic volve.__version__ and inserts pre_cutoff_cv_importance before phase3_cv_experiments."""
+def test_generate_summary_report_dynamic_version_and_cv_importance(tmp_path, monkeypatch):
+    """Summary report uses dynamic volve.__version__ and inserts pre_cutoff_cv_importance before cv_ablation_h30."""
     import subprocess
     import volve
-    from volve.evaluation import generate_phase3a_handoff_report
+    from volve.evaluation import generate_summary_report
 
     monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: f"v{volve.__version__}-dev\n")
 
@@ -973,11 +973,11 @@ def test_generate_phase3a_handoff_report_dynamic_version_and_cv_importance(tmp_p
         cfg.paths.tables_dir / "pre_cutoff_cv_importance.csv", index=False
     )
     pd.DataFrame([{"config": "joint_v1_baseline", "oil_err_pct": 18.7}]).to_csv(
-        cfg.paths.tables_dir / "phase3_cv_experiments.csv", index=False
+        cfg.paths.tables_dir / "cv_ablation_h30.csv", index=False
     )
 
-    out_with_imp = tmp_path / "HANDOFF.md"
-    generate_phase3a_handoff_report(cfg, out_with_imp)
+    out_with_imp = tmp_path / "summary_report.md"
+    generate_summary_report(cfg, out_with_imp)
     text = out_with_imp.read_text(encoding="utf-8")
     first_line = text.splitlines()[0]
 
@@ -987,17 +987,17 @@ def test_generate_phase3a_handoff_report_dynamic_version_and_cv_importance(tmp_p
     assert "outputs/tables" in text
     assert "/content/volve_work" not in text
     assert "pre_cutoff_cv_importance.csv" in text
-    assert "phase3_cv_experiments.csv" in text
-    assert text.index("pre_cutoff_cv_importance.csv") < text.index("phase3_cv_experiments.csv")
-    assert "## 2. Workstream 3A-1" in text
+    assert "cv_ablation_h30.csv" in text
+    assert text.index("pre_cutoff_cv_importance.csv") < text.index("cv_ablation_h30.csv")
+    assert "## 2. CRMP Connectivity Parameters" in text
     assert "## 3. Pre-Cutoff CV Feature-Group Importance" in text
-    assert "## 4. Workstream 3A-3" in text
+    assert "## 4. Pre-Cutoff CV Ablation" in text
 
     (cfg.paths.tables_dir / "pre_cutoff_cv_importance.csv").unlink()
-    out_no_imp = tmp_path / "HANDOFF_NO_IMP.md"
-    generate_phase3a_handoff_report(cfg, out_no_imp)
+    out_no_imp = tmp_path / "summary_report_no_imp.md"
+    generate_summary_report(cfg, out_no_imp)
     text_no_imp = out_no_imp.read_text(encoding="utf-8")
 
     assert "pre_cutoff_cv_importance.csv" not in text_no_imp
-    assert "phase3_cv_experiments.csv" in text_no_imp
-    assert "## 3. Workstream 3A-3" in text_no_imp
+    assert "cv_ablation_h30.csv" in text_no_imp
+    assert "## 3. Pre-Cutoff CV Ablation" in text_no_imp

@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it using the metadata below."
 title: "volve-forecast: Multi-well oil rate and water-cut forecasting with calibrated uncertainty on Volve and Norne"
-version: "0.6.0"
-date-released: "2026-12-25"
+version: "0.7.0"
+date-released: "2026-12-26"
 license: "MIT"
 repository-code: "https://github.com/mrriadh9-boop/volve-forecast"
 authors:

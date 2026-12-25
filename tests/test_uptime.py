@@ -1,4 +1,4 @@
-"""Workstream 2B unit tests: calendar-day uptime dataset, future-perturbation invariance & exact error decomposition."""
+"""Unit tests for calendar-day uptime dataset, future-perturbation invariance & exact error decomposition."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 from test_leakage import _make_synthetic_volve_raw
 from volve.data import build_field_water_injection, prepare_producer_daily
 from volve.features import build_calendar_stage2_dataset, build_horizon_dataset
-from volve.plotting import plot_step6c_booked_calendar_oil
+from volve.plotting import plot_calendar_oil
 from volve.uptime import (
     Stage1UptimePredictor,
     build_booked_calendar_oil_table,
@@ -200,8 +200,8 @@ def test_stage1_uptime_predictors_and_exact_error_decomposition(synthetic_bundle
     assert np.isclose(macro_row["ML Hurdle Err (%)"], well_rows["ML Hurdle Err (%)"].abs().mean())
 
 
-def test_step6c_stage2_rate_change_updates_booked_oil_and_exact_identity(synthetic_bundle, tmp_path):
-    """Changing Stage-2 oil rate predictions must update Step 6C totals, errors, and keep exact identity."""
+def test_calendar_oil_stage2_rate_change_updates_totals_and_exact_identity(synthetic_bundle, tmp_path):
+    """Changing Stage-2 oil rate predictions must update calendar-oil totals, errors, and keep exact identity."""
     _, wi, prod = synthetic_bundle
     uds = build_calendar_uptime_dataset(prod, wi, horizon_days=30, seq_len=30)
     cutoff = "2015-06-01"
@@ -239,13 +239,13 @@ def test_step6c_stage2_rate_change_updates_booked_oil_and_exact_identity(synthet
             rhs = row["Shut-In / Uptime Err (kSm3)"] + row["Rate Err (kSm3)"]
             assert np.isclose(lhs, rhs, atol=1e-9)
 
-    fig_path = tmp_path / "step6c_booked_calendar_oil.png"
-    plot_step6c_booked_calendar_oil(tbl_shift, fig_path, show=False)
+    fig_path = tmp_path / "calendar_oil.png"
+    plot_calendar_oil(tbl_shift, fig_path, show=False)
     assert fig_path.exists() and fig_path.stat().st_size > 10_000
 
 
-def test_zero_hour_positive_oil_quarantine_preserves_step6c_identity(synthetic_bundle):
-    """Adversarial ON_STREAM_HRS == 0 & BORE_OIL_VOL == 120 must warn, quarantine, and pass Step 6C identity."""
+def test_zero_hour_positive_oil_quarantine_preserves_calendar_oil_identity(synthetic_bundle):
+    """Adversarial ON_STREAM_HRS == 0 & BORE_OIL_VOL == 120 must warn, quarantine, and pass calendar-oil identity."""
     _, wi, prod = synthetic_bundle
     prod_bad = prod.copy()
     target_mask = (prod_bad["NPD_WELL_BORE_NAME"] == "SYN-F-11") & (prod_bad["DATEPRD"] == pd.Timestamp("2015-06-15"))

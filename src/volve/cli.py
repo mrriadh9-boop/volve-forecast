@@ -34,20 +34,19 @@ from volve.evaluation import (
     atomic_save_joblib,
     atomic_save_torch_checkpoint,
     atomic_write_json,
-    build_step5_scoreboard,
-    build_step6_scoreboard,
+    build_calibration_scoreboard,
+    build_test_scoreboard,
     compare_cqr_modes,
     compute_bootstrap_summary,
     evaluate_h90_promotion_gate,
-    generate_phase3a_handoff_report,
+    generate_summary_report,
     hydrate_artifact,
-    merge_step7b_horizons_df,
+    merge_horizon_benchmark_df,
     predict_bundle_quantiles,
+    run_ablation_cv,
     run_blend_permutation_importance,
     run_horizon_benchmark,
     run_permutation_importance,
-    run_phase2_cv,
-    run_phase3_cv,
     run_pre_cutoff_cqr_and_dca_checks,
     run_pre_cutoff_cv,
     sync_artifact,
@@ -84,14 +83,14 @@ from volve.physics import (
     predict_crmp_koval_baseline,
 )
 from volve.plotting import (
+    plot_calendar_oil,
+    plot_cqr_highlight,
+    plot_cqr_intervals,
     plot_crmp_connectivity,
+    plot_cumulative_mc,
     plot_field_history_and_gauges,
-    plot_step6_calibrated,
-    plot_step6_highlight,
-    plot_step6_portfolio_cumulative_mc,
-    plot_step6c_booked_calendar_oil,
-    plot_step7a_importance,
-    plot_step7b_horizons,
+    plot_horizon_decay,
+    plot_permutation_importance,
 )
 from volve.uptime import (
     Stage1UptimePredictor,
@@ -99,9 +98,8 @@ from volve.uptime import (
     build_calendar_uptime_dataset,
 )
 
-ALL_STEPS = ("audit", "cv", "train", "eval", "calibrate", "step7a", "step7b")
-PHASE2_EXTRA_STEPS = ("cqr_oof", "phase2_cv", "phase2_train", "step6c", "portfolio_mc")
-PHASE3A_EXTRA_STEPS = ("physics", "phase3_cv", "phase3_train", "handoff")
+ALL_STEPS = ("audit", "physics", "cv", "train", "eval", "calibrate", "calendar_oil", "portfolio_mc", "importance", "horizons")
+EXTRA_STEPS = ("cv_baseline", "cqr_oof", "report")
 
 
 def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> None:
@@ -177,10 +175,10 @@ def _ensure_h90_routing_from_pre_cutoff_cv(
     cfg: PipelineConfig,
     saved_sel: Optional[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
-    """Auto-promote H=90 routing strictly from pre-cutoff `phase3_cv_h90.csv` if not yet recorded."""
+    """Auto-promote H=90 routing strictly from pre-cutoff `cv_ablation_h90.csv` if not yet recorded."""
     if cfg.model.h90_feature_set is not None:
         return saved_sel
-    h90_path = cfg.paths.tables_dir / "phase3_cv_h90.csv"
+    h90_path = cfg.paths.tables_dir / "cv_ablation_h90.csv"
     if not h90_path.exists():
         return saved_sel
     h90_df = pd.read_csv(h90_path)
@@ -257,229 +255,6 @@ def _split_masks(dataset: HorizonDataset, cfg: PipelineConfig):
     return tr_mask, va_mask, te_mask, tr_gbr_mask
 
 
-def _train_production(
-    dataset: HorizonDataset,
-    prod_all: pd.DataFrame,
-    cfg: PipelineConfig,
-    device,
-) -> Dict[str, Any]:
-    tr_mask, va_mask, te_mask, tr_gbr_mask = _split_masks(dataset, cfg)
-    scaler = PreCutoffScaler().fit(
-        dataset,
-        fit_mask=tr_mask,
-        regime_mask=tr_gbr_mask,
-        cutoff_date=cfg.splits.test_cutoff,
-        shutin_threshold=cfg.features.regime_shutin_threshold,
-    )
-    scaler.save(cfg.paths.models_dir / "scalers_h30.pkl")
-    X_seq, static_all, w_all, regimes = scaler.transform(dataset)
-    Y_all = make_targets(
-        dataset.meta,
-        target_mode=cfg.features.target_mode,
-        wc_target_mode=cfg.features.wc_target_mode,
-    )
-
-    print(
-        f"\n[Train] feature_set={cfg.features.feature_set} | target_mode={cfg.features.target_mode} | "
-        f"model_family={cfg.model.model_family} | device={device} | amp={cfg.model.use_amp}"
-    )
-    print(
-        f"  Samples | Train (<{cfg.splits.val_start}): {int(tr_mask.sum())} | "
-        f"Val ({cfg.splits.val_start}..<{cfg.splits.test_cutoff}): {int(va_mask.sum())} | "
-        f"Blind Test (>={cfg.splits.test_cutoff}): {int(te_mask.sum())}"
-    )
-    print(f"  Pre-cutoff regimes: {scaler.well_regime}")
-
-    op_rows = []
-    gru_models = []
-    gru_va_preds = []
-    for sd in cfg.model.ensemble_seeds:
-        m = QuantileMultiWellGRU(
-            X_seq.shape[2],
-            static_all.shape[1],
-            hidden=cfg.model.hidden_size,
-            num_layers=cfg.model.num_layers,
-            n_q=len(cfg.model.quantiles),
-            gru_dropout=cfg.model.gru_dropout,
-            head_dropout=cfg.model.head_dropout,
-        )
-        m, info = train_torch_model(
-            m,
-            X_seq[tr_mask],
-            static_all[tr_mask],
-            Y_all[tr_mask],
-            w_all[tr_mask],
-            X_seq[va_mask],
-            static_all[va_mask],
-            Y_all[va_mask],
-            cfg.model,
-            device=device,
-            is_quantile=True,
-            seed=sd,
-        )
-        ckpt_path = cfg.paths.models_dir / f"gru_h30_seed{sd}.pt"
-        save_torch_checkpoint(m, ckpt_path, metadata=info | {"target_mode": cfg.features.target_mode, "feature_set": cfg.features.feature_set})
-        p_va, _ = predict_torch_model(m, X_seq[va_mask], static_all[va_mask], device)
-        _, inf_ms = predict_torch_model(m, X_seq[te_mask], static_all[te_mask], device)
-        gru_va_preds.append(p_va)
-        gru_models.append(m)
-        op_rows.append(
-            {
-                "Model": f"QuantileGRU (seed {sd})",
-                "Params": info["n_params"],
-                "Best Epoch": info["best_epoch"],
-                "Val Pinball": info["best_val_loss"],
-                "Train Sec": info["train_sec"],
-                "Test Inf (ms)": inf_ms,
-                "AMP": info["amp"],
-            }
-        )
-        print(
-            f"  GRU seed {sd} | best_ep={info['best_epoch']:2d} | val_pinball={info['best_val_loss']:.4f} "
-            f"| train={info['train_sec']:.2f}s | inf={inf_ms:.2f}ms"
-        )
-
-    # Optional TCN ensemble if selected by CV
-    tcn_models = []
-    tcn_va_preds = []
-    if cfg.model.blend_tcn_weight > 0.0:
-        for sd in cfg.model.ensemble_seeds:
-            mt = QuantileMultiWellTCN(
-                X_seq.shape[2],
-                static_all.shape[1],
-                hidden=48,
-                dilations=(1, 2, 4),
-                n_q=len(cfg.model.quantiles),
-                dropout=0.2,
-                head_dropout=0.15,
-            )
-            mt, info_t = train_torch_model(
-                mt,
-                X_seq[tr_mask],
-                static_all[tr_mask],
-                Y_all[tr_mask],
-                w_all[tr_mask],
-                X_seq[va_mask],
-                static_all[va_mask],
-                Y_all[va_mask],
-                cfg.model,
-                device=device,
-                is_quantile=True,
-                seed=sd,
-            )
-            save_torch_checkpoint(
-                mt,
-                cfg.paths.models_dir / f"tcn_h30_seed{sd}.pt",
-                metadata=info_t | {"target_mode": cfg.features.target_mode, "feature_set": cfg.features.feature_set},
-            )
-            pt_va, _ = predict_torch_model(mt, X_seq[va_mask], static_all[va_mask], device)
-            _, t_inf_ms = predict_torch_model(mt, X_seq[te_mask], static_all[te_mask], device)
-            tcn_va_preds.append(pt_va)
-            tcn_models.append(mt)
-            op_rows.append(
-                {
-                    "Model": f"QuantileTCN (seed {sd})",
-                    "Params": info_t["n_params"],
-                    "Best Epoch": info_t["best_epoch"],
-                    "Val Pinball": info_t["best_val_loss"],
-                    "Train Sec": info_t["train_sec"],
-                    "Test Inf (ms)": t_inf_ms,
-                    "AMP": info_t["amp"],
-                }
-            )
-            print(
-                f"  TCN seed {sd} | best_ep={info_t['best_epoch']:2d} | val_pinball={info_t['best_val_loss']:.4f} "
-                f"| train={info_t['train_sec']:.2f}s"
-            )
-
-    # Strictly OOF GBR on tr_mask -> va_mask (Guardrail 1: ONLY OOF pre-cutoff residuals for val warmup!)
-    gbr_oof = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=42)
-    gbr_oof.fit(dataset.X_tab.loc[tr_mask], Y_all[tr_mask], sample_weight=w_all[tr_mask])
-    gbr_va_pred = gbr_oof.predict(dataset.X_tab.loc[va_mask])
-
-    # Production Pooled Quantile HistGBR trained on all pre-cutoff (< 2015-06-01)
-    gbr_prod = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=42)
-    gbr_prod.fit(dataset.X_tab.loc[tr_gbr_mask], Y_all[tr_gbr_mask], sample_weight=w_all[tr_gbr_mask])
-    gbr_prod.save(cfg.paths.models_dir / "gbr_h30.pkl")
-    _, gbr_inf_ms = gbr_prod.predict_timed(dataset.X_tab.loc[te_mask])
-    op_rows.append(
-        {
-            "Model": "PooledQuantileHistGBR (6 trees)",
-            "Params": 0,
-            "Best Epoch": 200,
-            "Val Pinball": np.nan,
-            "Train Sec": gbr_prod.train_sec,
-            "Test Inf (ms)": gbr_inf_ms,
-            "AMP": False,
-        }
-    )
-
-    # Peak-anchored Arps baseline trained strictly on < 2015-06-01
-    arps = PeakAnchoredArpsBaseline().fit(prod_all, cutoff_date=cfg.splits.test_cutoff)
-    pd.to_pickle(arps, cfg.paths.models_dir / "arps_baseline.pkl")
-
-    # Build strictly out-of-sample pre-cutoff validation predictions for causal_val_warmup (Guardrail 1)
-    gru_va_ens = np.sort(np.mean(gru_va_preds, axis=0), axis=-1)
-    if cfg.model.blend_tcn_weight > 0.0 and tcn_va_preds:
-        tcn_va_ens = np.sort(np.mean(tcn_va_preds, axis=0), axis=-1)
-        va_final_q = blend_quantile_predictions(
-            [gru_va_ens, tcn_va_ens, gbr_va_pred],
-            [cfg.model.blend_gru_weight, cfg.model.blend_tcn_weight, cfg.model.blend_gbr_weight],
-        )
-    elif cfg.model.blend_gbr_weight > 0.0:
-        va_final_q = blend_quantile_predictions(
-            [gru_va_ens, gbr_va_pred],
-            [cfg.model.blend_gru_weight, cfg.model.blend_gbr_weight],
-        )
-    else:
-        va_final_q = gru_va_ens
-
-    meta_va = dataset.meta.loc[va_mask].reset_index(drop=True)
-    reg_va = regimes.loc[va_mask].reset_index(drop=True)
-    val_oof_df = _preds_to_df(
-        meta_va,
-        reg_va,
-        va_final_q,
-        target_mode=cfg.features.target_mode,
-        wc_target_mode=cfg.features.wc_target_mode,
-    )
-    assert val_oof_df["target_date"].max() < pd.Timestamp(cfg.splits.test_cutoff)
-    val_oof_df.to_csv(cfg.paths.models_dir / "val_oof_predictions.csv", index=False)
-
-    op_df = pd.DataFrame(op_rows)
-    op_df.to_csv(cfg.paths.tables_dir / "operational_metrics.csv", index=False)
-
-    manifest = {
-        "feature_set": cfg.features.feature_set,
-        "target_mode": cfg.features.target_mode,
-        "wc_target_mode": cfg.features.wc_target_mode,
-        "model_family": cfg.model.model_family,
-        "blend_weights": {
-            "gru": cfg.model.blend_gru_weight,
-            "tcn": cfg.model.blend_tcn_weight,
-            "gbr": cfg.model.blend_gbr_weight,
-        },
-        "ensemble_seeds": list(cfg.model.ensemble_seeds),
-        "n_seq_feats": int(X_seq.shape[2]),
-        "n_static_feats": int(static_all.shape[1]),
-        "gru_params": count_parameters(gru_models[0]),
-        "test_cutoff": cfg.splits.test_cutoff,
-        "device": str(device),
-        "amp": bool(cfg.model.use_amp),
-    }
-    with open(cfg.paths.models_dir / "manifest.json", "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh, indent=2)
-
-    return {
-        "scaler": scaler,
-        "gru_models": gru_models,
-        "tcn_models": tcn_models,
-        "gbr_model": gbr_prod,
-        "arps_model": arps,
-        "val_oof_df": val_oof_df,
-    }
-
-
 def _train_or_resume_torch(
     ckpt_path: Path,
     model_builder,
@@ -549,7 +324,7 @@ def _export_pre_cutoff_physics(
     return crmp_pre, koval_pre, crmp_df, koval_df
 
 
-def _train_production_phase2(
+def _train_production(
     dataset: HorizonDataset,
     prod_all: pd.DataFrame,
     field_wi_df: pd.DataFrame,
@@ -563,7 +338,7 @@ def _train_production_phase2(
     crmp_model_train: Optional[CRMPModel] = None,
     koval_model_train: Optional[KovalFractionalFlowModel] = None,
 ) -> Dict[str, Any]:
-    """Train Phase 2 / 3A production ensemble (joint, decoupled, or asymmetric physics), GBR, DCA & uptime."""
+    """Train production ensemble (joint, decoupled, or asymmetric physics), GBR, DCA & uptime."""
     import sklearn
 
     tr_mask, va_mask, te_mask, tr_gbr_mask = _split_masks(dataset, cfg)
@@ -814,7 +589,7 @@ def _train_production_phase2(
         sync_artifact(ct_path, cfg.paths.models_dir, sync_dir)
         sync_artifact(kt_path, cfg.paths.models_dir, sync_dir)
 
-    # Workstream 2B: Stage-1 Uptime Hurdle model trained strictly < test_cutoff
+    # Stage-1 Uptime Hurdle model trained strictly < test_cutoff
     uptime_ds = build_calendar_uptime_dataset(
         prod_all,
         field_wi_df,
@@ -989,7 +764,7 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
         try:
             uptime_bundle = joblib.load(up_path)
         except Exception as exc:
-            print(f"  [warn] Could not unpickle {up_path.name} ({exc}); will use cached Step 6C CSV if available.")
+            print(f"  [warn] Could not unpickle {up_path.name} ({exc}); will use cached calendar-oil CSV if available.")
     val_oof_path = cfg.paths.models_dir / "val_oof_predictions.csv"
     val_oof_df = pd.read_csv(val_oof_path, parse_dates=["target_date", "lag_date"]) if val_oof_path.exists() else None
     cv_oof_path = cfg.paths.models_dir / "cv_oof_predictions.csv"
@@ -1026,7 +801,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--steps",
         nargs="+",
         default=["all"],
-        choices=["all", *ALL_STEPS, *PHASE2_EXTRA_STEPS, *PHASE3A_EXTRA_STEPS],
+        choices=["all", *ALL_STEPS, *EXTRA_STEPS],
         help="Pipeline stages to execute (default: all).",
     )
     parser.add_argument(
@@ -1046,7 +821,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Reuse matching atomic checkpoints during phase2_cv, phase2_train, and step7b.",
+        help="Reuse matching atomic checkpoints during cv, train, and horizons.",
     )
     parser.add_argument("--sync-dir", default=None, help="Optional directory to mirror checkpoints atomically (e.g. Drive).")
     parser.add_argument("--output-dir", default=None, help="Optional override for outputs/ directory.")
@@ -1056,12 +831,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         nargs="+",
         type=int,
         default=None,
-        help="Optional override list of horizons for step7b (e.g. --horizons 90).",
+        help="Optional override list of horizons for the horizons step (e.g. --horizons 90).",
     )
     parser.add_argument(
         "--merge-existing",
         action="store_true",
-        help="Merge targeted step7b --horizons output into existing step7b_horizons.csv.",
+        help="Merge targeted --horizons output into existing horizon_benchmark.csv.",
     )
     parser.add_argument(
         "--crmp-refine-tau",
@@ -1181,7 +956,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     # Pre-cutoff CV selection (strictly < 2015-06-01)
     saved_sel: Optional[Dict[str, Any]] = None
-    if "phase3_cv" in requested and not args.skip_train:
+    if "cv" in requested and not args.skip_train:
         base_sel = _load_saved_selection(cfg)
         if base_sel is not None:
             _apply_selected_config(cfg, base_sel)
@@ -1192,28 +967,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             cfg.model.blend_tcn_weight = 0.25
             cfg.model.blend_gbr_weight = 0.25
         _apply_cli_physics_overrides(cfg, args)
-        p3_res = run_phase3_cv(
+        cv_res = run_ablation_cv(
             prod_all, field_wi_df, inj_df, cfg, smoke=args.smoke, resume=args.resume, sync_dir=sync_dir
         )
-        saved_sel = p3_res["selected"]
+        saved_sel = cv_res["selected"]
         _apply_selected_config(cfg, saved_sel)
         _apply_cli_physics_overrides(cfg, args)
-    elif "phase2_cv" in requested and not args.skip_train:
-        base_sel = _load_saved_selection(cfg)
-        if base_sel is not None:
-            _apply_selected_config(cfg, base_sel)
-        elif args.smoke:
-            cfg.features.target_mode = "median_log1p"
-            cfg.model.model_family = "blend_all"
-            cfg.model.blend_gru_weight = 0.5
-            cfg.model.blend_tcn_weight = 0.25
-            cfg.model.blend_gbr_weight = 0.25
-        _apply_cli_physics_overrides(cfg, args)
-        p2_res = run_phase2_cv(prod_all, field_wi_df, cfg, smoke=args.smoke, resume=args.resume, sync_dir=sync_dir)
-        saved_sel = p2_res["selected"]
-        _apply_selected_config(cfg, saved_sel)
-        _apply_cli_physics_overrides(cfg, args)
-    elif "cv" in requested and not args.skip_train:
+    elif "cv_baseline" in requested and not args.skip_train:
         saved_sel = run_pre_cutoff_cv(prod_all, field_wi_df, cfg)
         _apply_selected_config(cfg, saved_sel)
         _apply_cli_physics_overrides(cfg, args)
@@ -1236,18 +996,18 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     need_main = any(
         s in requested
-        for s in ("train", "phase2_train", "phase3_train", "eval", "calibrate", "step6c", "portfolio_mc", "step7a", "step7b", "cqr_oof", "handoff")
+        for s in ("train", "eval", "calibrate", "calendar_oil", "portfolio_mc", "importance", "horizons", "cqr_oof", "report")
     )
     if not need_main:
         print(f"\nDone in {time.perf_counter() - t_total:.1f}s.")
         return
 
-    will_train = any(s in requested for s in ("train", "phase2_train", "phase3_train")) and not args.skip_train
-    need_dataset = will_train or any(s in requested for s in ("eval", "step7a", "step7b", "cqr_oof"))
-    # Allow cached post-processing (`step6c`, `portfolio_mc`, `handoff` with `--skip-train`) without loading sklearn pickles
-    only_cached_post = args.skip_train and all(s in ("step6c", "portfolio_mc", "handoff") for s in requested)
+    will_train = ("train" in requested) and not args.skip_train
+    need_dataset = will_train or any(s in requested for s in ("eval", "importance", "horizons", "cqr_oof"))
+    # Allow cached post-processing (`calendar_oil`, `portfolio_mc`, `report` with `--skip-train`) without loading sklearn pickles
+    only_cached_post = args.skip_train and all(s in ("calendar_oil", "portfolio_mc", "report") for s in requested)
     need_artifacts = any(
-        s in requested for s in ("train", "phase2_train", "phase3_train", "eval", "calibrate", "step6c", "portfolio_mc", "step7a", "cqr_oof")
+        s in requested for s in ("train", "eval", "calibrate", "calendar_oil", "portfolio_mc", "importance", "cqr_oof")
     )
     artifacts: Optional[Dict[str, Any]] = None
     if need_artifacts and not will_train and not only_cached_post:
@@ -1287,19 +1047,16 @@ def main(argv: Optional[List[str]] = None) -> None:
     else:
         tr_mask = va_mask = te_mask = tr_gbr_mask = None
 
-    if ("phase2_train" in requested or "phase3_train" in requested) and not args.skip_train:
+    if "train" in requested and not args.skip_train:
         assert dataset is not None
         up_ml_mode = str(saved_sel.get("uptime_ml_model", "hurdle_cls_cond")) if saved_sel else "hurdle_cls_cond"
         up_nai_mode = str(saved_sel.get("uptime_naive_model", "naive_trailing_30d")) if saved_sel else "naive_trailing_30d"
-        artifacts = _train_production_phase2(
+        artifacts = _train_production(
             dataset, prod_all, field_wi_df, cfg, device,
             resume=args.resume, sync_dir=sync_dir,
             uptime_ml_mode=up_ml_mode, uptime_naive_mode=up_nai_mode,
             inj_df=inj_df, crmp_model_train=crmp_train, koval_model_train=koval_train,
         )
-    elif "train" in requested and not args.skip_train:
-        assert dataset is not None
-        artifacts = _train_production(dataset, prod_all, cfg, device)
 
     if "cqr_oof" in requested:
         val_oof_ref = artifacts["val_oof_df"] if artifacts is not None else None
@@ -1449,22 +1206,22 @@ def main(argv: Optional[List[str]] = None) -> None:
             "WC Q-HistGBR (pts)": "wc_gbr_p50",
             "WC Q-GRU (pts)": "wc_gru_p50",
         }
-        sb5 = build_step5_scoreboard(
+        sb_test = build_test_scoreboard(
             pred_df,
             all_seed_oil_p50=seed_oil_p50,
             extra_oil_cols=extra_oil,
             extra_wc_cols=extra_wc,
         )
-        pred_df.to_csv(cfg.paths.tables_dir / "step5_predictions.csv", index=False)
-        sb5.to_csv(cfg.paths.tables_dir / "step5_scoreboard.csv", index=False)
+        pred_df.to_csv(cfg.paths.tables_dir / "test_predictions.csv", index=False)
+        sb_test.to_csv(cfg.paths.tables_dir / "test_scoreboard.csv", index=False)
 
-        print(f"\n=== Step 5 Scoreboard — Blind Test >= {cfg.splits.test_cutoff} ({len(pred_df)} well-days) ===")
-        print(sb5.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
+        print(f"\n=== Test Scoreboard >= {cfg.splits.test_cutoff} ({len(pred_df)} well-days) ===")
+        print(sb_test.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
 
     cal_df: Optional[pd.DataFrame] = None
     if "calibrate" in requested:
         if pred_df is None:
-            pred_path = cfg.paths.tables_dir / "step5_predictions.csv"
+            pred_path = cfg.paths.tables_dir / "test_predictions.csv"
             pred_df = pd.read_csv(pred_path, parse_dates=["target_date", "lag_date"])
         warmup_df = artifacts["val_oof_df"] if (artifacts is not None and cfg.calibration.causal_val_warmup) else None
         cal_df = apply_causal_cqr_aci(
@@ -1483,7 +1240,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         assert (cal_df["wc_P90_cal"] <= cal_df["wc_P50_mid"] + 1e-6).all()
         assert (cal_df["wc_P50_mid"] <= cal_df["wc_P10_cal"] + 1e-6).all()
 
-        sb6 = build_step6_scoreboard(cal_df)
+        sb_cal = build_calibration_scoreboard(cal_df)
         cum_df = compute_cumulative_oil(cal_df, sm3_to_bbl=cfg.calibration.sm3_to_bbl)
         boot_df = compute_bootstrap_summary(cal_df, n_boot=50 if args.smoke else 500)
         cqr_cmp_df = compare_cqr_modes(
@@ -1493,36 +1250,36 @@ def main(argv: Optional[List[str]] = None) -> None:
             split_label=f"Blind Test (>= {cfg.splits.test_cutoff})",
         )
 
-        cal_df.to_csv(cfg.paths.tables_dir / "step6_predictions.csv", index=False)
-        sb6.to_csv(cfg.paths.tables_dir / "step6_scoreboard.csv", index=False)
-        cum_df.to_csv(cfg.paths.tables_dir / "step6_cumulative.csv", index=False)
+        cal_df.to_csv(cfg.paths.tables_dir / "calibrated_predictions.csv", index=False)
+        sb_cal.to_csv(cfg.paths.tables_dir / "calibration_scoreboard.csv", index=False)
+        cum_df.to_csv(cfg.paths.tables_dir / "cumulative_active_oil.csv", index=False)
         boot_df.to_csv(cfg.paths.tables_dir / "bootstrap_cis.csv", index=False)
         cqr_cmp_df.to_csv(cfg.paths.tables_dir / "cqr_blind_comparison.csv", index=False)
-        plot_step6_calibrated(cal_df, sb6, cfg.paths.figures_dir / "step6_cqr_calibrated.png", show=args.show)
+        plot_cqr_intervals(cal_df, sb_cal, cfg.paths.figures_dir / "cqr_intervals.png", show=args.show)
         if {"15/9-F-12", "15/9-F-1 C"}.issubset(set(cal_df["well"].astype(str).unique())):
-            plot_step6_highlight(
+            plot_cqr_highlight(
                 cal_df,
-                sb6,
-                cfg.paths.figures_dir / "step6_cqr_highlight.png",
+                sb_cal,
+                cfg.paths.figures_dir / "cqr_highlight.png",
                 show=args.show,
             )
 
         print(
-            f"\n=== Step 6A — Causal CQR + ACI (gamma={cfg.calibration.aci_gamma}, min_hist={cfg.calibration.min_hist}, "
+            f"\n=== Causal CQR + ACI Calibration (gamma={cfg.calibration.aci_gamma}, min_hist={cfg.calibration.min_hist}, "
             f"max_hist={cfg.calibration.max_hist}, val_warmup={cfg.calibration.causal_val_warmup}, "
             f"asymmetric={cfg.calibration.asymmetric}) ==="
         )
-        print(sb6.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
-        print("\n=== Step 6A Diagnostic — Blind-Test Symmetric vs. Asymmetric Comparison (Post-Hoc Only) ===")
+        print(sb_cal.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
+        print("\n=== Diagnostic — Test-Split Symmetric vs. Asymmetric Comparison (Post-Hoc Only) ===")
         print(cqr_cmp_df.to_string(index=False, float_format=lambda x: f"{x:.3f}" if x < 5 else f"{x:.1f}"))
-        print("\n=== Step 6B — Active-Day 24h-Eq Cumulative Oil ===")
+        print("\n=== Active-Day 24h-Eq Cumulative Oil ===")
         print(cum_df.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
         print(f"\n=== Weekly Block-Bootstrap 95% CIs (n={50 if args.smoke else 500}) ===")
         print(boot_df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
 
-        # Workstream 2B — Step 6C: 2-Stage Calendar-Day Booked Oil & Error Decomposition
-    def _run_step6c() -> None:
-        cal_preds_path = cfg.paths.tables_dir / "step6c_calendar_predictions.csv"
+    # 2-Stage Calendar-Day Booked Oil & Error Decomposition
+    def _run_calendar_oil() -> None:
+        cal_preds_path = cfg.paths.tables_dir / "calendar_oil_predictions.csv"
         sel_mode = str((saved_sel or {}).get("uptime_model_selected", "naive_trailing_60d"))
         ml_mode = str((saved_sel or {}).get("uptime_ml_model", "hurdle_cls_cond"))
         naive_mode = str((saved_sel or {}).get("uptime_naive_model", "naive_trailing_60d"))
@@ -1546,11 +1303,11 @@ def main(argv: Optional[List[str]] = None) -> None:
                     merged_6c["selected_uptime_hat"] = merged_6c["trailing_uptime_30d"]
                 else:
                     merged_6c["selected_uptime_hat"] = merged_6c["naive_uptime_hat"]
-                print(f"\n  [Step 6C] Reused cached calendar predictions ({len(merged_6c)} rows) from {cal_preds_path.name} (no model artifacts loaded)")
+                print(f"\n  [calendar_oil] Reused cached calendar predictions ({len(merged_6c)} rows) from {cal_preds_path.name} (no model artifacts loaded)")
 
         if merged_6c is None:
             if artifacts is None:
-                raise RuntimeError("Step 6C requires either cached step6c_calendar_predictions.csv or loaded model artifacts.")
+                raise RuntimeError("calendar_oil requires either cached calendar_oil_predictions.csv or loaded model artifacts.")
             uptime_ds = build_calendar_uptime_dataset(
                 prod_all,
                 field_wi_df,
@@ -1649,15 +1406,15 @@ def main(argv: Optional[List[str]] = None) -> None:
             selected_uptime_label=sel_mode,
             ml_uptime_label=ml_mode,
         )
-        booked_df.to_csv(cfg.paths.tables_dir / "step6c_booked_calendar_oil.csv", index=False)
+        booked_df.to_csv(cfg.paths.tables_dir / "calendar_oil_summary.csv", index=False)
         merged_6c.to_csv(cal_preds_path, index=False)
-        plot_step6c_booked_calendar_oil(
+        plot_calendar_oil(
             booked_df,
-            cfg.paths.figures_dir / "step6c_booked_calendar_oil.png",
+            cfg.paths.figures_dir / "calendar_oil.png",
             show=args.show,
         )
         print(
-            f"\n=== Step 6C — 2-Stage Calendar-Day Booked Oil "
+            f"\n=== 2-Stage Calendar-Day Booked Oil "
             f"(Stage-2={stage2_label} | CV-Selected={sel_mode} vs ML Challenger={ml_mode}) ==="
         )
         print(
@@ -1688,7 +1445,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             oof_src = pd.read_csv(p_va, parse_dates=["target_date", "lag_date"])
             oof_label = "val_oof_predictions.csv"
         else:
-            raise FileNotFoundError("No pre-cutoff OOF predictions found for portfolio_mc (run phase3_cv or train first).")
+            raise FileNotFoundError("No pre-cutoff OOF predictions found for portfolio_mc (run cv or train first).")
 
         tc_ts = pd.Timestamp(cfg.splits.test_cutoff)
         assert pd.to_datetime(oof_src["target_date"]).max() < tc_ts, "Post-cutoff leakage in portfolio_mc OOF source!"
@@ -1716,26 +1473,26 @@ def main(argv: Optional[List[str]] = None) -> None:
             block_days=cfg.calibration.mc_block_days,
             alpha=cfg.calibration.alpha,
         )
-        oof_val_df.to_csv(cfg.paths.tables_dir / "step6_portfolio_mc_oof_validation.csv", index=False)
+        oof_val_df.to_csv(cfg.paths.tables_dir / "portfolio_mc_oof_validation.csv", index=False)
         return oof_src, oof_label, oof_val_df
 
     cached_oof_bundle = None
-    if ("phase3_train" in requested or "calibrate" in requested) and artifacts is not None:
-        _run_step6c()
-    elif "step6c" in requested:
-        _run_step6c()
+    if ("train" in requested or "calibrate" in requested) and artifacts is not None:
+        _run_calendar_oil()
+    elif "calendar_oil" in requested:
+        _run_calendar_oil()
 
-    if "phase3_train" in requested and (
+    if "train" in requested and (
         (artifacts is not None and (artifacts.get("cv_oof_df") is not None or artifacts.get("val_oof_df") is not None))
         or (cfg.paths.models_dir / "cv_oof_predictions.csv").exists()
         or (cfg.paths.models_dir / "val_oof_predictions.csv").exists()
     ):
         cached_oof_bundle = _refresh_portfolio_mc_oof_validation()
-        print(f"  [phase3_train] Refreshed step6_portfolio_mc_oof_validation.csv from {cached_oof_bundle[1]}")
+        print(f"  [train] Refreshed portfolio_mc_oof_validation.csv from {cached_oof_bundle[1]}")
 
     if "portfolio_mc" in requested:
         if cal_df is None:
-            cal_path = cfg.paths.tables_dir / "step6_predictions.csv"
+            cal_path = cfg.paths.tables_dir / "calibrated_predictions.csv"
             cal_df = pd.read_csv(cal_path, parse_dates=["target_date", "lag_date"])
         if cached_oof_bundle is None:
             cached_oof_bundle = _refresh_portfolio_mc_oof_validation()
@@ -1785,7 +1542,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             block_days=cfg.calibration.mc_block_days,
             alpha=cfg.calibration.alpha,
         )
-        blind_roll_df.to_csv(cfg.paths.tables_dir / "step6_portfolio_mc_blind_rolling.csv", index=False)
+        blind_roll_df.to_csv(cfg.paths.tables_dir / "portfolio_mc_test_rolling.csv", index=False)
 
         mc_df, sim_bundle = simulate_correlated_cumulative_oil(
             cal_df,
@@ -1797,22 +1554,22 @@ def main(argv: Optional[List[str]] = None) -> None:
             sm3_to_bbl=cfg.calibration.sm3_to_bbl,
             corr_model=cm_oof,
         )
-        mc_df.to_csv(cfg.paths.tables_dir / "step6_portfolio_mc.csv", index=False)
-        plot_step6_portfolio_cumulative_mc(
+        mc_df.to_csv(cfg.paths.tables_dir / "portfolio_mc.csv", index=False)
+        plot_cumulative_mc(
             sim_bundle,
             oof_val_df,
-            cfg.paths.figures_dir / "step6_portfolio_cumulative_mc.png",
+            cfg.paths.figures_dir / "cumulative_mc.png",
             show=args.show,
             blind_val_df=blind_roll_df,
         )
 
-        print(f"\n=== Workstream 2C — Pre-Cutoff OOF Portfolio MC Calibration ({oof_label}, pooled_gamma={cm_oof.pooled_gamma:.3f}) ===")
+        print(f"\n=== Pre-Cutoff OOF Portfolio MC Calibration ({oof_label}, pooled_gamma={cm_oof.pooled_gamma:.3f}) ===")
         if len(oof_val_df) > 0:
             print(oof_val_df.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
-        print("\n=== Workstream 2C — Blind-Test Rolling 30d/90d Portfolio MC Calibration ===")
+        print("\n=== Test-Split Rolling 30d/90d Portfolio MC Calibration ===")
         if len(blind_roll_df) > 0:
             print(blind_roll_df.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
-        print(f"\n=== Workstream 2C — Correlated Portfolio Cumulative Oil (method={chosen_method}, n_sims={cfg.calibration.mc_n_sims}) ===")
+        print(f"\n=== Correlated Portfolio Cumulative Oil (method={chosen_method}, n_sims={cfg.calibration.mc_n_sims}) ===")
         print(
             mc_df[
                 [
@@ -1823,7 +1580,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             ].to_string(index=False, float_format=lambda x: f"{x:.2f}" if abs(x) < 2 else f"{x:.1f}")
         )
 
-    if "step7a" in requested and artifacts is not None:
+    if "importance" in requested and artifacts is not None:
         blend_weights = (
             cfg.model.blend_gru_weight,
             cfg.model.blend_tcn_weight,
@@ -1856,10 +1613,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
             wc_target_mode=cfg.features.wc_target_mode,
         )
-        perm_blend_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "step7a_importance.csv", index=False)
-        plot_step7a_importance(
+        perm_blend_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "permutation_importance.csv", index=False)
+        plot_permutation_importance(
             perm_blend_df,
-            cfg.paths.figures_dir / "step7a_permutation_importance.png",
+            cfg.paths.figures_dir / "permutation_importance.png",
             show=args.show,
             model_label="Final 3-Way Blend P50",
         )
@@ -1881,21 +1638,21 @@ def main(argv: Optional[List[str]] = None) -> None:
             custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
             wc_target_mode=cfg.features.wc_target_mode,
         )
-        perm_gru_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "step7a_importance_gru.csv", index=False)
-        print("\n=== Step 7A — Within-Well Grouped Permutation Importance (Final 3-Way Blend P50) ===")
+        perm_gru_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "permutation_importance_gru.csv", index=False)
+        print("\n=== Within-Well Grouped Permutation Importance (Final 3-Way Blend P50) ===")
         print(
             perm_blend_df[["Feature Group", "Delta Oil Err (%)", "Oil Std (%)", "Delta WC Err (pts)", "WC Std (pts)"]].to_string(
                 index=False, float_format=lambda x: f"{x:+.2f}"
             )
         )
-        print("\n=== Step 7A Companion — GRU Only ===")
+        print("\n=== Permutation Importance Companion — GRU Only ===")
         print(
             perm_gru_df[["Feature Group", "Delta Oil Err (%)", "Oil Std (%)", "Delta WC Err (pts)", "WC Std (pts)"]].to_string(
                 index=False, float_format=lambda x: f"{x:+.2f}"
             )
         )
 
-    if "step7b" in requested:
+    if "horizons" in requested:
         if artifacts is not None:
             well_regime_ref = artifacts["scaler"].well_regime
         else:
@@ -1917,24 +1674,25 @@ def main(argv: Optional[List[str]] = None) -> None:
             inj_df=inj_df,
             horizons_override=args.horizons,
         )
-        hor_path = cfg.paths.tables_dir / "step7b_horizons.csv"
+        hor_path = cfg.paths.tables_dir / "horizon_benchmark.csv"
         if args.merge_existing and hor_path.exists():
             existing_hor = pd.read_csv(hor_path)
-            hor_df = merge_step7b_horizons_df(existing_hor, hor_df, cfg)
-            print(f"  [step7b] Merged horizons {args.horizons or list(cfg.model.horizons)} into {hor_path.name}")
+            hor_df = merge_horizon_benchmark_df(existing_hor, hor_df, cfg)
+            print(f"  [horizons] Merged horizons {args.horizons or list(cfg.model.horizons)} into {hor_path.name}")
         hor_df.to_csv(hor_path, index=False)
-        plot_step7b_horizons(hor_df, cfg.paths.figures_dir / "step7b_horizon_decay.png", show=args.show)
-        print("\n=== Step 7B — Multi-Horizon Forecast Decay (7d / 30d / 90d) ===")
+        plot_horizon_decay(hor_df, cfg.paths.figures_dir / "horizon_decay.png", show=args.show)
+        print("\n=== Multi-Horizon Forecast Decay (7d / 30d / 90d) ===")
         print(hor_df.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
 
-    if "handoff" in requested:
-        handoff_out = (
-            cfg.paths.tables_dir.parent / "PHASE3A_HANDOFF.md"
+    if "report" in requested:
+        report_out = (
+            cfg.paths.tables_dir.parent / "summary_report.md"
             if (args.output_dir or args.smoke)
-            else cfg.paths.root / "PHASE3A_HANDOFF.md"
+            else cfg.paths.root / "outputs" / "summary_report.md"
         )
-        generate_phase3a_handoff_report(cfg, handoff_out)
-        print(f"\nGenerated handoff report -> {handoff_out}")
+        report_out.parent.mkdir(parents=True, exist_ok=True)
+        generate_summary_report(cfg, report_out)
+        print(f"\nGenerated summary report -> {report_out}")
 
     print(f"\nPipeline completed in {time.perf_counter() - t_total:.1f}s.")
 

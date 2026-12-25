@@ -1,6 +1,6 @@
 # Detailed Results and Benchmark Reference
 
-This document contains the per-well tables, cross-validation logs, metric definitions, and diagnostics behind [README.md](../README.md). All Volve results reflect the v0.6.0 run (standard well features at 7 and 30 days, physics-assisted features at 90 days), and all Norne results reflect the CSV scoreboards in `outputs/phase3b_norne/`.
+This document contains the per-well tables, cross-validation logs, metric definitions, and diagnostics behind [README.md](../README.md). All Volve results reflect the v0.7.0 run (standard well features at 7 and 30 days, physics-assisted features at 90 days), and all Norne results reflect the CSV scoreboards in `outputs/norne/`.
 
 ---
 
@@ -19,7 +19,7 @@ This document contains the per-well tables, cross-validation logs, metric defini
 
 ---
 
-## 2. Volve Headline Summary (`v0.6.0`)
+## 2. Volve Headline Summary (`v0.7.0`)
 
 Test split: `>= 2015-06-01` (`1,724` producing well-days, `2,226` calendar well-days), 30-day horizon.
 
@@ -35,7 +35,7 @@ Test split: `>= 2015-06-01` (`1,724` producing well-days, `2,226` calendar well-
 | Correlated Monte Carlo P90–P10 (`kSm³`) | — | 699.5 – 849.1 (P50 `764.8`, drift +0.15%, 5/5 in band, -69.3% width) | — |
 | Calendar-day oil (`2,226` calendar well-days, actual `727.4 kSm³`) | +12.03% (mean abs. 14.01%) | +8.39% (`788.4 kSm³`, mean abs. 12.93%) | — |
 
-An earlier `v0.4.0` ablation (`17.40%` oil / `3.25 pts` water cut) used a feature-pruning preset informed by an earlier run; `v0.6.0` derives all pruning candidates strictly inside pre-cutoff cross-validation (`< 2015-06-01`), achieving sharper Winkler scores (`1.112` / `0.204` vs. `1.126` / `0.211`) and lower standalone CRMP + Koval error (`21.76%` vs. `22.99%` at 30 days; `21.04%` vs. `25.89%` on `15/9-F-12`; `35.62%` vs. `39.99%` at 90 days).
+An earlier `v0.4.0` ablation (`17.40%` oil / `3.25 pts` water cut) used a feature-pruning preset informed by an earlier run; `v0.7.0` derives all pruning candidates strictly inside pre-cutoff cross-validation (`< 2015-06-01`), achieving sharper Winkler scores (`1.112` / `0.204` vs. `1.126` / `0.211`) and lower standalone CRMP + Koval error (`21.76%` vs. `22.99%` at 30 days; `21.04%` vs. `25.89%` on `15/9-F-12`; `35.62%` vs. `39.99%` at 90 days).
 
 ---
 
@@ -54,7 +54,7 @@ All design choices, physics parameters, scalers, uptime models, and calibration 
   - Oil drop candidates (negative delta means removing the group improved CV error): Field Water Injection (`-0.14%`), Water Cut Dynamics (`-0.01%`), Reservoir Maturity (`-0.004%`).
   - Water cut drop candidates: Field Water Injection (`-0.017 pts`), Downhole Pressure (`-0.012 pts`), Cyclic Shut-In/Restart (`-0.008 pts`).
 
-### 30-Day CV Experiments ([phase3_cv_experiments.csv](../outputs/tables/phase3_cv_experiments.csv), 3 Seeds, `N = 1,100`)
+### 30-Day CV Experiments ([cv_ablation_h30.csv](../outputs/tables/cv_ablation_h30.csv), 3 Seeds, `N = 1,100`)
 
 | Candidate | Oil All (%) | WC All (pts) | Raw Oil Cov (%) | Raw WC Cov (%) | Oil Winkler | WC Winkler | Decision |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -67,7 +67,7 @@ All design choices, physics parameters, scalers, uptime models, and calibration 
 | Standalone CRMP + Koval | 24.80 | 4.41 | 0.0 | 2.5 | 3.094 | 0.441 | Baseline |
 | Last observed value | 19.31 | 4.19 | — | — | — | — | Baseline |
 
-### 90-Day CV Check ([phase3_cv_h90.csv](../outputs/tables/phase3_cv_h90.csv), `N = 1,101`)
+### 90-Day CV Check ([cv_ablation_h90.csv](../outputs/tables/cv_ablation_h90.csv), `N = 1,101`)
 
 | Candidate | Oil All (%) | WC All (pts) | Oil Winkler | WC Winkler | Decision |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -121,7 +121,7 @@ All design choices, physics parameters, scalers, uptime models, and calibration 
 
 Symmetric CQR + ACI Winkler scores ([cqr_blind_comparison.csv](../outputs/tables/cqr_blind_comparison.csv)): Oil `1.112`, water cut `0.204`.
 
-![Calibrated 30-day 80% prediction intervals for all 5 Volve wells](../outputs/figures/step6_cqr_calibrated.png)
+![Calibrated 30-day 80% prediction intervals for all 5 Volve wells](../outputs/figures/cqr_intervals.png)
 
 ### Cumulative field oil (Monte Carlo)
 
@@ -134,9 +134,9 @@ Symmetric CQR + ACI Winkler scores ([cqr_blind_comparison.csv](../outputs/tables
 | `15/9-F-14` | 405 | 62.5 | 65.1 | 56.0 – 80.0 | 60.3 / 65.3 / 72.1 | +0.24% | -50.7% | Yes |
 | FIELD TOTAL | 1,724 | 722.9 | 763.6 | 586.0 – 1,073.0 | 699.5 / 764.8 / 849.1 | +0.15% | -69.3% | Yes (5/5) |
 
-The simulation draws 2,000 correlated multi-well paths with AR(1) error persistence and a well-level persistent bias term (`pooled gamma = 0.216`), fitted strictly on pre-cutoff cross-validation residuals. Forward-chaining rolling 30-day and 90-day empirical 80% coverage: pre-cutoff OOF `70.0% / 86.4%` (`n = 30 / 22`); test split `64.1% / 71.4%` (`n = 64 / 56`). Source tables: [step6_portfolio_mc.csv](../outputs/tables/step6_portfolio_mc.csv), [step6_portfolio_mc_oof_validation.csv](../outputs/tables/step6_portfolio_mc_oof_validation.csv), [step6_portfolio_mc_blind_rolling.csv](../outputs/tables/step6_portfolio_mc_blind_rolling.csv).
+The simulation draws 2,000 correlated multi-well paths with AR(1) error persistence and a well-level persistent bias term (`pooled gamma = 0.216`), fitted strictly on pre-cutoff cross-validation residuals. Forward-chaining rolling 30-day and 90-day empirical 80% coverage: pre-cutoff OOF `70.0% / 86.4%` (`n = 30 / 22`); test split `64.1% / 71.4%` (`n = 64 / 56`). Source tables: [portfolio_mc.csv](../outputs/tables/portfolio_mc.csv), [portfolio_mc_oof_validation.csv](../outputs/tables/portfolio_mc_oof_validation.csv), [portfolio_mc_test_rolling.csv](../outputs/tables/portfolio_mc_test_rolling.csv).
 
-![Correlated Monte Carlo cumulative active-day field oil](../outputs/figures/step6_portfolio_cumulative_mc.png)
+![Correlated Monte Carlo cumulative active-day field oil](../outputs/figures/cumulative_mc.png)
 
 ### Calendar-day oil and uptime breakdown (`2,226` calendar well-days)
 
@@ -150,18 +150,18 @@ The simulation draws 2,000 correlated multi-well paths with AR(1) error persiste
 | FIELD TOTAL | 2,226 | 727.4 | +12.0% | 788.4 | +8.4% | +19.2 | +41.8 | -3.5% (cancellation) |
 | MEAN \|Well Err\| | — | — | 14.0% | — | 12.9% | — | — | 17.0% |
 
-The primary 2-stage forecast multiplies the pre-cutoff CV-selected trailing 60-day average uptime by the ensemble's producing-day oil P50 prediction. The challenger multiplies the ML hurdle uptime model by the same rate forecast. Mean absolute well error (`12.93%` vs. `14.01%` baseline and `17.00%` ML hurdle) prevents cross-well sign cancellation from masking errors in the ML hurdle total (`-3.5%`). Source table: [step6c_booked_calendar_oil.csv](../outputs/tables/step6c_booked_calendar_oil.csv).
+The primary 2-stage forecast multiplies the pre-cutoff CV-selected trailing 60-day average uptime by the ensemble's producing-day oil P50 prediction. The challenger multiplies the ML hurdle uptime model by the same rate forecast. Mean absolute well error (`12.93%` vs. `14.01%` baseline and `17.00%` ML hurdle) prevents cross-well sign cancellation from masking errors in the ML hurdle total (`-3.5%`). Source table: [calendar_oil_summary.csv](../outputs/tables/calendar_oil_summary.csv).
 
-![Calendar-day oil and shut-in vs. rate error breakdown](../outputs/figures/step6c_booked_calendar_oil.png)
+![Calendar-day oil and shut-in vs. rate error breakdown](../outputs/figures/calendar_oil.png)
 
 ### Feature importance (`17.91%` ensemble oil WAPE)
 
-Within-well grouped permutation importance ([step7a_importance.csv](../outputs/tables/step7a_importance.csv)):
+Within-well grouped permutation importance ([permutation_importance.csv](../outputs/tables/permutation_importance.csv)):
 
 - **Oil drivers (delta MAE in % pts):** Rate & On-Stream (`+0.91% ± 0.19%`), Cyclic Shut-In/Restart (`+0.32% ± 0.06%`), Surface & Choke (`+0.22% ± 0.08%`), Reservoir Maturity (`+0.08% ± 0.02%`), Field Water Injection (`+0.03% ± 0.03%`), Downhole Pressure (`-0.04%`), Water Cut Dynamics (`-0.14%`).
 - **Water cut drivers (delta MAE in pts):** Water Cut Dynamics (`+0.09 ± 0.02 pts`), Rate & On-Stream (`+0.08 ± 0.01 pts`).
 
-![Within-well grouped permutation importance](../outputs/figures/step7a_permutation_importance.png)
+![Within-well grouped permutation importance](../outputs/figures/permutation_importance.png)
 
 ### Multi-horizon accuracy (7, 30, and 90 days)
 
@@ -174,9 +174,9 @@ Within-well grouped permutation importance ([step7a_importance.csv](../outputs/t
 | 90d | Continuous | 29.1 | 31.5 | 34.4 | 30.4 | 27.2 | +6.4% | 7.8 | 6.0 | 7.4 | 10.2 |
 | 90d | All 5 wells | 31.0 | 35.6 | 37.2 | 31.2 | 28.7 | +7.6% | 7.9 | 6.3 | 7.1 | 9.3 |
 
-*Training-budget note:* The headline 30-day accuracy (`17.91%` oil WAPE, `3.26 pts` water cut) uses 5 seeds and up to 60 epochs (`patience = 12`, `lr_patience = 5`). The multi-horizon comparison table ([step7b_horizons.csv](../outputs/tables/step7b_horizons.csv)) uses 3 seeds and up to 45 epochs (`patience = 10`, `lr_patience = 4`) across 7, 30, and 90 days. Standard well features are used at 7 and 30 days; CRMP and Koval features are added at 90 days based on pre-cutoff cross-validation.
+*Training-budget note:* The headline 30-day accuracy (`17.91%` oil WAPE, `3.26 pts` water cut) uses 5 seeds and up to 60 epochs (`patience = 12`, `lr_patience = 5`). The multi-horizon comparison table ([horizon_benchmark.csv](../outputs/tables/horizon_benchmark.csv)) uses 3 seeds and up to 45 epochs (`patience = 10`, `lr_patience = 4`) across 7, 30, and 90 days. Standard well features are used at 7 and 30 days; CRMP and Koval features are added at 90 days based on pre-cutoff cross-validation.
 
-![Multi-horizon oil and water cut error decay across all 5 wells](../outputs/figures/step7b_horizon_decay.png)
+![Multi-horizon oil and water cut error decay across all 5 wells](../outputs/figures/horizon_decay.png)
 
 ### Operational compute profile (Colab Pro NVIDIA L4, 22 GB VRAM)
 
@@ -190,7 +190,7 @@ Within-well grouped permutation importance ([step7a_importance.csv](../outputs/t
 
 ## 6. Norne and OPM Flow Cross-Field Benchmark
 
-The same analytical physics and probabilistic ML workflow is evaluated on the public Norne field (`NORNE_ATW2013.DATA`) against 3D black-oil simulations from OPM Flow. Full CSV tables live in [norne_mode1_open_loop_scoreboard.csv](../outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv), [norne_mode2_rolling_scoreboard.csv](../outputs/phase3b_norne/norne_mode2_rolling_scoreboard.csv), and [norne_per_well_comparison.csv](../outputs/phase3b_norne/norne_per_well_comparison.csv).
+The same analytical physics and probabilistic ML workflow is evaluated on the public Norne field (`NORNE_ATW2013.DATA`) against 3D black-oil simulations from OPM Flow. Full CSV tables live in [open_loop_scoreboard.csv](../outputs/norne/open_loop_scoreboard.csv), [rolling_scoreboard.csv](../outputs/norne/rolling_scoreboard.csv), and [per_well_comparison.csv](../outputs/norne/per_well_comparison.csv).
 
 ### Setup and History-Match Disclosure
 
@@ -212,12 +212,12 @@ The same analytical physics and probabilistic ML workflow is evaluated on the pu
 | CRMP + Koval (frozen inj) | 64.90% | 78.99% | 10.01 | 18.28 | +13.01% | 0.35 |
 | CRMP + Koval (actual inj) | 65.44% | 79.25% | 9.50 | 17.93 | +6.85% | 0.39 |
 
-*Runtimes come from [norne_mode1_open_loop_scoreboard.csv](../outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv). OPM Flow ran on 4-rank Colab CPU High-RAM (`215.42 s` history checkpoint plus `24.83–39.85 s` restarts). CRMP + Koval, DCA, and last observed ran locally. All 8/8 non-fallback producers converged under column-scaled SLSQP.*
+*Runtimes come from [open_loop_scoreboard.csv](../outputs/norne/open_loop_scoreboard.csv). OPM Flow ran on 4-rank Colab CPU High-RAM (`215.42 s` history checkpoint plus `24.83–39.85 s` restarts). CRMP + Koval, DCA, and last observed ran locally. All 8/8 non-fallback producers converged under column-scaled SLSQP.*
 
 - **Physics vs. injection schedule:** Replacing frozen pre-cutoff injection controls with the actual post-cutoff injection schedule drops OPM Flow cumulative field oil error from `+12.17%` to `+1.07%`, and CRMP + Koval from `+13.01%` to `+6.85%`.
 - **Speed vs. accuracy:** CRMP + Koval (frozen injection) runs in `0.350 s` versus `240.25 s` for OPM Flow (about `686x` faster). It lowers continuous-well water cut error (`10.01` vs. `13.28 pts`; actual injection `9.50` vs. `12.79 pts`), while OPM Flow leads open-loop oil (`45.51%` vs. `64.90%`) and all-10 water cut (`11.92` vs. `18.28 pts`).
 
-![Norne open-loop OPM Flow vs CRMP + Koval comparison](../outputs/phase3b_norne/norne_mode1_opm_vs_crmp_field_and_wells.png)
+![Norne open-loop OPM Flow vs CRMP + Koval comparison](../outputs/norne/open_loop_opm_vs_crmp.png)
 
 ### Mode 2 — Rolling Monthly Multi-Horizon (1-Month and 3-Month)
 
@@ -241,10 +241,10 @@ Oil models train strictly on active-to-active monthly transitions (`oil_actual >
 | 3m | Ensemble (50/25/25) | 43.47% | 54.76% | 5.65 / 9.10 | +15.58% | 80.4% / 75.2% | 80.9% | 3,336 – 4,873 (+0.3%, Yes) | 13.01 |
 
 - **Small-sample boundary:** With only 94 pre-cutoff monthly training steps, rolling DCA leads 1-month oil (`25.81%` vs. ensemble `29.63%`), while ML leads 3-month oil (HistGBR `41.98%`, ensemble `43.47%` vs. DCA `45.25%` and last observed `51.69%`; active-only all-10 `52.77%–54.76%` vs. `65.86%–69.99%`) and continuous-well water cut at both horizons (`2.60–2.63` vs. `2.75 pts` at 1 month; GRU `5.56` and ensemble `5.65` vs. `6.30 pts` at 3 months). Calibrated Monte Carlo bands enclose `3,450.44 kSm³` in 7 of 8 runs (4/4 at 1 month, 3/4 at 3 months) with `73.1%–80.7%` width reduction.
-- **Pre-cutoff 3-fold CV ([norne_mode2_pre_tcut_cv.csv](../outputs/phase3b_norne/norne_mode2_pre_tcut_cv.csv), `2004-03` to `2005-08`, 9 WC wells, `140 / 136` periods):** 1-month continuous oil: DCA `21.94%`, last observed `22.55%`, ensemble `26.82%` (water cut: HistGBR `2.31`, ensemble `2.49` vs. last observed `2.55 pts`). 3-month continuous oil: DCA `35.77%`, CRMP + Koval `36.15%`, ensemble `38.48%` (water cut: HistGBR `5.51`, ensemble `5.84` vs. last observed `6.47 pts`).
+- **Pre-cutoff 3-fold CV ([rolling_cv_scoreboard.csv](../outputs/norne/rolling_cv_scoreboard.csv), `2004-03` to `2005-08`, 9 WC wells, `140 / 136` periods):** 1-month continuous oil: DCA `21.94%`, last observed `22.55%`, ensemble `26.82%` (water cut: HistGBR `2.31`, ensemble `2.49` vs. last observed `2.55 pts`). 3-month continuous oil: DCA `35.77%`, CRMP + Koval `36.15%`, ensemble `38.48%` (water cut: HistGBR `5.51`, ensemble `5.84` vs. last observed `6.47 pts`).
 - **`D-1CH` water-cut recovery:** OPM Flow over-predicts `D-1CH` water cut (`77.04%` vs. observed `29.48%`, `47.56 pts` MAE; history-matched run `41.29 pts`), whereas CRMP + Koval (frozen injection) gets `4.91 pts` (`27.12%`) and rolling monthly ML gets `4.06–4.19 pts` at 1 month and `5.64–6.60 pts` at 3 months (ensemble `4.14` / `5.76 pts`).
 
-![Norne rolling monthly comparison, portfolio MC ranges, and runtime tradeoff](../outputs/phase3b_norne/norne_mode2_rolling_cqr_and_runtime.png)
+![Norne rolling monthly comparison, portfolio MC ranges, and runtime tradeoff](../outputs/norne/rolling_cqr_and_runtime.png)
 
 ---
 

@@ -481,8 +481,8 @@ def test_rolling_dca_lag_date_cache_invalidation_t_end_and_prod_df_mutation(tmp_
     np.testing.assert_allclose(p_rec, p_mut, atol=1e-12)
 
 
-def test_step7a_feature_group_map_includes_anchor_oil_and_gap():
-    """Confirm anchor_oil/log_anchor_oil and gap_norm/gap_days map to canonical Step 7A groups."""
+def test_feature_group_map_includes_anchor_oil_and_gap():
+    """Confirm anchor_oil/log_anchor_oil and gap_norm/gap_days map to canonical feature groups."""
     from volve.config import get_feature_groups
 
     groups = get_feature_groups(
