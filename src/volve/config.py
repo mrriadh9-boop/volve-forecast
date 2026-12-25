@@ -57,7 +57,8 @@ class FeatureConfig:
     regime_shutin_threshold: float = 0.15
     feature_set: str = "v1_baseline"   # "v1_baseline" | "v2_physics" | "v3_crm_physics"
     target_mode: str = "median_log"    # "median_log" | "median_log1p" | "last_log1p"
-    wc_target_mode: str = "anchor_delta"  # "anchor_delta" | "koval_residual"
+    wc_target_mode: str = "anchor_delta"  # "anchor_delta" | "koval_residual" | "koval_residual_bounded"
+    wc_residual_bound: Optional[float] = None
     crmp_refine_tau: bool = False
     koval_throughput_mode: str = "produced_liquid"  # "produced_liquid" | "allocated_injection"
     koval_k_ridge: float = 0.0
@@ -66,7 +67,7 @@ class FeatureConfig:
 @dataclass
 class ModelConfig:
     ensemble_seeds: Tuple[int, ...] = (42, 43, 44, 45, 46)
-    horizon_seeds: Tuple[int, ...] = (42, 43, 44)
+    horizon_seeds: Tuple[int, ...] = (42, 43, 44, 45, 46)
     quantiles: Tuple[float, ...] = (0.10, 0.50, 0.90)
     hidden_size: int = 64
     num_layers: int = 2
@@ -74,13 +75,13 @@ class ModelConfig:
     head_dropout: float = 0.15
     batch_size: int = 128
     max_epochs: int = 60
-    horizon_max_epochs: int = 45
+    horizon_max_epochs: int = 60
     lr: float = 1.5e-3
     weight_decay: float = 1e-2
     early_stop_patience: int = 12
-    horizon_early_stop_patience: int = 10
+    horizon_early_stop_patience: int = 12
     lr_patience: int = 5
-    horizon_lr_patience: int = 4
+    horizon_lr_patience: int = 5
     wc_loss_weight: float = 4.0
     point_wc_loss_weight: float = 3.0
     grad_clip: float = 1.0
@@ -112,6 +113,8 @@ class ModelConfig:
     h90_wc_monotonic_quantiles: Optional[bool] = None
     h90_wc_physics_reg_weight: Optional[float] = None
     h90_wc_target_mode: Optional[str] = None
+    h90_wc_residual_bound: Optional[float] = None
+    h90_wc_blend_weights: Optional[Tuple[float, float, float]] = None
     horizons: Tuple[int, ...] = (7, 30, 90)
     n_perm_repeats: int = 5
 
@@ -140,6 +143,7 @@ class CalibrationConfig:
     mc_n_sims: int = 2000
     mc_seed: int = 42
     mc_method: str = "gaussian_ar1"    # "gaussian_ar1" | "gaussian_ar1_bias" | "moving_block"
+    calendar_mc_method: str = "moving_block_uptime"  # "markov_turnaround" | "moving_block_uptime"
     mc_block_days: int = 14
     sm3_to_bbl: float = 6.28981077
 
@@ -250,6 +254,16 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
         )
         wc_reg = float(cfg.model.h90_wc_physics_reg_weight) if cfg.model.h90_wc_physics_reg_weight is not None else 0.0
         wc_tm = str(cfg.model.h90_wc_target_mode or cfg.features.wc_target_mode)
+        wc_bound: Optional[float] = (
+            float(cfg.model.h90_wc_residual_bound)
+            if cfg.model.h90_wc_residual_bound is not None
+            else (0.15 if wc_tm == "koval_residual_bounded" else None)
+        )
+        wc_bw: Optional[Tuple[float, float, float]] = (
+            tuple(float(x) for x in cfg.model.h90_wc_blend_weights)  # type: ignore[assignment]
+            if cfg.model.h90_wc_blend_weights is not None
+            else None
+        )
         cfg_lbl = cfg.model.h90_config_label or (
             "joint_v3_crm_physics" if cfg.model.h90_feature_set == "v3_crm_physics" else "h90_override"
         )
@@ -264,6 +278,8 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
             "wc_physics_reg_weight": wc_reg,
             "wc_physics_drop_tol": float(cfg.model.wc_physics_drop_tol),
             "wc_target_mode": wc_tm,
+            "wc_residual_bound": wc_bound,
+            "wc_blend_weights": wc_bw,
             "routed": True,
         }
 
@@ -272,6 +288,11 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
     wc_pr = cfg.model.resolved_wc_pruning() if dec else "none"
     oil_mono = cfg.model.resolved_oil_monotonic() if dec else False
     wc_mono = cfg.model.resolved_wc_monotonic() if dec else False
+    wc_bound_def: Optional[float] = (
+        float(cfg.features.wc_residual_bound)
+        if cfg.features.wc_residual_bound is not None
+        else (0.15 if cfg.features.wc_target_mode == "koval_residual_bounded" else None)
+    )
     default_lbl = (
         _short_variant_label(cfg.model.model_label)
         if cfg.model.model_label
@@ -288,6 +309,8 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
         "wc_physics_reg_weight": float(cfg.model.wc_physics_reg_weight),
         "wc_physics_drop_tol": float(cfg.model.wc_physics_drop_tol),
         "wc_target_mode": str(cfg.features.wc_target_mode),
+        "wc_residual_bound": wc_bound_def,
+        "wc_blend_weights": None,
         "routed": False,
     }
 

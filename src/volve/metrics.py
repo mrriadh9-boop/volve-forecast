@@ -122,6 +122,7 @@ def predict_bundle_quantiles(
     oil_pruning_preset: Optional[str] = None,
     wc_pruning_preset: Optional[str] = None,
     custom_pruning_spec: Optional[Dict[str, Any]] = None,
+    wc_blend_weights: Optional[Tuple[float, float, float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
     """Unified inference for joint, decoupled, and physics-assisted model bundles.
 
@@ -170,12 +171,39 @@ def predict_bundle_quantiles(
     gbr_raw = artifacts["gbr_model"].predict(X_tab)
 
     if wt > 0.0 and tcn_ens is not None:
-        final_raw = blend_quantile_predictions([gru_ens, tcn_ens, gbr_raw], [wg, wt, wb])
+        final_raw = blend_quantile_predictions([gru_ens, tcn_ens, gbr_raw], [wg, wt, wb], wc_weights=wc_blend_weights)
     elif wb > 0.0:
-        final_raw = blend_quantile_predictions([gru_ens, gbr_raw], [wg, wb])
+        wc_wb = (wc_blend_weights[0], wc_blend_weights[2]) if wc_blend_weights is not None else None
+        final_raw = blend_quantile_predictions([gru_ens, gbr_raw], [wg, wb], wc_weights=wc_wb)
     else:
         final_raw = gru_ens
     return final_raw, gru_ens, tcn_ens, gbr_raw
+
+
+def compute_well_mase(
+    actual: Any,
+    pred: Any,
+    in_sample_series: Any,
+    seasonal_lag: int = 1,
+) -> float:
+    """Compute scale-free Mean Absolute Scaled Error (MASE) against an in-sample seasonal naive baseline."""
+    y_a = np.asarray(actual, dtype=np.float64).reshape(-1)
+    p_a = np.asarray(pred, dtype=np.float64).reshape(-1)
+    if y_a.size == 0 or y_a.size != p_a.size:
+        return float("nan")
+    valid = np.isfinite(y_a) & np.isfinite(p_a)
+    if not valid.any():
+        return float("nan")
+
+    ins = np.asarray(in_sample_series, dtype=np.float64).reshape(-1)
+    ins = ins[np.isfinite(ins)]
+    lag = max(1, int(seasonal_lag))
+    if ins.size <= lag:
+        return float("nan")
+    denom = float(np.mean(np.abs(ins[lag:] - ins[:-lag])))
+    if not np.isfinite(denom) or denom <= 1e-12:
+        return float("nan")
+    return float(np.mean(np.abs(y_a[valid] - p_a[valid])) / denom)
 
 
 def winkler_interval_score(
@@ -253,7 +281,8 @@ def _add_summary_rows(df: pd.DataFrame) -> pd.DataFrame:
             continue
         row: Dict[str, Any] = {"Well": label, "Regime": reg}
         for c in num_cols:
-            row[c] = float(sub[c].mean())
+            vals = sub[c].to_numpy(dtype=np.float64)
+            row[c] = float(np.nanmean(vals)) if np.isfinite(vals).any() else float("nan")
         summary.append(row)
     return pd.concat([df, pd.DataFrame(summary)], ignore_index=True)
 
@@ -263,6 +292,7 @@ def build_test_scoreboard(
     all_seed_oil_p50: Optional[np.ndarray] = None,
     extra_oil_cols: Optional[Dict[str, str]] = None,
     extra_wc_cols: Optional[Dict[str, str]] = None,
+    in_sample_oil_by_well: Optional[Dict[str, np.ndarray]] = None,
 ) -> pd.DataFrame:
     """Build per-well + regime summary scoreboard for raw quantile forecasts."""
     order = out_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
@@ -281,6 +311,13 @@ def build_test_scoreboard(
                 if col in te.columns:
                     row[label] = mean_absolute_error(te["oil_actual"], te[col]) / avg_oil * 100.0
         row["Oil P50 Ens (%)"] = mean_absolute_error(te["oil_actual"], te["oil_P50_mid"]) / avg_oil * 100.0
+        if in_sample_oil_by_well is not None:
+            row["Oil MASE"] = compute_well_mase(
+                te["oil_actual"],
+                te["oil_P50_mid"],
+                in_sample_oil_by_well.get(str(name), np.array([], dtype=np.float64)),
+                seasonal_lag=1,
+            )
         if all_seed_oil_p50 is not None:
             seed_errs = [
                 mean_absolute_error(te["oil_actual"], all_seed_oil_p50[s, m_w]) / avg_oil * 100.0
@@ -413,9 +450,16 @@ def _preds_to_df(
     pred_q_raw: np.ndarray,
     target_mode: str,
     wc_target_mode: str = "anchor_delta",
+    wc_residual_bound: Optional[float] = None,
 ) -> pd.DataFrame:
     arr = np.sort(np.asarray(pred_q_raw, dtype=np.float64), axis=-1)
-    oil_q, wc_q = invert_predictions(arr, meta_sub, target_mode=target_mode, wc_target_mode=wc_target_mode)
+    oil_q, wc_q = invert_predictions(
+        arr,
+        meta_sub,
+        target_mode=target_mode,
+        wc_target_mode=wc_target_mode,
+        wc_residual_bound=wc_residual_bound,
+    )
     out = meta_sub[
         ["well", "target_date", "lag_date", "oil_actual", "wc_actual", "anchor_oil", "anchor_wc", "last_oil", "last_wc"]
     ].copy().reset_index(drop=True)

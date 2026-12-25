@@ -75,6 +75,15 @@ class MultiWellGRU(nn.Module):
         return self.head(h)
 
 
+def _validate_wc_residual_bound(wc_residual_bound: Optional[float]) -> Optional[float]:
+    if wc_residual_bound is None:
+        return None
+    val = float(wc_residual_bound)
+    if not np.isfinite(val) or val <= 0.0:
+        raise ValueError(f"wc_residual_bound must be a finite positive number, got {wc_residual_bound!r}.")
+    return val
+
+
 class QuantileMultiWellGRU(nn.Module):
     """2-layer sequence GRU outputting (B, 2, n_q) quantiles for oil & water cut."""
 
@@ -87,9 +96,11 @@ class QuantileMultiWellGRU(nn.Module):
         n_q: int = 3,
         gru_dropout: float = 0.2,
         head_dropout: float = 0.15,
+        wc_residual_bound: Optional[float] = None,
     ) -> None:
         super().__init__()
         self.n_q = n_q
+        self.wc_residual_bound = _validate_wc_residual_bound(wc_residual_bound)
         self.init_kwargs = dict(
             n_seq_feats=n_seq_feats,
             n_static_feats=n_static_feats,
@@ -98,6 +109,7 @@ class QuantileMultiWellGRU(nn.Module):
             n_q=n_q,
             gru_dropout=gru_dropout,
             head_dropout=head_dropout,
+            wc_residual_bound=self.wc_residual_bound,
         )
         self.gru = nn.GRU(
             n_seq_feats,
@@ -116,7 +128,12 @@ class QuantileMultiWellGRU(nn.Module):
     def forward(self, x_seq: torch.Tensor, x_stat: torch.Tensor) -> torch.Tensor:
         out, _ = self.gru(x_seq)
         h = torch.cat([out[:, -1, :], x_stat], dim=-1)
-        return self.head(h).view(-1, 2, self.n_q)
+        raw = self.head(h).view(-1, 2, self.n_q)
+        if self.wc_residual_bound is not None:
+            oil_out = raw[:, 0, :]
+            wc_out = self.wc_residual_bound * torch.tanh(raw[:, 1, :])
+            return torch.stack([oil_out, wc_out], dim=1)
+        return raw
 
 
 class _CausalResidualBlock(nn.Module):
@@ -153,9 +170,11 @@ class QuantileMultiWellTCN(nn.Module):
         n_q: int = 3,
         dropout: float = 0.2,
         head_dropout: float = 0.15,
+        wc_residual_bound: Optional[float] = None,
     ) -> None:
         super().__init__()
         self.n_q = n_q
+        self.wc_residual_bound = _validate_wc_residual_bound(wc_residual_bound)
         self.init_kwargs = dict(
             n_seq_feats=n_seq_feats,
             n_static_feats=n_static_feats,
@@ -165,6 +184,7 @@ class QuantileMultiWellTCN(nn.Module):
             n_q=n_q,
             dropout=dropout,
             head_dropout=head_dropout,
+            wc_residual_bound=self.wc_residual_bound,
         )
         blocks = []
         in_ch = n_seq_feats
@@ -183,7 +203,12 @@ class QuantileMultiWellTCN(nn.Module):
         # (B, T, C) -> (B, C, T)
         z = self.network(x_seq.transpose(1, 2))
         h = torch.cat([z[:, :, -1], x_stat], dim=-1)
-        return self.head(h).view(-1, 2, self.n_q)
+        raw = self.head(h).view(-1, 2, self.n_q)
+        if self.wc_residual_bound is not None:
+            oil_out = raw[:, 0, :]
+            wc_out = self.wc_residual_bound * torch.tanh(raw[:, 1, :])
+            return torch.stack([oil_out, wc_out], dim=1)
+        return raw
 
 
 def _apply_monotonic_quantiles(raw_q: torch.Tensor) -> torch.Tensor:
@@ -209,12 +234,14 @@ class SingleTargetQuantileGRU(nn.Module):
         gru_dropout: float = 0.2,
         head_dropout: float = 0.15,
         monotonic_quantiles: bool = False,
+        wc_residual_bound: Optional[float] = None,
     ) -> None:
         super().__init__()
         if monotonic_quantiles and n_q != 3:
             raise ValueError(f"monotonic_quantiles requires n_q=3, got {n_q}")
         self.n_q = n_q
         self.monotonic_quantiles = bool(monotonic_quantiles)
+        self.wc_residual_bound = _validate_wc_residual_bound(wc_residual_bound)
         self.init_kwargs = dict(
             n_seq_feats=n_seq_feats,
             n_static_feats=n_static_feats,
@@ -224,6 +251,7 @@ class SingleTargetQuantileGRU(nn.Module):
             gru_dropout=gru_dropout,
             head_dropout=head_dropout,
             monotonic_quantiles=self.monotonic_quantiles,
+            wc_residual_bound=self.wc_residual_bound,
         )
         self.gru = nn.GRU(
             n_seq_feats,
@@ -244,7 +272,9 @@ class SingleTargetQuantileGRU(nn.Module):
         h = torch.cat([out[:, -1, :], x_stat], dim=-1)
         raw = self.head(h)
         if self.monotonic_quantiles:
-            return _apply_monotonic_quantiles(raw)
+            raw = _apply_monotonic_quantiles(raw)
+        if self.wc_residual_bound is not None:
+            raw = self.wc_residual_bound * torch.tanh(raw)
         return raw
 
 
@@ -262,12 +292,14 @@ class SingleTargetQuantileTCN(nn.Module):
         dropout: float = 0.2,
         head_dropout: float = 0.15,
         monotonic_quantiles: bool = False,
+        wc_residual_bound: Optional[float] = None,
     ) -> None:
         super().__init__()
         if monotonic_quantiles and n_q != 3:
             raise ValueError(f"monotonic_quantiles requires n_q=3, got {n_q}")
         self.n_q = n_q
         self.monotonic_quantiles = bool(monotonic_quantiles)
+        self.wc_residual_bound = _validate_wc_residual_bound(wc_residual_bound)
         self.init_kwargs = dict(
             n_seq_feats=n_seq_feats,
             n_static_feats=n_static_feats,
@@ -278,6 +310,7 @@ class SingleTargetQuantileTCN(nn.Module):
             dropout=dropout,
             head_dropout=head_dropout,
             monotonic_quantiles=self.monotonic_quantiles,
+            wc_residual_bound=self.wc_residual_bound,
         )
         blocks = []
         in_ch = n_seq_feats
@@ -297,7 +330,9 @@ class SingleTargetQuantileTCN(nn.Module):
         h = torch.cat([z[:, :, -1], x_stat], dim=-1)
         raw = self.head(h)
         if self.monotonic_quantiles:
-            return _apply_monotonic_quantiles(raw)
+            raw = _apply_monotonic_quantiles(raw)
+        if self.wc_residual_bound is not None:
+            raw = self.wc_residual_bound * torch.tanh(raw)
         return raw
 
 
@@ -956,12 +991,30 @@ class RollingCausalDCABaseline:
 def blend_quantile_predictions(
     preds_list: Sequence[np.ndarray],
     weights: Sequence[float],
+    wc_weights: Optional[Sequence[float]] = None,
 ) -> np.ndarray:
-    """Convex combination of (N, 2, Q) quantile predictions with non-crossing sort."""
-    w = np.asarray(weights, dtype=np.float64)
-    w = w / w.sum()
-    blended = np.zeros_like(preds_list[0], dtype=np.float64)
-    for arr, wi in zip(preds_list, w):
-        if wi > 0:
-            blended += wi * np.asarray(arr, dtype=np.float64)
+    """Convex combination of (N, 2, Q) quantile predictions with non-crossing sort.
+
+    When ``wc_weights`` is supplied, ``weights`` blends target 0 (oil) and ``wc_weights``
+    blends target 1 (water cut) independently.
+    """
+    w_oil = np.asarray(weights, dtype=np.float64)
+    w_oil = w_oil / w_oil.sum()
+    if wc_weights is None:
+        blended = np.zeros_like(preds_list[0], dtype=np.float64)
+        for arr, wi in zip(preds_list, w_oil):
+            if wi > 0:
+                blended += wi * np.asarray(arr, dtype=np.float64)
+    else:
+        w_wc = np.asarray(wc_weights, dtype=np.float64)
+        w_wc = w_wc / w_wc.sum()
+        if len(w_wc) != len(preds_list):
+            raise ValueError(f"wc_weights length ({len(w_wc)}) must match preds_list ({len(preds_list)}).")
+        blended = np.zeros_like(preds_list[0], dtype=np.float64)
+        for arr, wo, ww in zip(preds_list, w_oil, w_wc):
+            a = np.asarray(arr, dtype=np.float64)
+            if wo > 0:
+                blended[:, 0, :] += wo * a[:, 0, :]
+            if ww > 0:
+                blended[:, 1, :] += ww * a[:, 1, :]
     return np.sort(blended, axis=-1).astype(np.float32)

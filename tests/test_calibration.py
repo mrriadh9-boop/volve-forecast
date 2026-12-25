@@ -488,3 +488,143 @@ def test_portfolio_mc_causal_only_no_right_boundary_leakage():
     )
     assert len(val_31) == 1
     assert int(val_31["N Windows"].iloc[0]) == 1
+
+
+def _make_coupled_calendar_frames(seed: int = 202):
+    rng = np.random.default_rng(seed)
+    wells = ["15/9-F-11", "15/9-F-12", "15/9-F-1 C"]
+    oof_d = pd.date_range("2014-09-01", "2015-05-31", freq="D")
+    te_d = pd.date_range("2015-06-01", periods=150, freq="D")
+
+    # Shared field turnaround windows (>= 3 wells shut in simultaneously)
+    oof_ta = np.zeros(len(oof_d), dtype=bool)
+    oof_ta[60:67] = True
+    oof_ta[180:185] = True
+
+    oof_rate_parts, oof_up_parts, te_parts = [], [], []
+    for wi, w in enumerate(wells):
+        base = 1000.0 - 250.0 * wi
+        reg = "Cyclic" if wi == 2 else "Continuous"
+        n_o = len(oof_d)
+        u_o = rng.uniform(0.85, 1.0, size=n_o)
+        if wi == 2:
+            # Cyclic well has periodic shut-ins
+            for st in range(10, n_o, 25):
+                u_o[st : min(n_o, st + 8)] = 0.0
+        else:
+            u_o[rng.choice(n_o, size=10, replace=False)] = 0.0
+        u_o[oof_ta] = 0.0
+        act_o = (u_o >= 0.25).astype(int)
+        err_o = np.zeros(n_o)
+        for t in range(1, n_o):
+            err_o[t] = 0.55 * err_o[t - 1] + rng.normal(0.0, 0.07)
+        r_hat_o = np.full(n_o, base)
+        oof_rate_parts.append(
+            pd.DataFrame(
+                {
+                    "well": w,
+                    "regime": reg,
+                    "target_date": oof_d,
+                    "lag_date": oof_d - pd.Timedelta(days=30),
+                    "oil_actual": r_hat_o * np.exp(err_o),
+                    "oil_P90_cal": r_hat_o * np.exp(-0.20),
+                    "oil_P50_mid": r_hat_o,
+                    "oil_P10_cal": r_hat_o * np.exp(0.20),
+                    "oil_P90_low": r_hat_o * np.exp(-0.18),
+                    "oil_P10_high": r_hat_o * np.exp(0.18),
+                }
+            )
+        )
+        oof_up_parts.append(
+            pd.DataFrame(
+                {
+                    "well": w,
+                    "regime": reg,
+                    "target_date": oof_d,
+                    "uptime_frac": u_o,
+                    "is_active_target": act_o,
+                    "selected_uptime_hat": np.full(n_o, float(np.clip(u_o.mean(), 0.2, 0.98))),
+                    "booked_oil_actual": u_o * r_hat_o * np.exp(err_o),
+                    "stage2_oil_24h_hat": r_hat_o,
+                    "stage2_oil_P90_cal": r_hat_o * np.exp(-0.20),
+                    "stage2_oil_P10_cal": r_hat_o * np.exp(0.20),
+                }
+            )
+        )
+
+        n_t = len(te_d)
+        r_hat_t = np.full(n_t, base * 0.95)
+        u_hat_t = np.full(n_t, 0.60 if wi == 2 else 0.92)
+        u_act_t = np.clip(rng.choice([0.0, 0.9, 1.0], size=n_t, p=[0.35, 0.15, 0.50] if wi == 2 else [0.08, 0.12, 0.80]), 0.0, 1.0)
+        te_parts.append(
+            pd.DataFrame(
+                {
+                    "well": w,
+                    "regime": reg,
+                    "target_date": te_d,
+                    "uptime_frac": u_act_t,
+                    "selected_uptime_hat": u_hat_t,
+                    "booked_oil_actual": u_act_t * r_hat_t * np.exp(rng.normal(0.0, 0.08, size=n_t)),
+                    "stage2_oil_24h_hat": r_hat_t,
+                    "stage2_oil_P90_cal": r_hat_t * np.exp(-0.20),
+                    "stage2_oil_P10_cal": r_hat_t * np.exp(0.20),
+                }
+            )
+        )
+    return (
+        pd.concat(oof_rate_parts, ignore_index=True),
+        pd.concat(oof_up_parts, ignore_index=True),
+        pd.concat(te_parts, ignore_index=True),
+    )
+
+
+@pytest.mark.parametrize("uptime_method", ["markov_turnaround", "moving_block_uptime"])
+def test_coupled_calendar_mc_methods_bounds_drift_and_determinism(uptime_method):
+    from volve.calibration import simulate_coupled_calendar_oil
+
+    oof_rt, oof_up, te_cal = _make_coupled_calendar_frames()
+    s1, b1 = simulate_coupled_calendar_oil(
+        te_cal, oof_rt, oof_up, n_sims=600, seed=42, uptime_method=uptime_method, rate_method="gaussian_ar1_bias"
+    )
+    s2, b2 = simulate_coupled_calendar_oil(
+        te_cal, oof_rt, oof_up, n_sims=600, seed=42, uptime_method=uptime_method, rate_method="gaussian_ar1_bias"
+    )
+
+    assert 0.0 <= b1["u_sim_min"] <= b1["u_sim_max"] <= 1.0
+    assert b1["v_sim_min"] >= 0.0
+    assert (s1["MC P90 (kSm3)"] <= s1["MC P50 (kSm3)"]).all()
+    assert (s1["MC P50 (kSm3)"] <= s1["MC P10 (kSm3)"]).all()
+    assert (s1["P50 Drift (%)"].abs() <= 2.5).all(), (
+        f"Excessive P50 drift for {uptime_method}: {s1[['Well', 'P50 Drift (%)']].to_dict('records')}"
+    )
+    np.testing.assert_array_equal(b1["final_portfolio_draws"], b2["final_portfolio_draws"])
+    pd.testing.assert_frame_equal(s1, s2)
+
+
+def test_coupled_calendar_mc_rejects_leakage_and_validates_causally():
+    from volve.calibration import simulate_coupled_calendar_oil, validate_calendar_mc_calibration
+
+    oof_rt, oof_up, te_cal = _make_coupled_calendar_frames()
+    # Overlapping uptime OOF dates must raise ValueError
+    bad_up = pd.concat([oof_up, te_cal.iloc[:3]], ignore_index=True)
+    with pytest.raises(ValueError, match="Post-cutoff uptime leakage"):
+        simulate_coupled_calendar_oil(te_cal, oof_rt, bad_up, n_sims=50, seed=42)
+
+    # Overlapping rate OOF dates must raise ValueError
+    bad_rt = pd.concat([oof_rt, oof_rt.iloc[:1].assign(target_date=te_cal["target_date"].min())], ignore_index=True)
+    with pytest.raises(ValueError, match="Post-cutoff rate residual leakage"):
+        simulate_coupled_calendar_oil(te_cal, bad_rt, oof_up, n_sims=50, seed=42)
+
+    val_df, sel_method = validate_calendar_mc_calibration(
+        oof_up,
+        oof_rate_df=oof_rt,
+        window_days=(30, 90),
+        step_days=21,
+        n_sims=80,
+        seed=42,
+        uptime_methods=("markov_turnaround", "moving_block_uptime"),
+        causal_only=True,
+    )
+    assert sel_method in {"markov_turnaround", "moving_block_uptime"}
+    assert len(val_df) == 4
+    assert set(val_df["Uptime Method"].unique()) == {"markov_turnaround", "moving_block_uptime"}

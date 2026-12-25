@@ -1352,3 +1352,88 @@ def test_eval_oof_zero_oil_winkler_empty_constant_crmp_r2_and_zero_on_hrs(tmp_pa
     with np.errstate(divide="raise", invalid="raise"):
         prep = prepare_producer_daily(raw_zero_hr)
     assert np.isnan(prep.loc[0, "oil_24h"]) and prep.loc[1, "oil_24h"] == pytest.approx(240.0)
+
+
+def test_h90_promotion_gate_bounded_vs_incumbent_matrix():
+    """6-candidate H=90 gate promotes bounded WC only when clearing WC + Oil tolerances vs unbounded incumbent."""
+    base_rows = [
+        {
+            "variant": "joint_v1_baseline_h90", "feature_set": "v1_baseline",
+            "decoupled_targets": False, "wc_target_mode": "anchor_delta",
+            "oil_all_pct": 36.6, "wc_all_pts": 10.9, "oil_winkler": 2.94, "wc_winkler": 0.83,
+        },
+        {
+            "variant": "joint_v3_crm_koval_resid_h90", "feature_set": "v3_crm_physics",
+            "decoupled_targets": False, "wc_target_mode": "koval_residual",
+            "oil_all_pct": 33.2, "wc_all_pts": 7.9, "oil_winkler": 2.86, "wc_winkler": 0.63,
+        },
+        {
+            "variant": "joint_v3_bounded_d10_h90", "feature_set": "v3_crm_physics",
+            "decoupled_targets": False, "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.10,
+            "oil_all_pct": 33.4, "wc_all_pts": 8.1, "oil_winkler": 2.88, "wc_winkler": 0.64,
+        },
+        {
+            "variant": "joint_v3_bounded_d15_h90", "feature_set": "v3_crm_physics",
+            "decoupled_targets": False, "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.15,
+            "oil_all_pct": 33.3, "wc_all_pts": 7.7, "oil_winkler": 2.87, "wc_winkler": 0.61,
+        },
+        {
+            "variant": "joint_v3_bounded_d20_h90", "feature_set": "v3_crm_physics",
+            "decoupled_targets": False, "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.20,
+            "oil_all_pct": 33.35, "wc_all_pts": 7.8, "oil_winkler": 2.88, "wc_winkler": 0.62,
+        },
+        {
+            "variant": "decoupled_v3_bounded_gbr50_h90", "feature_set": "v3_crm_physics",
+            "decoupled_targets": True, "oil_pruning_preset": "cv_derived", "wc_pruning_preset": "none",
+            "oil_monotonic_quantiles": True, "wc_monotonic_quantiles": True,
+            "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.15,
+            "wc_blend_weights": "[0.25, 0.25, 0.5]",
+            "oil_all_pct": 33.35, "wc_all_pts": 7.4, "oil_winkler": 2.89, "wc_winkler": 0.58,
+        },
+    ]
+    df_pass = pd.DataFrame(base_rows)
+    gate_ok = evaluate_h90_promotion_gate(df_pass)
+    assert gate_ok["h90_promoted"] is True
+    assert gate_ok["h90_config_label"] == "decoupled_v3_bounded_gbr50"
+    assert gate_ok["h90_wc_target_mode"] == "koval_residual_bounded"
+    assert gate_ok["h90_wc_residual_bound"] == pytest.approx(0.15)
+    assert gate_ok["h90_wc_blend_weights"] == [0.25, 0.25, 0.5]
+
+    cfg = PipelineConfig()
+    _apply_selected_config(cfg, gate_ok)
+    hc90 = resolve_horizon_config(cfg, 90)
+    assert hc90["wc_target_mode"] == "koval_residual_bounded"
+    assert hc90["wc_residual_bound"] == pytest.approx(0.15)
+    assert hc90["wc_blend_weights"] == (0.25, 0.25, 0.5)
+
+    # Breaching Oil WAPE tolerance (+0.25) across all bounded rows must retain unbounded incumbent
+    df_fail_oil = df_pass.copy()
+    bnd_m = df_fail_oil["wc_target_mode"] == "koval_residual_bounded"
+    df_fail_oil.loc[bnd_m, "oil_all_pct"] = 33.6  # +0.40 over 33.2
+    gate_inc = evaluate_h90_promotion_gate(df_fail_oil)
+    assert gate_inc["h90_promoted"] is True
+    assert gate_inc["h90_config_label"] == "joint_v3_crm_koval_resid"
+    assert gate_inc["h90_wc_target_mode"] == "koval_residual"
+    assert gate_inc["h90_wc_residual_bound"] is None
+
+    # Breaching Oil Winkler tolerance (+0.05) across all bounded rows must retain unbounded incumbent
+    df_fail_wk = df_pass.copy()
+    df_fail_wk.loc[bnd_m, "oil_winkler"] = 2.93  # +0.07 over 2.86
+    gate_inc2 = evaluate_h90_promotion_gate(df_fail_wk)
+    assert gate_inc2["h90_config_label"] == "joint_v3_crm_koval_resid"
+
+
+def test_compute_well_mase_exact_and_zero_denominator():
+    import warnings
+    from volve.metrics import compute_well_mase
+
+    # In-sample diffs: |12-10|=2, |16-12|=4 -> mean=3.0
+    # Test errors: |20-17|=3, |23-29|=6 -> mean=4.5 -> MASE = 1.5
+    mase = compute_well_mase([20.0, 23.0], [17.0, 29.0], [10.0, 12.0, 16.0], seasonal_lag=1)
+    assert mase == pytest.approx(1.5, abs=1e-12)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        m_zero = compute_well_mase([10.0, 12.0], [11.0, 11.0], [5.0, 5.0, 5.0], seasonal_lag=1)
+    assert np.isnan(m_zero) and not caught
+    assert np.isnan(compute_well_mase([], [], [1.0, 2.0]))

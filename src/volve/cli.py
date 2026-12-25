@@ -16,12 +16,15 @@ import pandas as pd
 from volve.calibration import (
     apply_causal_cqr_aci,
     compute_cumulative_oil,
+    evaluate_blind_rolling_calendar_mc,
     evaluate_blind_rolling_portfolio_mc,
     fit_residual_correlation_model,
     simulate_correlated_cumulative_oil,
+    simulate_coupled_calendar_oil,
+    validate_calendar_mc_calibration,
     validate_portfolio_mc_calibration,
 )
-from volve.config import PipelineConfig, resolve_device
+from volve.config import PipelineConfig, resolve_device, seed_everything
 from volve.data import (
     audit_gauge_health,
     build_field_water_injection,
@@ -35,6 +38,7 @@ from volve.evaluation import (
     atomic_save_torch_checkpoint,
     atomic_write_json,
     build_calibration_scoreboard,
+    build_pre_cutoff_calendar_oof_df,
     build_test_scoreboard,
     compare_cqr_modes,
     compute_bootstrap_summary,
@@ -46,6 +50,7 @@ from volve.evaluation import (
     run_ablation_cv,
     run_blend_permutation_importance,
     run_horizon_benchmark,
+    run_multi_origin_backtest,
     run_permutation_importance,
     run_pre_cutoff_cqr_and_dca_checks,
     run_pre_cutoff_cv,
@@ -98,12 +103,14 @@ from volve.uptime import (
 )
 
 ALL_STEPS = ("audit", "physics", "cv", "train", "eval", "calibrate", "calendar_oil", "portfolio_mc", "importance", "horizons")
-EXTRA_STEPS = ("cv_baseline", "cqr_oof", "report")
+EXTRA_STEPS = ("cv_baseline", "cqr_oof", "multi_origin", "report")
 
 
 def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> None:
     cfg.features.target_mode = str(selected.get("target_mode", cfg.features.target_mode))
     cfg.features.wc_target_mode = str(selected.get("wc_target_mode", cfg.features.wc_target_mode))
+    if "wc_residual_bound" in selected and selected["wc_residual_bound"] is not None:
+        cfg.features.wc_residual_bound = float(selected["wc_residual_bound"])
     cfg.features.feature_set = str(selected.get("feature_set", cfg.features.feature_set))
     if "crmp_refine_tau" in selected and selected["crmp_refine_tau"] is not None:
         cfg.features.crmp_refine_tau = bool(selected["crmp_refine_tau"])
@@ -138,6 +145,8 @@ def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> Non
     cfg.calibration.causal_val_warmup = bool(selected.get("causal_val_warmup", cfg.calibration.causal_val_warmup))
     cfg.calibration.asymmetric = bool(selected.get("asymmetric", cfg.calibration.asymmetric))
     cfg.calibration.mc_method = str(selected.get("mc_method", cfg.calibration.mc_method))
+    if "calendar_mc_method" in selected and selected["calendar_mc_method"] is not None:
+        cfg.calibration.calendar_mc_method = str(selected["calendar_mc_method"])
 
     # Optional pre-cutoff horizon-routed H=90 configuration (nested `h90_config` or flat `h90_*` keys)
     h90_nested = selected.get("h90_config")
@@ -168,6 +177,12 @@ def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> Non
         h90_wctm = h90_src.get("wc_target_mode", selected.get("h90_wc_target_mode"))
         if h90_wctm is not None:
             cfg.model.h90_wc_target_mode = str(h90_wctm)
+        h90_wcb = h90_src.get("wc_residual_bound", selected.get("h90_wc_residual_bound"))
+        if h90_wcb is not None:
+            cfg.model.h90_wc_residual_bound = float(h90_wcb)
+        h90_wcbw = h90_src.get("wc_blend_weights", selected.get("h90_wc_blend_weights"))
+        if h90_wcbw is not None:
+            cfg.model.h90_wc_blend_weights = tuple(float(x) for x in h90_wcbw)  # type: ignore[assignment]
 
 
 def _ensure_h90_routing_from_pre_cutoff_cv(
@@ -268,6 +283,7 @@ def _train_or_resume_torch(
     wc_physics_reg_weight: float = 0.0,
     wc_physics_drop_tol: float = 0.05,
     target_kind: str = "joint",
+    is_conv: Optional[bool] = None,
 ):
     if resume:
         hydrate_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
@@ -283,6 +299,8 @@ def _train_or_resume_torch(
                     UserWarning,
                     stacklevel=2,
                 )
+    conv_flag = bool(is_conv) if is_conv is not None else ckpt_path.name.startswith("tcn_")
+    seed_everything(seed, deterministic=not conv_flag)
     m = model_builder()
     m, info = train_torch_model(
         m, X_tr, stat_tr, y_tr, w_tr, X_va, stat_va, y_va,
@@ -357,6 +375,7 @@ def _train_production(
         dataset.meta,
         target_mode=cfg.features.target_mode,
         wc_target_mode=cfg.features.wc_target_mode,
+        wc_residual_bound=cfg.features.wc_residual_bound,
     )
     decoupled = bool(cfg.model.decoupled_targets)
     oil_pr = cfg.model.resolved_oil_pruning() if decoupled else "none"
@@ -367,6 +386,11 @@ def _train_production(
     monotonic = bool(oil_mono and wc_mono)
     wc_phys_reg = float(cfg.model.wc_physics_reg_weight)
     wc_drop_tol = float(cfg.model.wc_physics_drop_tol)
+    wc_bound = (
+        float(cfg.features.wc_residual_bound)
+        if cfg.features.wc_residual_bound is not None
+        else (0.15 if cfg.features.wc_target_mode == "koval_residual_bounded" else None)
+    )
     mono_map = {"oil": oil_mono, "wc": wc_mono}
 
     slices = build_target_feature_slices(
@@ -420,14 +444,16 @@ def _train_production(
                 ("wc", 1, xs_w, st_w, gru_wc_models),
             ):
                 t_mono = mono_map[t_name]
-                t_meta = base_meta | {"target_name": t_name, "target_monotonic": t_mono}
+                t_bound = wc_bound if t_name == "wc" else None
+                t_meta = base_meta | {"target_name": t_name, "target_monotonic": t_mono, "wc_residual_bound": t_bound}
                 m_t, info_t, _ = _train_or_resume_torch(
                     cfg.paths.models_dir / f"gru_{t_name}_h30_seed{sd}.pt",
-                    lambda xs_t=xs_t, st_t=st_t, t_mono=t_mono: SingleTargetQuantileGRU(
+                    lambda xs_t=xs_t, st_t=st_t, t_mono=t_mono, t_bound=t_bound: SingleTargetQuantileGRU(
                         xs_t.shape[2], st_t.shape[1],
                         hidden=cfg.model.hidden_size, num_layers=cfg.model.num_layers,
                         n_q=len(cfg.model.quantiles), gru_dropout=cfg.model.gru_dropout,
                         head_dropout=cfg.model.head_dropout, monotonic_quantiles=t_mono,
+                        wc_residual_bound=t_bound,
                     ),
                     xs_t[tr_mask], st_t[tr_mask], Y_all[tr_mask, t_col], w_all[tr_mask],
                     xs_t[va_mask], st_t[va_mask], Y_all[va_mask, t_col],
@@ -457,14 +483,16 @@ def _train_production(
                     ("wc", 1, xs_w, st_w, tcn_wc_models),
                 ):
                     t_mono = mono_map[t_name]
-                    t_meta = base_meta | {"target_name": t_name, "target_monotonic": t_mono}
+                    t_bound = wc_bound if t_name == "wc" else None
+                    t_meta = base_meta | {"target_name": t_name, "target_monotonic": t_mono, "wc_residual_bound": t_bound}
                     m_t, info_t, _ = _train_or_resume_torch(
                         cfg.paths.models_dir / f"tcn_{t_name}_h30_seed{sd}.pt",
-                        lambda xs_t=xs_t, st_t=st_t, t_mono=t_mono: SingleTargetQuantileTCN(
+                        lambda xs_t=xs_t, st_t=st_t, t_mono=t_mono, t_bound=t_bound: SingleTargetQuantileTCN(
                             xs_t.shape[2], st_t.shape[1],
                             hidden=48, dilations=(1, 2, 4),
                             n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
                             monotonic_quantiles=t_mono,
+                            wc_residual_bound=t_bound,
                         ),
                         xs_t[tr_mask], st_t[tr_mask], Y_all[tr_mask, t_col], w_all[tr_mask],
                         xs_t[va_mask], st_t[va_mask], Y_all[va_mask, t_col],
@@ -494,6 +522,7 @@ def _train_production(
                     hidden=cfg.model.hidden_size, num_layers=cfg.model.num_layers,
                     n_q=len(cfg.model.quantiles), gru_dropout=cfg.model.gru_dropout,
                     head_dropout=cfg.model.head_dropout,
+                    wc_residual_bound=wc_bound,
                 ),
                 X_seq[tr_mask], static_all[tr_mask], Y_all[tr_mask], w_all[tr_mask],
                 X_seq[va_mask], static_all[va_mask], Y_all[va_mask],
@@ -521,6 +550,7 @@ def _train_production(
                         X_seq.shape[2], static_all.shape[1],
                         hidden=48, dilations=(1, 2, 4),
                         n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
+                        wc_residual_bound=wc_bound,
                     ),
                     X_seq[tr_mask], static_all[tr_mask], Y_all[tr_mask], w_all[tr_mask],
                     X_seq[va_mask], static_all[va_mask], Y_all[va_mask],
@@ -634,6 +664,7 @@ def _train_production(
         va_final_q,
         target_mode=cfg.features.target_mode,
         wc_target_mode=cfg.features.wc_target_mode,
+        wc_residual_bound=cfg.features.wc_residual_bound,
     )
     assert val_oof_df["target_date"].max() < pd.Timestamp(cfg.splits.test_cutoff)
     val_oof_path = cfg.paths.models_dir / "val_oof_predictions.csv"
@@ -1005,7 +1036,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     need_main = any(
         s in requested
-        for s in ("train", "eval", "calibrate", "calendar_oil", "portfolio_mc", "importance", "horizons", "cqr_oof", "report")
+        for s in ("train", "eval", "calibrate", "calendar_oil", "portfolio_mc", "importance", "horizons", "cqr_oof", "multi_origin", "report")
     )
     if not need_main:
         print(f"\nDone in {time.perf_counter() - t_total:.1f}s.")
@@ -1170,6 +1201,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             final_raw,
             target_mode=cfg.features.target_mode,
             wc_target_mode=cfg.features.wc_target_mode,
+            wc_residual_bound=cfg.features.wc_residual_bound,
         )
         pred_df["oil_gru_p50"] = gru_oil_q[:, 1]
         pred_df["wc_gru_p50"] = gru_wc_q[:, 1]
@@ -1223,11 +1255,16 @@ def main(argv: Optional[List[str]] = None) -> None:
             "WC Q-HistGBR (pts)": "wc_gbr_p50",
             "WC Q-GRU (pts)": "wc_gru_p50",
         }
+        in_sample_oil_by_well: Dict[str, np.ndarray] = {}
+        for w_name, g_pre in dataset.meta.loc[tr_gbr_mask].groupby("well"):
+            in_sample_oil_by_well[str(w_name)] = g_pre.sort_values("target_date")["oil_actual"].to_numpy(dtype=np.float64)
+
         sb_test = build_test_scoreboard(
             pred_df,
             all_seed_oil_p50=seed_oil_p50,
             extra_oil_cols=extra_oil,
             extra_wc_cols=extra_wc,
+            in_sample_oil_by_well=in_sample_oil_by_well,
         )
         pred_df.to_csv(cfg.paths.tables_dir / "test_predictions.csv", index=False)
         sb_test.to_csv(cfg.paths.tables_dir / "test_scoreboard.csv", index=False)
@@ -1401,17 +1438,72 @@ def main(argv: Optional[List[str]] = None) -> None:
                 custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
             )
             s2_meta_te = cal_s2_ds.meta.loc[s2_te].copy().reset_index(drop=True)
-            s2_oil_q, _ = invert_predictions(
+            s2_oil_q, s2_wc_q = invert_predictions(
                 s2_raw,
                 s2_meta_te,
                 target_mode=cfg.features.target_mode,
                 wc_target_mode=cfg.features.wc_target_mode,
+                wc_residual_bound=cfg.features.wc_residual_bound,
             )
             s2_meta_te["stage2_oil_24h_hat"] = s2_oil_q[:, 1]
             s2_meta_te["regime"] = reg_c.loc[s2_te].to_numpy()
 
+            # Compute strictly causal calibrated Stage-2 active-rate bounds for coupled calendar-day MC
+            s2_cqr_in = pd.DataFrame(
+                {
+                    "well": s2_meta_te["well"].to_numpy(),
+                    "regime": s2_meta_te["regime"].to_numpy(),
+                    "target_date": pd.to_datetime(s2_meta_te["target_date"]),
+                    "lag_date": pd.to_datetime(s2_meta_te["lag_date"]),
+                    "oil_actual": np.where(
+                        s2_meta_te["is_active_target"].to_numpy(dtype=int) == 1,
+                        np.nan_to_num(s2_meta_te["oil_actual"].to_numpy(dtype=np.float64), nan=0.0),
+                        0.0,
+                    ),
+                    "wc_actual": np.clip(
+                        np.nan_to_num(s2_meta_te["wc_actual"].to_numpy(dtype=np.float64), nan=0.5),
+                        0.0,
+                        1.0,
+                    ),
+                    "oil_P90_low": s2_oil_q[:, 0],
+                    "oil_P50_mid": s2_oil_q[:, 1],
+                    "oil_P10_high": s2_oil_q[:, 2],
+                    "wc_P90_low": s2_wc_q[:, 0],
+                    "wc_P50_mid": s2_wc_q[:, 1],
+                    "wc_P10_high": s2_wc_q[:, 2],
+                    "oil_score_valid": (
+                        (s2_meta_te["is_active_target"].to_numpy(dtype=int) == 1)
+                        & np.isfinite(s2_meta_te["oil_actual"].to_numpy(dtype=np.float64))
+                        & (s2_meta_te["oil_actual"].to_numpy(dtype=np.float64) > 1.0)
+                    ),
+                }
+            )
+            warmup_s2 = artifacts.get("val_oof_df") if cfg.calibration.causal_val_warmup else None
+            if warmup_s2 is not None and len(warmup_s2) > 0:
+                warmup_s2 = warmup_s2.copy()
+                warmup_s2["oil_score_valid"] = warmup_s2["oil_actual"].to_numpy(dtype=np.float64) > 1.0
+            s2_cal_df = apply_causal_cqr_aci(
+                s2_cqr_in,
+                horizon_days=cfg.features.horizon_days,
+                alpha=cfg.calibration.alpha,
+                min_hist=cfg.calibration.min_hist,
+                max_hist=cfg.calibration.max_hist,
+                use_aci=cfg.calibration.use_aci,
+                aci_gamma=cfg.calibration.aci_gamma,
+                warmup_df=warmup_s2,
+                asymmetric=cfg.calibration.asymmetric,
+                oil_score_mask_col="oil_score_valid",
+            )
+            s2_meta_te = s2_meta_te.merge(
+                s2_cal_df[["well", "target_date", "oil_P90_cal", "oil_P10_cal"]].rename(
+                    columns={"oil_P90_cal": "stage2_oil_P90_cal", "oil_P10_cal": "stage2_oil_P10_cal"}
+                ),
+                on=["well", "target_date"],
+                how="left",
+            )
+
             merged_6c = up_meta_te.merge(
-                s2_meta_te[["well", "target_date", "regime", "stage2_oil_24h_hat"]],
+                s2_meta_te[["well", "target_date", "regime", "stage2_oil_24h_hat", "stage2_oil_P90_cal", "stage2_oil_P10_cal"]],
                 on=["well", "target_date"],
                 how="inner",
             )
@@ -1597,6 +1689,87 @@ def main(argv: Optional[List[str]] = None) -> None:
             ].to_string(index=False, float_format=lambda x: f"{x:.2f}" if abs(x) < 2 else f"{x:.1f}")
         )
 
+        # Coupled calendar-day Monte Carlo (Uptime x Active Rate)
+        cal_preds_path = cfg.paths.tables_dir / "calendar_oil_predictions.csv"
+        if not cal_preds_path.exists() and artifacts is not None:
+            _run_calendar_oil()
+        if cal_preds_path.exists():
+            cal_pred_te = pd.read_csv(cal_preds_path, parse_dates=["target_date"])
+            up_ds_pre = build_calendar_uptime_dataset(
+                prod_all,
+                field_wi_df,
+                horizon_days=cfg.features.horizon_days,
+                seq_len=cfg.features.seq_len,
+                min_on_stream_hrs=cfg.features.min_on_stream_hrs,
+                min_well_samples=cfg.features.min_well_samples,
+                excluded_producers=cfg.features.excluded_producers,
+            )
+            sel_up_mode = str((saved_sel or {}).get("uptime_model_selected", "naive_trailing_60d"))
+            cal_oof_pre = build_pre_cutoff_calendar_oof_df(
+                up_ds_pre.meta,
+                oof_src,
+                cutoff_date=cfg.splits.test_cutoff,
+                selected_uptime_mode=sel_up_mode,
+            )
+            if len(cal_oof_pre) > 0:
+                cal_mc_oof_df, cal_mc_sel = validate_calendar_mc_calibration(
+                    cal_oof_pre,
+                    oof_rate_df=oof_src,
+                    window_days=(30, 90),
+                    step_days=7,
+                    n_sims=100 if args.smoke else 300,
+                    seed=cfg.calibration.mc_seed,
+                    uptime_methods=("markov_turnaround", "moving_block_uptime"),
+                    rate_method="gaussian_ar1_bias",
+                    block_days=cfg.calibration.mc_block_days,
+                    alpha=cfg.calibration.alpha,
+                    causal_only=True,
+                )
+                cal_mc_oof_df.to_csv(cfg.paths.tables_dir / "calendar_portfolio_mc_oof_validation.csv", index=False)
+                chosen_cal_method = str(
+                    (saved_sel or {}).get("calendar_mc_method", cal_mc_sel or cfg.calibration.calendar_mc_method)
+                )
+                cal_mc_roll_df = evaluate_blind_rolling_calendar_mc(
+                    cal_pred_te,
+                    oof_rate_df=oof_src,
+                    oof_uptime_df=cal_oof_pre,
+                    window_days=(30, 90),
+                    step_days=7,
+                    n_sims=100 if args.smoke else 300,
+                    seed=cfg.calibration.mc_seed,
+                    uptime_methods=("markov_turnaround", "moving_block_uptime"),
+                    rate_method="gaussian_ar1_bias",
+                    block_days=cfg.calibration.mc_block_days,
+                    alpha=cfg.calibration.alpha,
+                )
+                cal_mc_roll_df.to_csv(cfg.paths.tables_dir / "calendar_portfolio_mc_test_rolling.csv", index=False)
+
+                cal_mc_df, _ = simulate_coupled_calendar_oil(
+                    cal_pred_te,
+                    oof_rate_df=oof_src,
+                    oof_uptime_df=cal_oof_pre,
+                    n_sims=cfg.calibration.mc_n_sims,
+                    seed=cfg.calibration.mc_seed,
+                    uptime_method=chosen_cal_method,
+                    rate_method="gaussian_ar1_bias",
+                    block_days=cfg.calibration.mc_block_days,
+                    sm3_to_bbl=cfg.calibration.sm3_to_bbl,
+                )
+                cal_mc_df.to_csv(cfg.paths.tables_dir / "calendar_portfolio_mc.csv", index=False)
+                print(
+                    f"\n=== Coupled Calendar-Day Portfolio MC (uptime_method={chosen_cal_method}, "
+                    f"rate_method=gaussian_ar1_bias, n_sims={cfg.calibration.mc_n_sims}) ==="
+                )
+                print(
+                    cal_mc_df[
+                        [
+                            "Well", "Actual Booked (kSm3)", "Deterministic 2-Stage (kSm3)",
+                            "MC P90 (kSm3)", "MC P50 (kSm3)", "MC P10 (kSm3)",
+                            "P50 Drift (%)", "In Band?",
+                        ]
+                    ].to_string(index=False, float_format=lambda x: f"{x:.2f}" if abs(x) < 2 else f"{x:.1f}")
+                )
+
     if "importance" in requested and artifacts is not None:
         assert dataset is not None and te_mask is not None
         blend_weights = (
@@ -1692,6 +1865,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             sync_dir=sync_dir,
             inj_df=inj_df,
             horizons_override=args.horizons,
+            smoke=args.smoke,
+            merge_existing_ci=args.merge_existing,
         )
         hor_path = cfg.paths.tables_dir / "horizon_benchmark.csv"
         if args.merge_existing and hor_path.exists():
@@ -1702,6 +1877,18 @@ def main(argv: Optional[List[str]] = None) -> None:
         plot_horizon_decay(hor_df, cfg.paths.figures_dir / "horizon_decay.png", show=args.show)
         print("\n=== Multi-Horizon Forecast Decay (7d / 30d / 90d) ===")
         print(hor_df.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
+
+    if "multi_origin" in requested:
+        mo_df = run_multi_origin_backtest(
+            prod_all,
+            field_wi_df,
+            inj_df,
+            cfg,
+            smoke=args.smoke,
+            sync_dir=sync_dir,
+        )
+        print("\n=== Multi-Origin Expanding Backtest ===")
+        print(mo_df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
 
     if "report" in requested:
         report_out = (

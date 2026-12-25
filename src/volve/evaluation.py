@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from volve.backtest import (
+    DEFAULT_MULTI_ORIGINS,
     generate_summary_report,
     merge_horizon_benchmark_df,
     run_horizon_benchmark,
+    run_multi_origin_backtest,
 )
 from volve.cv import (
     _H90_STALE_SELECTED_KEYS,
@@ -18,6 +20,7 @@ from volve.cv import (
     _make_fold_count_summary,
     _run_cv_model_family,
     _run_cv_neural_variant,
+    build_pre_cutoff_calendar_oof_df,
     compute_pre_cutoff_cv_group_importance,
     evaluate_h90_promotion_gate,
     run_ablation_cv,
@@ -39,6 +42,7 @@ from volve.metrics import (
     build_test_scoreboard,
     compare_cqr_modes,
     compute_bootstrap_summary,
+    compute_well_mase,
     hydrate_artifact,
     mean_well_metrics,
     predict_bundle_quantiles,
@@ -48,6 +52,7 @@ from volve.metrics import (
 )
 
 __all__ = [
+    "DEFAULT_MULTI_ORIGINS",
     "_H90_STALE_SELECTED_KEYS",
     "_add_summary_rows",
     "_build_cv_folds",
@@ -67,10 +72,12 @@ __all__ = [
     "atomic_write_json",
     "block_bootstrap_ci",
     "build_calibration_scoreboard",
+    "build_pre_cutoff_calendar_oof_df",
     "build_test_scoreboard",
     "compare_cqr_modes",
     "compute_bootstrap_summary",
     "compute_pre_cutoff_cv_group_importance",
+    "compute_well_mase",
     "evaluate_h90_promotion_gate",
     "generate_summary_report",
     "hydrate_artifact",
@@ -80,6 +87,7 @@ __all__ = [
     "run_ablation_cv",
     "run_blend_permutation_importance",
     "run_horizon_benchmark",
+    "run_multi_origin_backtest",
     "run_permutation_importance",
     "run_pre_cutoff_cqr_and_dca_checks",
     "run_pre_cutoff_cv",
