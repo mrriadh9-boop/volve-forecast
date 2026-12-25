@@ -400,25 +400,25 @@ def get_feature_groups(
     static_names: List[str],
     n_wells_oh: int,
     tab_names: Optional[List[str]] = None,
-) -> Dict[str, Dict[str, object]]:
+) -> Dict[str, Dict[str, Any]]:
     """Build feature-group index mapping dynamically from feature names."""
-    groups: Dict[str, Dict[str, object]] = {
+    groups: Dict[str, Dict[str, Any]] = {
         name: {"seq": [], "stat": [], "tab": [], "label": label}
         for name, label in _GROUP_DISPLAY_LABELS.items()
     }
     for idx, fname in enumerate(seq_names):
         gname = _GROUP_MAP_SEQ.get(fname)
         if gname is not None:
-            groups[gname]["seq"].append(idx)  # type: ignore[union-attr]
+            groups[gname]["seq"].append(idx)
     for idx, fname in enumerate(static_names):
         gname = _GROUP_MAP_STATIC.get(fname)
         if gname is not None:
-            groups[gname]["stat"].append(n_wells_oh + idx)  # type: ignore[union-attr]
+            groups[gname]["stat"].append(n_wells_oh + idx)
     if tab_names is not None:
         for fname in tab_names:
             gname = _GROUP_MAP_TAB.get(fname)
             if gname is not None:
-                groups[gname]["tab"].append(fname)  # type: ignore[union-attr]
+                groups[gname]["tab"].append(fname)
     return {k: v for k, v in groups.items() if v["seq"] or v["stat"] or v["tab"]}
 
 

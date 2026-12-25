@@ -30,7 +30,6 @@ from volve.features import (
     slice_features_for_target,
 )
 from volve.models import (
-    MultiWellGRU,
     PeakAnchoredArpsBaseline,
     PooledQuantileHistGBR,
     QuantileMultiWellGRU,
@@ -250,14 +249,14 @@ def mean_well_metrics(df: pd.DataFrame, scope: str = "All") -> Dict[str, float]:
         w_cov.append(((g["wc_actual"] >= g["wc_P90_low"]) & (g["wc_actual"] <= g["wc_P10_high"])).mean() * 100.0)
         w_wk.append(winkler_interval_score(g["wc_actual"], g["wc_P90_low"], g["wc_P10_high"]))
     return {
-        "oil_naive_pct": float(np.mean(o_nai)),
-        "oil_p50_pct": float(np.mean(o_p50)),
-        "oil_cov_raw": float(np.mean(o_cov)),
-        "oil_winkler_raw": float(np.mean(o_wk)),
-        "wc_naive_pts": float(np.mean(w_nai)),
-        "wc_p50_pts": float(np.mean(w_p50)),
-        "wc_cov_raw": float(np.mean(w_cov)),
-        "wc_winkler_raw": float(np.mean(w_wk)),
+        "oil_naive_pct": float(np.mean(o_nai)) if o_nai else np.nan,
+        "oil_p50_pct": float(np.mean(o_p50)) if o_p50 else np.nan,
+        "oil_cov_raw": float(np.mean(o_cov)) if o_cov else np.nan,
+        "oil_winkler_raw": float(np.mean(o_wk)) if o_wk else np.nan,
+        "wc_naive_pts": float(np.mean(w_nai)) if w_nai else np.nan,
+        "wc_p50_pts": float(np.mean(w_p50)) if w_p50 else np.nan,
+        "wc_cov_raw": float(np.mean(w_cov)) if w_cov else np.nan,
+        "wc_winkler_raw": float(np.mean(w_wk)) if w_wk else np.nan,
     }
 
 
@@ -272,7 +271,7 @@ def _add_summary_rows(df: pd.DataFrame) -> pd.DataFrame:
         sub = df if reg == "All" else df[df["Regime"] == reg]
         if len(sub) == 0:
             continue
-        row = {"Well": label, "Regime": reg}
+        row: Dict[str, Any] = {"Well": label, "Regime": reg}
         for c in num_cols:
             row[c] = float(sub[c].mean())
         summary.append(row)
@@ -291,7 +290,7 @@ def build_test_scoreboard(
     for name in order:
         m_w = (out_df["well"] == name).to_numpy()
         te = out_df.loc[m_w]
-        avg_oil = float(te["oil_actual"].mean())
+        avg_oil = max(float(te["oil_actual"].mean()), 1e-6)
         row: Dict[str, Any] = {
             "Well": name,
             "Regime": te["regime"].iloc[0],
@@ -330,7 +329,7 @@ def build_calibration_scoreboard(cal_df: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for w in order:
         g = cal_df[cal_df["well"] == w]
-        avg_o = float(g["oil_actual"].mean())
+        avg_o = max(float(g["oil_actual"].mean()), 1e-6)
         rows.append(
             {
                 "Well": w,
@@ -359,11 +358,15 @@ def block_bootstrap_ci(
 ) -> Tuple[float, float, float]:
     """Compute point estimate and weekly block-bootstrap 95% CI."""
     point = float(metric_fn(df))
+    if len(df) == 0:
+        return point, np.nan, np.nan
     d_min = df["target_date"].min()
     block_ids = ((df["target_date"] - d_min).dt.days // block_days).to_numpy()
     uniq_blocks = np.unique(block_ids)
     block_indices = [np.where(block_ids == b)[0] for b in uniq_blocks]
     n_blocks = len(block_indices)
+    if n_blocks == 0:
+        return point, np.nan, np.nan
     rng = np.random.default_rng(seed)
     boots = []
     for _ in range(n_boot):
@@ -395,24 +398,18 @@ def compute_bootstrap_summary(cal_df: pd.DataFrame, n_boot: int = 500) -> pd.Dat
         return float((p50 - act) / max(act, 1e-6) * 100.0)
 
     def _oil_cov(g: pd.DataFrame) -> float:
-        return float(
-            np.mean(
-                [
-                    ((sub["oil_actual"] >= sub["oil_P90_cal"]) & (sub["oil_actual"] <= sub["oil_P10_cal"])).mean() * 100.0
-                    for _, sub in g.groupby("well")
-                ]
-            )
-        )
+        vals = [
+            ((sub["oil_actual"] >= sub["oil_P90_cal"]) & (sub["oil_actual"] <= sub["oil_P10_cal"])).mean() * 100.0
+            for _, sub in g.groupby("well")
+        ]
+        return float(np.mean(vals)) if vals else np.nan
 
     def _wc_cov(g: pd.DataFrame) -> float:
-        return float(
-            np.mean(
-                [
-                    ((sub["wc_actual"] >= sub["wc_P90_cal"]) & (sub["wc_actual"] <= sub["wc_P10_cal"])).mean() * 100.0
-                    for _, sub in g.groupby("well")
-                ]
-            )
-        )
+        vals = [
+            ((sub["wc_actual"] >= sub["wc_P90_cal"]) & (sub["wc_actual"] <= sub["wc_P10_cal"])).mean() * 100.0
+            for _, sub in g.groupby("well")
+        ]
+        return float(np.mean(vals)) if vals else np.nan
 
     metrics = [
         ("Oil Mean Error — All 5 (%)", _oil_err),
@@ -858,8 +855,10 @@ def run_pre_cutoff_cv(
                                     g["wc_actual"], g["wc_P90_cal"], g["wc_P10_cal"], alpha=cfg.calibration.alpha
                                 )
                             )
-                        oc, wc = float(np.mean(o_covs)), float(np.mean(w_covs))
-                        owk, wwk = float(np.mean(o_wks)), float(np.mean(w_wks))
+                        oc = float(np.mean(o_covs)) if o_covs else np.nan
+                        wc = float(np.mean(w_covs)) if w_covs else np.nan
+                        owk = float(np.mean(o_wks)) if o_wks else np.nan
+                        wwk = float(np.mean(w_wks)) if w_wks else np.nan
                         # Balance 80% coverage accuracy + Winkler sharpness
                         obj = abs(oc - 80.0) + abs(wc - 80.0) + 2.5 * owk + 5.0 * wwk
                         v_name = f"g={gamma}_min={min_h}_max={max_h}_warm={use_warm}_asym={asym}"
@@ -917,8 +916,10 @@ def run_pre_cutoff_cv(
         warmup_df=None,
         asymmetric=best_asym,
     )
-    o9 = np.mean([((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0 for _, g in cal_9m.groupby("well")])
-    w9 = np.mean([((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0 for _, g in cal_9m.groupby("well")])
+    o9_vals = [((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0 for _, g in cal_9m.groupby("well")]
+    w9_vals = [((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0 for _, g in cal_9m.groupby("well")]
+    o9 = float(np.mean(o9_vals)) if o9_vals else np.nan
+    w9 = float(np.mean(w9_vals)) if w9_vals else np.nan
     print(f"  [Diagnostic 9-mo cold OOF] Oil Cov={o9:.1f}%, WC Cov={w9:.1f}%")
 
     exp_df = pd.DataFrame(exp_rows)
@@ -977,15 +978,15 @@ def summarize_cqr_dataframe(
         "Split": split_label,
         "Mode": mode_label,
         "Rows": int(len(cal_df)),
-        "Oil Cov (%)": float(np.mean(o_covs)),
-        "Oil Width (Sm3/d)": float(np.mean(o_widths)),
-        "Oil Winkler (log)": float(np.mean(o_wks)),
+        "Oil Cov (%)": float(np.mean(o_covs)) if o_covs else np.nan,
+        "Oil Width (Sm3/d)": float(np.mean(o_widths)) if o_widths else np.nan,
+        "Oil Winkler (log)": float(np.mean(o_wks)) if o_wks else np.nan,
         "F-11 Oil Cov (%)": float(f11_cov),
         "F-11 Oil Width (Sm3/d)": float(f11_width),
         "F-11 Max P10 (Sm3/d)": float(f11_max_p10),
-        "WC Cov (%)": float(np.mean(w_covs)),
-        "WC Width (pts)": float(np.mean(w_widths)),
-        "WC Winkler": float(np.mean(w_wks)),
+        "WC Cov (%)": float(np.mean(w_covs)) if w_covs else np.nan,
+        "WC Width (pts)": float(np.mean(w_widths)) if w_widths else np.nan,
+        "WC Winkler": float(np.mean(w_wks)) if w_wks else np.nan,
     }
 
 
@@ -1328,9 +1329,12 @@ def run_blend_permutation_importance(
         for _, idx_w in well_indices.items():
             yo = meta_te["oil_actual"].to_numpy()[idx_w]
             yw = meta_te["wc_actual"].to_numpy()[idx_w]
-            o_errs.append(mean_absolute_error(yo, p_oil[idx_w]) / yo.mean() * 100.0)
+            o_errs.append(mean_absolute_error(yo, p_oil[idx_w]) / max(float(yo.mean()), 1e-6) * 100.0)
             w_errs.append(mean_absolute_error(yw, p_wc[idx_w]) * 100.0)
-        return float(np.mean(o_errs)), float(np.mean(w_errs))
+        return (
+            float(np.mean(o_errs)) if o_errs else np.nan,
+            float(np.mean(w_errs)) if w_errs else np.nan,
+        )
 
     base_oil, base_wc = _eval_blend(X_seq_te, static_te, X_tab_te)
     rng = np.random.default_rng(seed)
@@ -1360,10 +1364,10 @@ def run_blend_permutation_importance(
             {
                 "Feature Group": gname,
                 "Short Label": str(info["label"]),
-                "Delta Oil Err (%)": float(np.mean(d_oil)),
-                "Oil Std (%)": float(np.std(d_oil)),
-                "Delta WC Err (pts)": float(np.mean(d_wc)),
-                "WC Std (pts)": float(np.std(d_wc)),
+                "Delta Oil Err (%)": float(np.mean(d_oil)) if d_oil else np.nan,
+                "Oil Std (%)": float(np.std(d_oil)) if d_oil else np.nan,
+                "Delta WC Err (pts)": float(np.mean(d_wc)) if d_wc else np.nan,
+                "WC Std (pts)": float(np.std(d_wc)) if d_wc else np.nan,
                 "Baseline Oil Err (%)": base_oil,
                 "Baseline WC Err (pts)": base_wc,
             }
@@ -1431,12 +1435,15 @@ def run_permutation_importance(
         p_oil = oil_q[:, 1]
         p_wc = wc_q[:, 1]
         o_errs, w_errs = [], []
-        for w, idx_w in well_indices.items():
+        for _w, idx_w in well_indices.items():
             yo = meta_te["oil_actual"].to_numpy()[idx_w]
             yw = meta_te["wc_actual"].to_numpy()[idx_w]
-            o_errs.append(mean_absolute_error(yo, p_oil[idx_w]) / yo.mean() * 100.0)
+            o_errs.append(mean_absolute_error(yo, p_oil[idx_w]) / max(float(yo.mean()), 1e-6) * 100.0)
             w_errs.append(mean_absolute_error(yw, p_wc[idx_w]) * 100.0)
-        return float(np.mean(o_errs)), float(np.mean(w_errs))
+        return (
+            float(np.mean(o_errs)) if o_errs else np.nan,
+            float(np.mean(w_errs)) if w_errs else np.nan,
+        )
 
     base_oil, base_wc = _eval_ensemble(X_seq_te, static_te)
     rng = np.random.default_rng(seed)
@@ -1462,10 +1469,10 @@ def run_permutation_importance(
             {
                 "Feature Group": gname,
                 "Short Label": str(info["label"]),
-                "Delta Oil Err (%)": float(np.mean(d_oil)),
-                "Oil Std (%)": float(np.std(d_oil)),
-                "Delta WC Err (pts)": float(np.mean(d_wc)),
-                "WC Std (pts)": float(np.std(d_wc)),
+                "Delta Oil Err (%)": float(np.mean(d_oil)) if d_oil else np.nan,
+                "Oil Std (%)": float(np.std(d_oil)) if d_oil else np.nan,
+                "Delta WC Err (pts)": float(np.mean(d_wc)) if d_wc else np.nan,
+                "WC Std (pts)": float(np.std(d_wc)) if d_wc else np.nan,
                 "Baseline Oil Err (%)": base_oil,
                 "Baseline WC Err (pts)": base_wc,
             }
@@ -2769,7 +2776,7 @@ def run_horizon_benchmark(
             o_nai, o_gbr, o_gru, o_bl, o_ph = [], [], [], [], []
             w_nai, w_gbr, w_gru, w_bl, w_ph = [], [], [], [], []
             for _, gw in sub_df.groupby("well"):
-                ao = float(gw["oil_actual"].mean())
+                ao = max(float(gw["oil_actual"].mean()), 1e-6)
                 o_nai.append(mean_absolute_error(gw["oil_actual"], gw["anchor_oil"]) / ao * 100.0)
                 o_gbr.append(mean_absolute_error(gw["oil_actual"], gw["oil_gbr"]) / ao * 100.0)
                 o_gru.append(mean_absolute_error(gw["oil_actual"], gw["oil_gru"]) / ao * 100.0)
@@ -2783,6 +2790,8 @@ def run_horizon_benchmark(
                     o_ph.append(mean_absolute_error(gw["oil_actual"], gw["oil_phys"]) / ao * 100.0)
                     w_ph.append(mean_absolute_error(gw["wc_actual"], gw["wc_phys"]) * 100.0)
 
+            if not o_nai:
+                continue
             on_m, og_m, or_m = float(np.mean(o_nai)), float(np.mean(o_gbr)), float(np.mean(o_gru))
             row: Dict[str, Any] = {
                 "Horizon (days)": H,
@@ -2793,19 +2802,21 @@ def run_horizon_benchmark(
                 "Oil Naive (%)": on_m,
                 "Oil Q-HistGBR (%)": og_m,
                 "Oil Q-GRU (%)": or_m,
-                "GRU vs Naive (%)": (1.0 - or_m / on_m) * 100.0,
-                "WC Naive (pts)": float(np.mean(w_nai)),
-                "WC Q-HistGBR (pts)": float(np.mean(w_gbr)),
-                "WC Q-GRU (pts)": float(np.mean(w_gru)),
+                "GRU vs Naive (%)": (1.0 - or_m / on_m) * 100.0 if on_m > 1e-12 else np.nan,
+                "WC Naive (pts)": float(np.mean(w_nai)) if w_nai else np.nan,
+                "WC Q-HistGBR (pts)": float(np.mean(w_gbr)) if w_gbr else np.nan,
+                "WC Q-GRU (pts)": float(np.mean(w_gru)) if w_gru else np.nan,
             }
             if has_phys:
-                row["Oil CRMP+Koval (%)"] = float(np.mean(o_ph))
-                row["WC Koval (pts)"] = float(np.mean(w_ph))
+                row["Oil CRMP+Koval (%)"] = float(np.mean(o_ph)) if o_ph else np.nan
+                row["WC Koval (pts)"] = float(np.mean(w_ph)) if w_ph else np.nan
             if has_blend:
-                ob_m = float(np.mean(o_bl))
+                ob_m = float(np.mean(o_bl)) if o_bl else np.nan
                 row["Oil Blend (%)"] = ob_m
-                row["Blend vs Naive (%)"] = (1.0 - ob_m / on_m) * 100.0
-                row["WC Blend (pts)"] = float(np.mean(w_bl))
+                row["Blend vs Naive (%)"] = (
+                    (1.0 - ob_m / on_m) * 100.0 if (on_m > 1e-12 and np.isfinite(ob_m)) else np.nan
+                )
+                row["WC Blend (pts)"] = float(np.mean(w_bl)) if w_bl else np.nan
             h_rows.append(row)
 
         if resume or sync_dir is not None:
@@ -2997,8 +3008,12 @@ def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
         ).strip()
         if branch and branch not in {"HEAD", "main", "master", ver_label, f"{ver_label}-dev"}:
             ver_label = f"{ver_label} ({branch})"
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        warnings.warn(
+            f"Could not determine git branch for summary report ({type(exc).__name__}: {exc}); omitting branch tag.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     tables = cfg.paths.tables_dir
     try:

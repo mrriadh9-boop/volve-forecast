@@ -539,3 +539,35 @@ def test_mode2_dynamic_val_start_custom_tcut() -> None:
     sb = res["scoreboard_df"]
     expected_obs = float(obs_df.loc[obs_df["month_start"] >= pd.Timestamp(custom_tcut), "oil_vol_obs"].sum() / 1000.0)
     assert np.allclose(sb["field_cum_oil_obs_ksm3"].to_numpy(dtype=float), expected_obs, atol=1e-3)
+
+
+def test_norne_cli_help_parse_args_and_runtime_warning(tmp_path) -> None:
+    """Verify norne_benchmark CLI --help exits cleanly, NORNE_TCUT is str, and corrupt opm_report warns."""
+    import subprocess
+    import sys
+
+    from volve.norne_benchmark import NORNE_TCUT, OPM_RUNTIME_SEC, _load_opm_runtime_sec, parse_args
+
+    assert isinstance(NORNE_TCUT, str) and NORNE_TCUT == "2005-09-01"
+
+    ns = parse_args(["--norne-dir", str(tmp_path), "--t-cut", "2004-06-01", "--seeds", "1", "2", "--max-epochs", "5"])
+    assert ns.norne_dir == str(tmp_path)
+    assert ns.t_cut == "2004-06-01"
+    assert ns.seeds == [1, 2]
+    assert ns.max_epochs == 5
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "volve.norne_benchmark", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"norne_benchmark --help failed: {proc.stderr}"
+    assert "--norne-dir" in proc.stdout and "--t-cut" in proc.stdout
+
+    # Malformed opm_report.md emits UserWarning and falls back to OPM_RUNTIME_SEC
+    (tmp_path / "opm_report.md").write_text("Case Timings (s): `{'case0_hist_ref': 'not_a_float'}`\n", encoding="utf-8")
+    with pytest.warns(UserWarning, match="Failed to parse OPM runtime timings"):
+        timings = _load_opm_runtime_sec(tmp_path)
+    assert timings == OPM_RUNTIME_SEC

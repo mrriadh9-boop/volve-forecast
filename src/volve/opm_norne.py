@@ -482,7 +482,7 @@ def parse_norne_schedule_dates_and_wells(
                     )
                     if not is_file:
                         state["missing_includes"].append(raw_inc)
-                    elif should_expand:
+                    elif should_expand and resolved is not None:
                         _parse_file(resolved, depth=depth + 1)
                 continue
 
@@ -2021,7 +2021,7 @@ def extract_native_step_panel(
     src_days = (src_dates - src_dates[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
 
     use_target = target_dates is not None and len(target_dates) >= 2
-    if use_target:
+    if target_dates is not None and len(target_dates) >= 2:
         out_dates = pd.DatetimeIndex(sorted({pd.Timestamp(d) for d in target_dates}))
         out_days = (out_dates - src_dates[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
     else:
@@ -2059,6 +2059,10 @@ def extract_native_step_panel(
                 dv_o[1:] = np.diff(c_o_sim)
                 dv_w[1:] = np.diff(c_w_sim)
 
+        woprh: Optional[np.ndarray] = None
+        wwprh: Optional[np.ndarray] = None
+        dv_oh: Optional[np.ndarray] = None
+        dv_wh: Optional[np.ndarray] = None
         if include_history:
             c_o_obs, _ = _cumulative_from_vector_or_trapezoid(src_days, df, f"WOPTH:{well}", f"WOPRH:{well}")
             c_w_obs, _ = _cumulative_from_vector_or_trapezoid(src_days, df, f"WWPTH:{well}", f"WWPRH:{well}")
@@ -2079,8 +2083,6 @@ def extract_native_step_panel(
                 if len(out_dates) > 1:
                     dv_oh[1:] = np.diff(c_o_obs)
                     dv_wh[1:] = np.diff(c_w_obs)
-        else:
-            woprh = wwprh = dv_oh = dv_wh = None
 
         for idx in range(len(out_dates)):
             liq_s = wopr[idx] + wwpr[idx]

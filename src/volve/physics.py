@@ -447,6 +447,7 @@ class CRMPModel:
             }
             q0_vec, f_mat, J_vec, stage2_ok, stage2_status = _solve_stage2_slsqp(well_linear, init_th_1)
             tau_final: Dict[str, float] = {w: float(fitted_stage1[w][0]) for w in opt_wells}
+            tau_ref_status_map: Dict[str, Tuple[bool, int]] = {w: (True, 0) for w in opt_wells}
 
             if self.refine_tau:
                 well_linear_ref: Dict[str, Tuple[np.ndarray, np.ndarray, bool, float, int]] = {}
@@ -495,6 +496,16 @@ class CRMPModel:
                     lb_t = [tau_lo, 0.0] + ([0.0] if use_bhp else [])
                     ub_t = [tau_hi, max(3.0 * q_max, 100.0)] + ([self.j_max] if use_bhp else [])
                     res_t = least_squares(_resid_tau, x0_t, bounds=(lb_t, ub_t), max_nfev=150)
+                    ref_ok = bool(res_t.success)
+                    ref_status = int(res_t.status)
+                    if not ref_ok:
+                        warnings.warn(
+                            f"CRMPModel Stage-2 tau refinement least_squares did not converge for well '{w}' "
+                            f"(status={ref_status}, message={getattr(res_t, 'message', '')!r}).",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                    tau_ref_status_map[w] = (ref_ok, ref_status)
                     tau_new = float(np.clip(res_t.x[0], tau_lo, tau_hi))
                     q0_new = float(max(0.0, res_t.x[1]))
                     J_new = float(max(0.0, res_t.x[-1])) if use_bhp else 0.0
@@ -518,8 +529,16 @@ class CRMPModel:
                 use_bhp = fitted_stage1[w][4]
                 stage1_ok = fitted_stage1[w][5]
                 stage1_status = fitted_stage1[w][6]
-                well_conv = bool(stage1_ok and stage2_ok)
-                well_status = 0 if well_conv else (stage2_status if not stage2_ok else stage1_status)
+                ref_ok, ref_status = tau_ref_status_map[w]
+                well_conv = bool(stage1_ok and ref_ok and stage2_ok)
+                if well_conv:
+                    well_status = 0
+                elif not stage2_ok:
+                    well_status = stage2_status
+                elif not ref_ok:
+                    well_status = ref_status
+                else:
+                    well_status = stage1_status
                 A, y_obs, _, _, n_act = well_linear[w]
                 th = np.concatenate([[q0_vec[wi_idx]], f_mat[wi_idx], [J_vec[wi_idx]]])
                 r = A @ th - y_obs

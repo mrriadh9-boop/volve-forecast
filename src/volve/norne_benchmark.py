@@ -13,6 +13,7 @@ Two explicitly separated modes share the exact monthly volume-weighted cohort
 
 from __future__ import annotations
 
+import argparse
 import ast
 import datetime as dt
 import re
@@ -34,7 +35,6 @@ from volve.calibration import (
     MC_LOG_CLIP_LO,
     _cap_mc_log_scales,
     _clipped_split_lognormal_log_shift,
-    _enforce_raw_monotonicity,
     _extract_log_scales,
     _project_psd_corr,
     _project_psd_cov,
@@ -66,7 +66,7 @@ from volve.physics import (
 # Locked Norne Benchmark Constants
 # ---------------------------------------------------------------------------
 
-NORNE_TCUT: str = NORNE_DEFAULT_TCUT
+NORNE_TCUT: str = NORNE_DEFAULT_TCUT.isoformat()
 NORNE_SCORED_WELLS: Tuple[str, ...] = (
     "B-1H",
     "B-2H",
@@ -151,8 +151,13 @@ def _load_opm_runtime_sec(opm_dir: Optional[Path | str]) -> Dict[str, Tuple[floa
                     if cn in parsed:
                         r_sec = float(parsed[cn])
                         timings[cn] = (h_sec, r_sec, h_sec + r_sec)
-    except (OSError, ValueError, SyntaxError, TypeError):
-        pass
+    except (OSError, ValueError, SyntaxError, TypeError) as exc:
+        warnings.warn(
+            f"Failed to parse OPM runtime timings from {report_path} ({type(exc).__name__}: {exc}); "
+            "falling back to default OPM_RUNTIME_SEC.",
+            UserWarning,
+            stacklevel=2,
+        )
     return timings
 
 # Pre-cutoff 3-fold expanding CV windows (strictly < 2005-09-01; 6 months each)
@@ -630,7 +635,10 @@ class MonthlyCRMPKovalModel:
                 tau = ti["tau"]
                 t_idx = np.arange(len(q_sub), dtype=np.float64)
                 dec = np.exp(-t_idx / tau)
-                inj_term = sum(f_proj[j] * _crm_exp_filter(I_sub[:, j], tau) for j in range(n_inj))
+                inj_term = sum(
+                    (f_proj[j] * _crm_exp_filter(I_sub[:, j], tau) for j in range(n_inj)),
+                    np.zeros(len(q_sub), dtype=np.float64),
+                )
                 y_fit = q_sub[act_sub]
                 d_fit = dec[act_sub]
                 denom_d = float(np.dot(d_fit, d_fit))
@@ -1856,7 +1864,9 @@ def simulate_monthly_correlated_cumulative_oil(
     pooled_phi = float(np.mean(valid_p)) if valid_p else 0.40
     phi_vec = np.array(
         [
-            pooled_phi if raw_phis[i] is None else float(np.clip((n_pairs[i] / (n_pairs[i] + 8.0)) * raw_phis[i] + (8.0 / (n_pairs[i] + 8.0)) * pooled_phi, 0.0, 0.90))
+            pooled_phi
+            if (p_raw := raw_phis[i]) is None
+            else float(np.clip((n_pairs[i] / (n_pairs[i] + 8.0)) * p_raw + (8.0 / (n_pairs[i] + 8.0)) * pooled_phi, 0.0, 0.90))
             for i in range(n_w)
         ],
         dtype=np.float64,
@@ -2789,8 +2799,58 @@ def run_norne_benchmark(
     return {"mode1": mode1_res, "mode2": mode2_res, "per_well_cmp": per_well_cmp}
 
 
-if __name__ == "__main__":
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parse CLI arguments for the Norne Mode 1 + Mode 2 benchmark runner."""
+    parser = argparse.ArgumentParser(
+        description="Run the Norne head-to-head benchmark (Mode 1 open-loop + Mode 2 rolling monthly)."
+    )
+    parser.add_argument(
+        "--norne-dir",
+        default="outputs/norne",
+        help="Directory containing Norne observed/OPM CSVs and destination for outputs (default: outputs/norne).",
+    )
+    parser.add_argument(
+        "--raw-summary-csv",
+        default=None,
+        help="Optional path to raw norne_history_summary.csv for rebuilding monthly injector totals.",
+    )
+    parser.add_argument(
+        "--t-cut",
+        default=NORNE_TCUT,
+        help=f"Blind forecast cutoff date YYYY-MM-DD (default: {NORNE_TCUT}).",
+    )
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        default=[42, 43, 44],
+        help="Random seeds for Mode 2 GRU/TCN ensembles (default: 42 43 44).",
+    )
+    parser.add_argument(
+        "--max-epochs",
+        type=int,
+        default=60,
+        help="Maximum training epochs for Mode 2 neural models (default: 60).",
+    )
+    return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    """CLI entrypoint for `python -m volve.norne_benchmark`."""
+    args = parse_args(argv)
     t_start = time.perf_counter()
-    res = run_norne_benchmark()
+    run_norne_benchmark(
+        norne_dir=args.norne_dir,
+        raw_summary_csv=args.raw_summary_csv,
+        t_cut=args.t_cut,
+        seeds=tuple(args.seeds),
+        max_epochs=int(args.max_epochs),
+    )
+    report_path = Path(args.norne_dir) / "summary_report.md"
     print(f"\n[DONE] Norne benchmark completed in {time.perf_counter() - t_start:.1f}s")
-    print(Path("outputs/norne/summary_report.md").read_text(encoding="utf-8"))
+    if report_path.is_file():
+        print(report_path.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    main()

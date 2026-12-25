@@ -141,6 +141,7 @@ def test_checkpoint_and_scaler_reload_parity(tmp_path):
     Y = make_targets(ds.meta, "median_log")
     cfg = ModelConfig(max_epochs=2, batch_size=32, use_amp=False)
     device = torch.device("cpu")
+    torch.manual_seed(0)
     m = QuantileMultiWellGRU(X_seq.shape[2], st_all.shape[1], hidden=16)
     m, _ = train_torch_model(
         m,
@@ -220,6 +221,7 @@ def test_predict_torch_model_restores_cudnn_deterministic():
     try:
         torch.backends.cudnn.deterministic = True
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        torch.manual_seed(0)
         m = QuantileMultiWellTCN(15, 8, hidden=16)
         x = np.random.default_rng(0).normal(size=(8, 30, 15)).astype(np.float32)
         s = np.random.default_rng(1).normal(size=(8, 8)).astype(np.float32)
@@ -268,6 +270,7 @@ def test_single_target_train_and_checkpoint_reload_parity(tmp_path, cls):
 
     cfg = ModelConfig(max_epochs=2, batch_size=32, use_amp=False)
     device = torch.device("cpu")
+    torch.manual_seed(0)
     m = cls(X_seq.shape[2], st_all.shape[1], hidden=16, n_q=3, monotonic_quantiles=True)
     m, _ = train_torch_model(
         m,
