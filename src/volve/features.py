@@ -152,25 +152,51 @@ def build_target_feature_slices(
     pruning_preset: str = "none",
     oil_pruning_preset: Optional[str] = None,
     wc_pruning_preset: Optional[str] = None,
+    custom_pruning_spec: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, TargetFeatureSlice]:
     """Build strictly causal target-specific feature slices preserving leading well one-hot columns."""
     preset_map = {
         "oil": oil_pruning_preset or pruning_preset,
         "wc": wc_pruning_preset or pruning_preset,
     }
+    valid_names = sorted(list(PRUNING_PRESETS) + ["cv_derived"])
     for t_name, p_name in preset_map.items():
-        if p_name not in PRUNING_PRESETS:
+        if p_name == "cv_derived":
+            if (
+                custom_pruning_spec is None
+                or not isinstance(custom_pruning_spec, dict)
+                or t_name not in custom_pruning_spec
+            ):
+                raise ValueError(
+                    f"pruning_preset='cv_derived' for {t_name} requires `custom_pruning_spec` "
+                    f"containing key {t_name!r}."
+                )
+            cfg_t_check = custom_pruning_spec[t_name]
+            for key in ("drop_seq", "drop_static", "drop_tab"):
+                entries = cfg_t_check.get(key, ())
+                if not all(isinstance(x, str) for x in entries):
+                    raise TypeError(
+                        f"custom_pruning_spec[{t_name!r}][{key!r}] must contain only str feature names, "
+                        f"got {list(entries)!r}."
+                    )
+        elif p_name not in PRUNING_PRESETS:
             raise ValueError(
                 f"Unsupported pruning_preset for {t_name}: {p_name!r}. "
-                f"Expected one of {sorted(PRUNING_PRESETS)}."
+                f"Expected one of {valid_names}."
             )
     slices: Dict[str, TargetFeatureSlice] = {}
     for target in ("oil", "wc"):
         p_name = preset_map[target]
-        cfg_t = PRUNING_PRESETS[p_name][target]
-        drop_seq = set(cfg_t["drop_seq"])
-        drop_static = set(cfg_t["drop_static"])
-        drop_tab = set(cfg_t["drop_tab"])
+        if p_name == "cv_derived":
+            cfg_t = custom_pruning_spec[target]  # type: ignore[index]
+            drop_seq = set(cfg_t.get("drop_seq", ()))
+            drop_static = set(cfg_t.get("drop_static", ()))
+            drop_tab = set(cfg_t.get("drop_tab", ()))
+        else:
+            cfg_t = PRUNING_PRESETS[p_name][target]
+            drop_seq = set(cfg_t["drop_seq"])
+            drop_static = set(cfg_t["drop_static"])
+            drop_tab = set(cfg_t["drop_tab"])
 
         seq_idx = [i for i, n in enumerate(seq_names) if n not in drop_seq]
         kept_seq_names = [seq_names[i] for i in seq_idx]
@@ -260,6 +286,9 @@ def _resolve_physics_models_for_v3(
     physics_fit_cutoff: Optional[str],
     horizon_days: int,
     min_on_stream_hrs: float,
+    crmp_refine_tau: bool = False,
+    koval_throughput_mode: str = "produced_liquid",
+    koval_k_ridge: float = 0.0,
 ) -> Tuple[Any, Any, Dict[str, pd.DataFrame]]:
     """Validate zero-leakage preconditions and compute causal CRMP+Koval daily tables."""
     from volve.physics import CRMPModel, KovalFractionalFlowModel, compute_crmp_features
@@ -272,10 +301,13 @@ def _resolve_physics_models_for_v3(
                 "feature_set='v3_crm_physics' requires either pre-fitted `(crmp_model, koval_model)` "
                 "or an explicit `physics_fit_cutoff` to prevent full-series leakage."
             )
-        crmp_model = CRMPModel().fit(prod_filtered, inj_df, fit_cutoff=physics_fit_cutoff)
-        koval_model = KovalFractionalFlowModel().fit(
-            prod_filtered, crmp_model, inj_df, fit_cutoff=physics_fit_cutoff
+        crmp_model = CRMPModel(refine_tau=crmp_refine_tau).fit(
+            prod_filtered, inj_df, fit_cutoff=physics_fit_cutoff
         )
+        koval_model = KovalFractionalFlowModel(
+            throughput_mode=koval_throughput_mode,
+            k_ridge=koval_k_ridge,
+        ).fit(prod_filtered, crmp_model, inj_df, fit_cutoff=physics_fit_cutoff)
     phys_daily = compute_crmp_features(
         prod_filtered,
         inj_df,
@@ -285,6 +317,45 @@ def _resolve_physics_models_for_v3(
         min_on_stream_hrs=min_on_stream_hrs,
     )
     return crmp_model, koval_model, phys_daily
+
+
+def _row_crmp_koval_features_with_pred(
+    well: str,
+    dt_days: float,
+    anchor_oil: float,
+    anchor_wc: float,
+    eff_inj_we: float,
+    vrr_we: float,
+    cum_liq_lag: float,
+    crmp_model: Any,
+    koval_model: Any,
+) -> Tuple[float, float, float, float, float, float]:
+    """Row-level strictly causal `(crm_eff_inj, crm_vrr_30d, crm_log_oil_ratio, koval_wc_delta, koval_wc_resid, koval_wc_pred)`."""
+    anc_o = max(0.0, float(anchor_oil))
+    anc_w = float(np.clip(anchor_wc, 0.0, 0.999))
+    q_anc_liq = anc_o / max(1.0 - anc_w, 0.02)
+
+    cp = crmp_model.producer_params.get(well)
+    kp = koval_model.producer_params.get(well)
+    tau_j = float(cp.tau_days) if cp is not None else 90.0
+    e = float(np.exp(-max(0.0, dt_days) / max(tau_j, 1e-6)))
+    q_liq_p = max(0.0, q_anc_liq * e + (1.0 - e) * eff_inj_we)
+    throughput_mode = getattr(koval_model, "throughput_mode", "produced_liquid")
+    if throughput_mode == "allocated_injection":
+        dW = max(max(0.0, dt_days) * eff_inj_we, 0.0)
+    else:
+        dW = max(max(0.0, dt_days) * eff_inj_we + tau_j * (q_anc_liq - eff_inj_we) * (1.0 - e), 0.0)
+
+    K_val = float(kp.K_val) if kp is not None else 2.0
+    V_p = float(max(kp.V_p, 1.0)) if kp is not None else 1e6
+    wc_at_lag = float(koval_model.koval_fw(cum_liq_lag / V_p, K_val))
+    td_eq = koval_model.koval_invert_td(anc_w, K_val) if anc_w > 0.005 else (cum_liq_lag / V_p)
+    wc_p = float(koval_model.koval_fw(td_eq + dW / V_p, K_val))
+    wc_del = float(np.clip(wc_p - anc_w, 0.0, 0.5))
+    wc_res = float(np.clip(anc_w - wc_at_lag, -1.0, 1.0))
+    q_oil_p = max(0.0, q_liq_p * (1.0 - wc_p))
+    log_ratio = float(np.clip(np.log(max(q_oil_p, 1.0) / max(anc_o, 1.0)), -1.5, 1.5))
+    return float(eff_inj_we), float(vrr_we), log_ratio, wc_del, wc_res, float(np.clip(wc_p, 0.0, 1.0))
 
 
 def _row_crmp_koval_features(
@@ -299,27 +370,10 @@ def _row_crmp_koval_features(
     koval_model: Any,
 ) -> Tuple[float, float, float, float, float]:
     """Row-level strictly causal (crm_eff_inj, crm_vrr_30d, crm_log_oil_ratio, koval_wc_delta, koval_wc_resid)."""
-    anc_o = max(0.0, float(anchor_oil))
-    anc_w = float(np.clip(anchor_wc, 0.0, 0.999))
-    q_anc_liq = anc_o / max(1.0 - anc_w, 0.02)
-
-    cp = crmp_model.producer_params.get(well)
-    kp = koval_model.producer_params.get(well)
-    tau_j = float(cp.tau_days) if cp is not None else 90.0
-    e = float(np.exp(-max(0.0, dt_days) / max(tau_j, 1e-6)))
-    q_liq_p = max(0.0, q_anc_liq * e + (1.0 - e) * eff_inj_we)
-    dW = max(max(0.0, dt_days) * eff_inj_we + tau_j * (q_anc_liq - eff_inj_we) * (1.0 - e), 0.0)
-
-    K_val = float(kp.K_val) if kp is not None else 2.0
-    V_p = float(max(kp.V_p, 1.0)) if kp is not None else 1e6
-    wc_at_lag = float(koval_model.koval_fw(cum_liq_lag / V_p, K_val))
-    td_eq = koval_model.koval_invert_td(anc_w, K_val) if anc_w > 0.005 else (cum_liq_lag / V_p)
-    wc_p = float(koval_model.koval_fw(td_eq + dW / V_p, K_val))
-    wc_del = float(np.clip(wc_p - anc_w, 0.0, 0.5))
-    wc_res = float(np.clip(anc_w - wc_at_lag, -1.0, 1.0))
-    q_oil_p = max(0.0, q_liq_p * (1.0 - wc_p))
-    log_ratio = float(np.clip(np.log(max(q_oil_p, 1.0) / max(anc_o, 1.0)), -1.5, 1.5))
-    return float(eff_inj_we), float(vrr_we), log_ratio, wc_del, wc_res
+    eff, vrr, lr, wcd, wcr, _ = _row_crmp_koval_features_with_pred(
+        well, dt_days, anchor_oil, anchor_wc, eff_inj_we, vrr_we, cum_liq_lag, crmp_model, koval_model
+    )
+    return eff, vrr, lr, wcd, wcr
 
 
 def build_horizon_dataset(
@@ -336,6 +390,9 @@ def build_horizon_dataset(
     crmp_model: Optional[Any] = None,
     koval_model: Optional[Any] = None,
     physics_fit_cutoff: Optional[str] = None,
+    crmp_refine_tau: bool = False,
+    koval_throughput_mode: str = "produced_liquid",
+    koval_k_ridge: float = 0.0,
 ) -> HorizonDataset:
     """Build strictly causal H-day-ahead sequence + tabular dataset across producers.
 
@@ -369,7 +426,16 @@ def build_horizon_dataset(
     phys_daily_map: Dict[str, pd.DataFrame] = {}
     if use_v3:
         crmp_model, koval_model, phys_daily_map = _resolve_physics_models_for_v3(
-            prod_filtered, inj_df, crmp_model, koval_model, physics_fit_cutoff, horizon_days, min_on_stream_hrs
+            prod_filtered,
+            inj_df,
+            crmp_model,
+            koval_model,
+            physics_fit_cutoff,
+            horizon_days,
+            min_on_stream_hrs,
+            crmp_refine_tau=crmp_refine_tau,
+            koval_throughput_mode=koval_throughput_mode,
+            koval_k_ridge=koval_k_ridge,
         )
 
     for name, grp in prod_filtered.groupby("NPD_WELL_BORE_NAME", sort=True):
@@ -608,9 +674,10 @@ def build_horizon_dataset(
                     o_std_rel,
                     float(whp_std_14d_arr[lag_pos]),
                 ])
+            koval_wc_pred_val: Optional[float] = None
             if use_v3:
                 w_end_pos_h = pos - horizon_days
-                r_eff, r_vrr, r_lr, r_wcd, r_wcr = _row_crmp_koval_features(
+                r_eff, r_vrr, r_lr, r_wcd, r_wcr, r_wcp = _row_crmp_koval_features_with_pred(
                     name,
                     gap_d,
                     anchor_oil,
@@ -624,25 +691,27 @@ def build_horizon_dataset(
                 v3_vals = [r_eff, r_vrr, r_lr, r_wcd, r_wcr]
                 stat_row.extend(v3_vals)
                 tab_row.extend(v3_vals)
+                koval_wc_pred_val = r_wcp
 
             w_seq.append(seq)
             w_stat.append(stat_row)
             w_tab.append(tab_row)
-            w_meta.append(
-                {
-                    "well": name,
-                    "target_date": idx[pos],
-                    "win_end_date": idx[pos - horizon_days],
-                    "lag_date": idx[lag_pos],
-                    "oil_actual": float(oil_raw_arr[pos]),
-                    "wc_actual": float(wc_raw_arr[pos]),
-                    "anchor_oil": anchor_oil,
-                    "anchor_wc": anchor_wc,
-                    "last_oil": last_oil,
-                    "last_wc": last_wc,
-                    "shut_in_30d_lag": float(shut_in_30d_arr[lag_pos]),
-                }
-            )
+            row_meta = {
+                "well": name,
+                "target_date": idx[pos],
+                "win_end_date": idx[pos - horizon_days],
+                "lag_date": idx[lag_pos],
+                "oil_actual": float(oil_raw_arr[pos]),
+                "wc_actual": float(wc_raw_arr[pos]),
+                "anchor_oil": anchor_oil,
+                "anchor_wc": anchor_wc,
+                "last_oil": last_oil,
+                "last_wc": last_wc,
+                "shut_in_30d_lag": float(shut_in_30d_arr[lag_pos]),
+            }
+            if use_v3 and koval_wc_pred_val is not None:
+                row_meta["koval_wc_pred"] = float(koval_wc_pred_val)
+            w_meta.append(row_meta)
 
         if len(w_meta) >= min_well_samples:
             x_seq_list.extend(w_seq)
@@ -699,6 +768,9 @@ def build_calendar_stage2_dataset(
     crmp_model: Optional[Any] = None,
     koval_model: Optional[Any] = None,
     physics_fit_cutoff: Optional[str] = None,
+    crmp_refine_tau: bool = False,
+    koval_throughput_mode: str = "produced_liquid",
+    koval_k_ridge: float = 0.0,
 ) -> HorizonDataset:
     """Build strictly causal Stage-2 feature dataset across ALL calendar days (including shut-ins).
 
@@ -731,7 +803,16 @@ def build_calendar_stage2_dataset(
     phys_daily_map: Dict[str, pd.DataFrame] = {}
     if use_v3:
         crmp_model, koval_model, phys_daily_map = _resolve_physics_models_for_v3(
-            prod_filtered, inj_df, crmp_model, koval_model, physics_fit_cutoff, horizon_days, min_on_stream_hrs
+            prod_filtered,
+            inj_df,
+            crmp_model,
+            koval_model,
+            physics_fit_cutoff,
+            horizon_days,
+            min_on_stream_hrs,
+            crmp_refine_tau=crmp_refine_tau,
+            koval_throughput_mode=koval_throughput_mode,
+            koval_k_ridge=koval_k_ridge,
         )
 
     for name, grp in prod_filtered.groupby("NPD_WELL_BORE_NAME", sort=True):
@@ -998,9 +1079,10 @@ def build_calendar_stage2_dataset(
                     o_std_rel,
                     float(whp_std_14d_arr[lag_pos]),
                 ])
+            koval_wc_pred_val_s2: Optional[float] = None
             if use_v3:
                 w_end_pos_h = pos - horizon_days
-                r_eff, r_vrr, r_lr, r_wcd, r_wcr = _row_crmp_koval_features(
+                r_eff, r_vrr, r_lr, r_wcd, r_wcr, r_wcp = _row_crmp_koval_features_with_pred(
                     name,
                     gap_d,
                     anchor_oil,
@@ -1014,29 +1096,31 @@ def build_calendar_stage2_dataset(
                 v3_vals = [r_eff, r_vrr, r_lr, r_wcd, r_wcr]
                 stat_row.extend(v3_vals)
                 tab_row.extend(v3_vals)
+                koval_wc_pred_val_s2 = r_wcp
 
             w_seq.append(seq)
             w_stat.append(stat_row)
             w_tab.append(tab_row)
-            w_meta.append(
-                {
-                    "well": name,
-                    "target_date": idx[pos],
-                    "win_end_date": idx[w_end_pos],
-                    "lag_date": idx[lag_pos],
-                    "oil_actual": float(oil_raw_arr[pos]),
-                    "wc_actual": float(wc_raw_arr[pos]),
-                    "anchor_oil": anchor_oil,
-                    "anchor_wc": anchor_wc,
-                    "last_oil": last_oil,
-                    "last_wc": last_wc,
-                    "shut_in_30d_lag": float(shut_in_30d_arr[lag_pos]),
-                    "is_active_target": int(is_act_arr[pos]),
-                    "booked_oil_actual": float(booked_oil_arr[pos]),
-                    "on_stream_hrs": float(on_hrs_arr[pos]),
-                    "used_anchor_fallback": bool(used_fallback),
-                }
-            )
+            row_meta_s2 = {
+                "well": name,
+                "target_date": idx[pos],
+                "win_end_date": idx[w_end_pos],
+                "lag_date": idx[lag_pos],
+                "oil_actual": float(oil_raw_arr[pos]),
+                "wc_actual": float(wc_raw_arr[pos]),
+                "anchor_oil": anchor_oil,
+                "anchor_wc": anchor_wc,
+                "last_oil": last_oil,
+                "last_wc": last_wc,
+                "shut_in_30d_lag": float(shut_in_30d_arr[lag_pos]),
+                "is_active_target": int(is_act_arr[pos]),
+                "booked_oil_actual": float(booked_oil_arr[pos]),
+                "on_stream_hrs": float(on_hrs_arr[pos]),
+                "used_anchor_fallback": bool(used_fallback),
+            }
+            if use_v3 and koval_wc_pred_val_s2 is not None:
+                row_meta_s2["koval_wc_pred"] = float(koval_wc_pred_val_s2)
+            w_meta.append(row_meta_s2)
 
         if len(w_meta) >= min_well_samples:
             x_seq_list.extend(w_seq)
@@ -1076,26 +1160,42 @@ def build_calendar_stage2_dataset(
     )
 
 
-def make_targets(meta: pd.DataFrame, target_mode: str = "median_log") -> np.ndarray:
-    """Compute clipped delta targets (oil, water cut) relative to anchor or last value."""
+def _resolve_wc_base(meta: pd.DataFrame, target_mode: str, wc_target_mode: str) -> np.ndarray:
+    """Resolve base water-cut array for target/inverse computation."""
+    wc_col = "anchor_wc" if target_mode in {"median_log", "median_log1p"} else "last_wc"
+    fallback = meta[wc_col].to_numpy(dtype=np.float64)
+    if wc_target_mode == "anchor_delta":
+        return fallback
+    if wc_target_mode == "koval_residual":
+        if "koval_wc_pred" not in meta.columns:
+            return fallback
+        kp = meta["koval_wc_pred"].to_numpy(dtype=np.float64)
+        return np.where(np.isfinite(kp), kp, fallback)
+    raise ValueError(f"Unsupported wc_target_mode: {wc_target_mode}")
+
+
+def make_targets(
+    meta: pd.DataFrame,
+    target_mode: str = "median_log",
+    wc_target_mode: str = "anchor_delta",
+) -> np.ndarray:
+    """Compute clipped delta targets (oil, water cut) relative to anchor, last value, or Koval prediction."""
     oil_act = meta["oil_actual"].to_numpy(dtype=np.float64)
     wc_act = meta["wc_actual"].to_numpy(dtype=np.float64)
 
     if target_mode == "median_log":
         base_oil = meta["anchor_oil"].to_numpy(dtype=np.float64)
-        base_wc = meta["anchor_wc"].to_numpy(dtype=np.float64)
         y_oil = np.log(np.clip(oil_act, 1.0, None) / np.clip(base_oil, 1.0, None))
     elif target_mode == "median_log1p":
         base_oil = meta["anchor_oil"].to_numpy(dtype=np.float64)
-        base_wc = meta["anchor_wc"].to_numpy(dtype=np.float64)
         y_oil = np.log1p(np.clip(oil_act, 0.0, None)) - np.log1p(np.clip(base_oil, 0.0, None))
     elif target_mode == "last_log1p":
         base_oil = meta["last_oil"].to_numpy(dtype=np.float64)
-        base_wc = meta["last_wc"].to_numpy(dtype=np.float64)
         y_oil = np.log1p(np.clip(oil_act, 0.0, None)) - np.log1p(np.clip(base_oil, 0.0, None))
     else:
         raise ValueError(f"Unsupported target_mode: {target_mode}")
 
+    base_wc = _resolve_wc_base(meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
     y_oil = np.clip(y_oil, -1.5, 1.5).astype(np.float32)
     y_wc = np.clip(wc_act - base_wc, -0.5, 0.5).astype(np.float32)
     return np.stack([y_oil, y_wc], axis=1)
@@ -1105,6 +1205,7 @@ def invert_predictions(
     pred_raw: np.ndarray,
     meta: pd.DataFrame,
     target_mode: str = "median_log",
+    wc_target_mode: str = "anchor_delta",
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Invert predicted deltas back to oil (Sm3/24h) and water cut ([0, 1]).
 
@@ -1124,23 +1225,21 @@ def invert_predictions(
 
     if target_mode == "median_log":
         base_oil = meta["anchor_oil"].to_numpy(dtype=np.float64)
-        base_wc = meta["anchor_wc"].to_numpy(dtype=np.float64)
         if expand:
             base_oil = base_oil[:, None]
-            base_wc = base_wc[:, None]
         oil_pred = np.clip(base_oil * np.exp(d_oil), 0.0, None)
     elif target_mode in {"median_log1p", "last_log1p"}:
         oil_col = "anchor_oil" if target_mode == "median_log1p" else "last_oil"
-        wc_col = "anchor_wc" if target_mode == "median_log1p" else "last_wc"
         base_oil = meta[oil_col].to_numpy(dtype=np.float64)
-        base_wc = meta[wc_col].to_numpy(dtype=np.float64)
         if expand:
             base_oil = base_oil[:, None]
-            base_wc = base_wc[:, None]
         oil_pred = np.clip(np.expm1(np.clip(np.log1p(np.clip(base_oil, 0.0, None)) + d_oil, 0.0, 15.0)), 0.0, None)
     else:
         raise ValueError(f"Unsupported target_mode: {target_mode}")
 
+    base_wc = _resolve_wc_base(meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
+    if expand:
+        base_wc = base_wc[:, None]
     wc_pred = np.clip(base_wc + d_wc, 0.0, 1.0)
     return oil_pred, wc_pred
 

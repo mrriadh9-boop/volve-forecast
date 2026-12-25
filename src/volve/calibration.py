@@ -1152,8 +1152,15 @@ def validate_portfolio_mc_calibration(
     methods: Sequence[str] = ("gaussian_ar1", "gaussian_ar1_bias", "moving_block"),
     block_days: int = 14,
     alpha: float = 0.20,
+    causal_only: bool = True,
 ) -> pd.DataFrame:
-    """Validate empirical 80% coverage of correlated portfolio MC on pre-cutoff rolling cumulative windows."""
+    """Validate empirical 80% coverage of correlated portfolio MC on pre-cutoff rolling cumulative windows.
+
+    When `causal_only=True` (default), enforces strictly forward-chaining fitting:
+    every residual correlation model is fitted solely on rows with `target_date < window_start`,
+    and windows with fewer than 40 prior rows or fewer than 30 prior calendar days are skipped
+    (never falling back to future rows).
+    """
     df = oof_df.copy()
     df["target_date"] = pd.to_datetime(df["target_date"])
     d_min = df["target_date"].min()
@@ -1174,8 +1181,16 @@ def validate_portfolio_mc_calibration(
                 win_df = df.loc[win_mask]
                 if len(win_df) < 15:
                     continue
-                lwo_df = df.loc[~win_mask]
-                fit_src = lwo_df if len(lwo_df) >= 40 else df
+                if causal_only:
+                    fit_src = df.loc[df["target_date"] < st]
+                    if len(fit_src) < 40 or int(fit_src["target_date"].nunique()) < 30:
+                        continue
+                    assert fit_src["target_date"].max() < st, (
+                        f"Causal MC validation leak: max fit date {fit_src['target_date'].max()} >= window start {st}"
+                    )
+                else:
+                    lwo_df = df.loc[~win_mask]
+                    fit_src = lwo_df if len(lwo_df) >= 40 else df
                 cm = fit_residual_correlation_model(
                     fit_src,
                     block_days=block_days,
@@ -1189,7 +1204,7 @@ def validate_portfolio_mc_calibration(
                     method=method,
                     block_days=block_days,
                     corr_model=cm,
-                    allow_in_sample_validation=True,
+                    allow_in_sample_validation=not causal_only,
                 )
                 tot = sum_df.iloc[-1]
                 act = float(tot["Actual (kSm3)"])

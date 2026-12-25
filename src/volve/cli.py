@@ -106,7 +106,14 @@ PHASE3A_EXTRA_STEPS = ("physics", "phase3_cv", "phase3_train", "handoff")
 
 def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> None:
     cfg.features.target_mode = str(selected.get("target_mode", cfg.features.target_mode))
+    cfg.features.wc_target_mode = str(selected.get("wc_target_mode", cfg.features.wc_target_mode))
     cfg.features.feature_set = str(selected.get("feature_set", cfg.features.feature_set))
+    if "crmp_refine_tau" in selected and selected["crmp_refine_tau"] is not None:
+        cfg.features.crmp_refine_tau = bool(selected["crmp_refine_tau"])
+    if "koval_throughput_mode" in selected and selected["koval_throughput_mode"] is not None:
+        cfg.features.koval_throughput_mode = str(selected["koval_throughput_mode"])
+    if "koval_k_ridge" in selected and selected["koval_k_ridge"] is not None:
+        cfg.features.koval_k_ridge = float(selected["koval_k_ridge"])
     cfg.model.model_family = str(selected.get("model_family", cfg.model.model_family))
     if selected.get("model_label"):
         cfg.model.model_label = str(selected["model_label"])
@@ -120,6 +127,8 @@ def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> Non
         cfg.model.oil_pruning_preset = str(selected["oil_pruning_preset"])
     if "wc_pruning_preset" in selected and selected["wc_pruning_preset"] is not None:
         cfg.model.wc_pruning_preset = str(selected["wc_pruning_preset"])
+    if "cv_pruning_spec" in selected and selected["cv_pruning_spec"] is not None:
+        cfg.model.cv_pruning_spec = dict(selected["cv_pruning_spec"])
     if "oil_monotonic_quantiles" in selected and selected["oil_monotonic_quantiles"] is not None:
         cfg.model.oil_monotonic_quantiles = bool(selected["oil_monotonic_quantiles"])
     if "wc_monotonic_quantiles" in selected and selected["wc_monotonic_quantiles"] is not None:
@@ -159,6 +168,9 @@ def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> Non
         cfg.model.h90_wc_physics_reg_weight = float(
             h90_src.get("wc_physics_reg_weight", selected.get("h90_wc_physics_reg_weight", 0.0))
         )
+        h90_wctm = h90_src.get("wc_target_mode", selected.get("h90_wc_target_mode"))
+        if h90_wctm is not None:
+            cfg.model.h90_wc_target_mode = str(h90_wctm)
 
 
 def _ensure_h90_routing_from_pre_cutoff_cv(
@@ -192,6 +204,16 @@ def _load_saved_selection(cfg: PipelineConfig) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _apply_cli_physics_overrides(cfg: PipelineConfig, args: argparse.Namespace) -> None:
+    """Apply explicit CLI physics flags over config/selected_config defaults."""
+    if getattr(args, "crmp_refine_tau", None) is not None:
+        cfg.features.crmp_refine_tau = bool(args.crmp_refine_tau)
+    if getattr(args, "koval_throughput_mode", None) is not None:
+        cfg.features.koval_throughput_mode = str(args.koval_throughput_mode)
+    if getattr(args, "koval_k_ridge", None) is not None:
+        cfg.features.koval_k_ridge = float(args.koval_k_ridge)
+
+
 def _build_main_dataset(
     prod_all: pd.DataFrame,
     wi_df: pd.DataFrame,
@@ -215,6 +237,9 @@ def _build_main_dataset(
         crmp_model=crmp_model,
         koval_model=koval_model,
         physics_fit_cutoff=physics_fit_cutoff,
+        crmp_refine_tau=cfg.features.crmp_refine_tau,
+        koval_throughput_mode=cfg.features.koval_throughput_mode,
+        koval_k_ridge=cfg.features.koval_k_ridge,
     )
 
 
@@ -248,7 +273,11 @@ def _train_production(
     )
     scaler.save(cfg.paths.models_dir / "scalers_h30.pkl")
     X_seq, static_all, w_all, regimes = scaler.transform(dataset)
-    Y_all = make_targets(dataset.meta, target_mode=cfg.features.target_mode)
+    Y_all = make_targets(
+        dataset.meta,
+        target_mode=cfg.features.target_mode,
+        wc_target_mode=cfg.features.wc_target_mode,
+    )
 
     print(
         f"\n[Train] feature_set={cfg.features.feature_set} | target_mode={cfg.features.target_mode} | "
@@ -407,7 +436,13 @@ def _train_production(
 
     meta_va = dataset.meta.loc[va_mask].reset_index(drop=True)
     reg_va = regimes.loc[va_mask].reset_index(drop=True)
-    val_oof_df = _preds_to_df(meta_va, reg_va, va_final_q, target_mode=cfg.features.target_mode)
+    val_oof_df = _preds_to_df(
+        meta_va,
+        reg_va,
+        va_final_q,
+        target_mode=cfg.features.target_mode,
+        wc_target_mode=cfg.features.wc_target_mode,
+    )
     assert val_oof_df["target_date"].max() < pd.Timestamp(cfg.splits.test_cutoff)
     val_oof_df.to_csv(cfg.paths.models_dir / "val_oof_predictions.csv", index=False)
 
@@ -417,6 +452,7 @@ def _train_production(
     manifest = {
         "feature_set": cfg.features.feature_set,
         "target_mode": cfg.features.target_mode,
+        "wc_target_mode": cfg.features.wc_target_mode,
         "model_family": cfg.model.model_family,
         "blend_weights": {
             "gru": cfg.model.blend_gru_weight,
@@ -495,8 +531,13 @@ def _export_pre_cutoff_physics(
     sync_dir: Optional[Path] = None,
 ) -> Tuple[CRMPModel, KovalFractionalFlowModel, pd.DataFrame, pd.DataFrame]:
     """Fit and export strictly pre-cutoff (< test_cutoff) CRMP + Koval diagnostics."""
-    crmp_pre = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.test_cutoff)
-    koval_pre = KovalFractionalFlowModel().fit(prod_all, crmp_pre, inj_df, fit_cutoff=cfg.splits.test_cutoff)
+    crmp_pre = CRMPModel(refine_tau=cfg.features.crmp_refine_tau).fit(
+        prod_all, inj_df, fit_cutoff=cfg.splits.test_cutoff
+    )
+    koval_pre = KovalFractionalFlowModel(
+        throughput_mode=cfg.features.koval_throughput_mode,
+        k_ridge=cfg.features.koval_k_ridge,
+    ).fit(prod_all, crmp_pre, inj_df, fit_cutoff=cfg.splits.test_cutoff)
     crmp_df = crmp_pre.to_parameters_df()
     koval_df = koval_pre.to_parameters_df()
     atomic_save_csv(crmp_df, cfg.paths.tables_dir / "crmp_parameters.csv")
@@ -538,7 +579,11 @@ def _train_production_phase2(
     sync_artifact(scaler_path, cfg.paths.models_dir, sync_dir)
 
     X_seq, static_all, w_all, regimes = scaler.transform(dataset)
-    Y_all = make_targets(dataset.meta, target_mode=cfg.features.target_mode)
+    Y_all = make_targets(
+        dataset.meta,
+        target_mode=cfg.features.target_mode,
+        wc_target_mode=cfg.features.wc_target_mode,
+    )
     decoupled = bool(cfg.model.decoupled_targets)
     oil_pr = cfg.model.resolved_oil_pruning() if decoupled else "none"
     wc_pr = cfg.model.resolved_wc_pruning() if decoupled else "none"
@@ -558,6 +603,7 @@ def _train_production_phase2(
         pruning_preset="none",
         oil_pruning_preset=oil_pr,
         wc_pruning_preset=wc_pr,
+        custom_pruning_spec=cfg.model.cv_pruning_spec,
     )
 
     print(
@@ -578,6 +624,7 @@ def _train_production_phase2(
 
     base_meta = {
         "target_mode": cfg.features.target_mode,
+        "wc_target_mode": cfg.features.wc_target_mode,
         "feature_set": cfg.features.feature_set,
         "decoupled_targets": decoupled,
         "pruning_preset": pruning,
@@ -807,7 +854,13 @@ def _train_production_phase2(
 
     meta_va = dataset.meta.loc[va_mask].reset_index(drop=True)
     reg_va = regimes.loc[va_mask].reset_index(drop=True)
-    val_oof_df = _preds_to_df(meta_va, reg_va, va_final_q, target_mode=cfg.features.target_mode)
+    val_oof_df = _preds_to_df(
+        meta_va,
+        reg_va,
+        va_final_q,
+        target_mode=cfg.features.target_mode,
+        wc_target_mode=cfg.features.wc_target_mode,
+    )
     assert val_oof_df["target_date"].max() < pd.Timestamp(cfg.splits.test_cutoff)
     val_oof_path = cfg.paths.models_dir / "val_oof_predictions.csv"
     atomic_save_csv(val_oof_df, val_oof_path)
@@ -819,6 +872,7 @@ def _train_production_phase2(
     manifest = {
         "feature_set": cfg.features.feature_set,
         "target_mode": cfg.features.target_mode,
+        "wc_target_mode": cfg.features.wc_target_mode,
         "model_family": cfg.model.model_family,
         "decoupled_targets": decoupled,
         "pruning_preset": pruning,
@@ -829,6 +883,10 @@ def _train_production_phase2(
         "wc_monotonic_quantiles": wc_mono,
         "wc_physics_reg_weight": wc_phys_reg,
         "wc_physics_drop_tol": wc_drop_tol,
+        "crmp_refine_tau": bool(cfg.features.crmp_refine_tau),
+        "koval_throughput_mode": str(cfg.features.koval_throughput_mode),
+        "koval_k_ridge": float(cfg.features.koval_k_ridge),
+        "cv_pruning_spec": cfg.model.cv_pruning_spec,
         "blend_weights": {
             "gru": cfg.model.blend_gru_weight,
             "tcn": cfg.model.blend_tcn_weight,
@@ -870,6 +928,7 @@ def _train_production_phase2(
         "wc_pruning_preset": wc_pr,
         "oil_monotonic_quantiles": oil_mono,
         "wc_monotonic_quantiles": wc_mono,
+        "cv_pruning_spec": cfg.model.cv_pruning_spec,
     }
 
 
@@ -885,6 +944,7 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
     wc_pr = str(manifest.get("wc_pruning_preset", cfg.model.wc_pruning_preset or pruning))
     oil_mono = bool(manifest.get("oil_monotonic_quantiles", cfg.model.resolved_oil_monotonic()))
     wc_mono = bool(manifest.get("wc_monotonic_quantiles", cfg.model.resolved_wc_monotonic()))
+    cv_pr_spec = manifest.get("cv_pruning_spec", cfg.model.cv_pruning_spec)
 
     import joblib
     scaler = PreCutoffScaler.load(cfg.paths.models_dir / "scalers_h30.pkl")
@@ -956,6 +1016,7 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
         "wc_pruning_preset": wc_pr,
         "oil_monotonic_quantiles": oil_mono,
         "wc_monotonic_quantiles": wc_mono,
+        "cv_pruning_spec": cv_pr_spec,
     }
 
 
@@ -1002,6 +1063,24 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Merge targeted step7b --horizons output into existing step7b_horizons.csv.",
     )
+    parser.add_argument(
+        "--crmp-refine-tau",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable optional Stage-2 tau_j refinement pass in CRMPModel.",
+    )
+    parser.add_argument(
+        "--koval-throughput-mode",
+        default=None,
+        choices=["produced_liquid", "allocated_injection"],
+        help="Cumulative throughput mode for KovalFractionalFlowModel.",
+    )
+    parser.add_argument(
+        "--koval-k-ridge",
+        type=float,
+        default=None,
+        help="Log-K ridge regularization weight toward K=2.0 in KovalFractionalFlowModel.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1010,6 +1089,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     cfg = PipelineConfig()
     cfg.model.use_amp = bool(args.amp)
     cfg.model.device = str(args.device)
+    _apply_cli_physics_overrides(cfg, args)
     if args.data_path:
         cfg.paths.raw_excel = Path(args.data_path)
 
@@ -1111,11 +1191,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             cfg.model.blend_gru_weight = 0.5
             cfg.model.blend_tcn_weight = 0.25
             cfg.model.blend_gbr_weight = 0.25
+        _apply_cli_physics_overrides(cfg, args)
         p3_res = run_phase3_cv(
             prod_all, field_wi_df, inj_df, cfg, smoke=args.smoke, resume=args.resume, sync_dir=sync_dir
         )
         saved_sel = p3_res["selected"]
         _apply_selected_config(cfg, saved_sel)
+        _apply_cli_physics_overrides(cfg, args)
     elif "phase2_cv" in requested and not args.skip_train:
         base_sel = _load_saved_selection(cfg)
         if base_sel is not None:
@@ -1126,17 +1208,21 @@ def main(argv: Optional[List[str]] = None) -> None:
             cfg.model.blend_gru_weight = 0.5
             cfg.model.blend_tcn_weight = 0.25
             cfg.model.blend_gbr_weight = 0.25
+        _apply_cli_physics_overrides(cfg, args)
         p2_res = run_phase2_cv(prod_all, field_wi_df, cfg, smoke=args.smoke, resume=args.resume, sync_dir=sync_dir)
         saved_sel = p2_res["selected"]
         _apply_selected_config(cfg, saved_sel)
+        _apply_cli_physics_overrides(cfg, args)
     elif "cv" in requested and not args.skip_train:
         saved_sel = run_pre_cutoff_cv(prod_all, field_wi_df, cfg)
         _apply_selected_config(cfg, saved_sel)
+        _apply_cli_physics_overrides(cfg, args)
     else:
         saved_sel = _load_saved_selection(cfg)
         if saved_sel is not None:
             _apply_selected_config(cfg, saved_sel)
         saved_sel = _ensure_h90_routing_from_pre_cutoff_cv(cfg, saved_sel)
+        _apply_cli_physics_overrides(cfg, args)
         if saved_sel is not None:
             h90_info = f" | h90={cfg.model.h90_config_label} ({cfg.model.h90_feature_set})" if cfg.model.h90_feature_set else ""
             print(
@@ -1176,8 +1262,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             crmp_train = artifacts["crmp_model_train"]
             koval_train = artifacts["koval_model_train"]
         else:
-            crmp_train = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.val_start)
-            koval_train = KovalFractionalFlowModel().fit(prod_all, crmp_train, inj_df, fit_cutoff=cfg.splits.val_start)
+            crmp_train = CRMPModel(refine_tau=cfg.features.crmp_refine_tau).fit(
+                prod_all, inj_df, fit_cutoff=cfg.splits.val_start
+            )
+            koval_train = KovalFractionalFlowModel(
+                throughput_mode=cfg.features.koval_throughput_mode,
+                k_ridge=cfg.features.koval_k_ridge,
+            ).fit(prod_all, crmp_train, inj_df, fit_cutoff=cfg.splits.val_start)
 
     dataset = (
         _build_main_dataset(
@@ -1248,6 +1339,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             pruning_preset=pruning,
             oil_pruning_preset=oil_pr,
             wc_pruning_preset=wc_pr,
+            custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
         )
         inf_timings["Ensemble_Total"] = (time.perf_counter() - t0_inf) * 1000.0
 
@@ -1258,7 +1350,15 @@ def main(argv: Optional[List[str]] = None) -> None:
                 axis=0,
             )
             seed_oil_p50 = np.stack(
-                [invert_predictions(gru_seed_raw[s], meta_te, target_mode=cfg.features.target_mode)[0][:, 1] for s in range(len(artifacts["gru_models"]))],
+                [
+                    invert_predictions(
+                        gru_seed_raw[s],
+                        meta_te,
+                        target_mode=cfg.features.target_mode,
+                        wc_target_mode=cfg.features.wc_target_mode,
+                    )[0][:, 1]
+                    for s in range(len(artifacts["gru_models"]))
+                ],
                 axis=0,
             )
 
@@ -1273,8 +1373,12 @@ def main(argv: Optional[List[str]] = None) -> None:
         _, gbr_ms = artifacts["gbr_model"].predict_timed(X_tab_te)
         inf_timings["PooledQuantileHistGBR (6 trees)"] = gbr_ms
 
-        gru_oil_q, gru_wc_q = invert_predictions(gru_ens_raw, meta_te, target_mode=cfg.features.target_mode)
-        gbr_oil_q, gbr_wc_q = invert_predictions(gbr_raw, meta_te, target_mode=cfg.features.target_mode)
+        gru_oil_q, gru_wc_q = invert_predictions(
+            gru_ens_raw, meta_te, target_mode=cfg.features.target_mode, wc_target_mode=cfg.features.wc_target_mode
+        )
+        gbr_oil_q, gbr_wc_q = invert_predictions(
+            gbr_raw, meta_te, target_mode=cfg.features.target_mode, wc_target_mode=cfg.features.wc_target_mode
+        )
 
         # Refresh Test Inf (ms) in operational_metrics.csv while preserving training metrics
         op_path = cfg.paths.tables_dir / "operational_metrics.csv"
@@ -1286,7 +1390,13 @@ def main(argv: Optional[List[str]] = None) -> None:
                     op_df.loc[idx_op, "Test Inf (ms)"] = inf_timings[mname]
             op_df.to_csv(op_path, index=False)
 
-        pred_df = _preds_to_df(meta_te, reg_te, final_raw, target_mode=cfg.features.target_mode)
+        pred_df = _preds_to_df(
+            meta_te,
+            reg_te,
+            final_raw,
+            target_mode=cfg.features.target_mode,
+            wc_target_mode=cfg.features.wc_target_mode,
+        )
         pred_df["oil_gru_p50"] = gru_oil_q[:, 1]
         pred_df["wc_gru_p50"] = gru_wc_q[:, 1]
         pred_df["oil_gbr_p50"] = gbr_oil_q[:, 1]
@@ -1457,6 +1567,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                 inj_df=inj_df if cfg.features.feature_set == "v3_crm_physics" else None,
                 crmp_model=artifacts.get("crmp_model_train") or crmp_train,
                 koval_model=artifacts.get("koval_model_train") or koval_train,
+                crmp_refine_tau=cfg.features.crmp_refine_tau,
+                koval_throughput_mode=cfg.features.koval_throughput_mode,
+                koval_k_ridge=cfg.features.koval_k_ridge,
             )
             tc_ts = pd.Timestamp(cfg.splits.test_cutoff)
             up_bundle = artifacts.get("uptime_bundle")
@@ -1505,9 +1618,15 @@ def main(argv: Optional[List[str]] = None) -> None:
                 pruning_preset=str(artifacts.get("pruning_preset", cfg.model.pruning_preset)),
                 oil_pruning_preset=str(artifacts.get("oil_pruning_preset", cfg.model.resolved_oil_pruning())),
                 wc_pruning_preset=str(artifacts.get("wc_pruning_preset", cfg.model.resolved_wc_pruning())),
+                custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
             )
             s2_meta_te = cal_s2_ds.meta.loc[s2_te].copy().reset_index(drop=True)
-            s2_oil_q, _ = invert_predictions(s2_raw, s2_meta_te, target_mode=cfg.features.target_mode)
+            s2_oil_q, _ = invert_predictions(
+                s2_raw,
+                s2_meta_te,
+                target_mode=cfg.features.target_mode,
+                wc_target_mode=cfg.features.wc_target_mode,
+            )
             s2_meta_te["stage2_oil_24h_hat"] = s2_oil_q[:, 1]
             s2_meta_te["regime"] = reg_c.loc[s2_te].to_numpy()
 
@@ -1728,6 +1847,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             gru_wc_models=artifacts.get("gru_wc_models"),
             tcn_oil_models=artifacts.get("tcn_oil_models"),
             tcn_wc_models=artifacts.get("tcn_wc_models"),
+            custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
+            wc_target_mode=cfg.features.wc_target_mode,
         )
         perm_blend_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "step7a_importance.csv", index=False)
         plot_step7a_importance(
@@ -1751,6 +1872,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             wc_pruning_preset=wc_pr,
             gru_oil_models=artifacts.get("gru_oil_models"),
             gru_wc_models=artifacts.get("gru_wc_models"),
+            custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
+            wc_target_mode=cfg.features.wc_target_mode,
         )
         perm_gru_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "step7a_importance_gru.csv", index=False)
         print("\n=== Step 7A — Within-Well Grouped Permutation Importance (Final 3-Way Blend P50) ===")

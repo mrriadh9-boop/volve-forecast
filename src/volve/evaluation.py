@@ -122,6 +122,14 @@ def hydrate_artifact(local_path: Path, base_dir: Path, sync_dir: Optional[Path])
     return True
 
 
+def _hash_pruning_spec(spec: Optional[Dict[str, Any]]) -> str:
+    """Deterministic short SHA-256 hash of a custom pruning spec for checkpoint signatures."""
+    if not spec:
+        return "none"
+    payload = json.dumps(spec, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
 def predict_bundle_quantiles(
     artifacts: Dict[str, Any],
     X_seq: np.ndarray,
@@ -136,6 +144,7 @@ def predict_bundle_quantiles(
     pruning_preset: str = "none",
     oil_pruning_preset: Optional[str] = None,
     wc_pruning_preset: Optional[str] = None,
+    custom_pruning_spec: Optional[Dict[str, Any]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
     """Unified inference for joint (v0.2.0), decoupled (v0.3.0), and asymmetric physics (v0.4.0-dev) bundles.
 
@@ -151,6 +160,7 @@ def predict_bundle_quantiles(
             pruning_preset=pruning_preset,
             oil_pruning_preset=oil_pruning_preset,
             wc_pruning_preset=wc_pruning_preset,
+            custom_pruning_spec=custom_pruning_spec,
         )
         xs_o, st_o, _ = slice_features_for_target(X_seq, static_all, X_tab, slices["oil"])
         xs_w, st_w, _ = slice_features_for_target(X_seq, static_all, X_tab, slices["wc"])
@@ -425,9 +435,10 @@ def _preds_to_df(
     regimes_sub: pd.Series,
     pred_q_raw: np.ndarray,
     target_mode: str,
+    wc_target_mode: str = "anchor_delta",
 ) -> pd.DataFrame:
     arr = np.sort(np.asarray(pred_q_raw, dtype=np.float64), axis=-1)
-    oil_q, wc_q = invert_predictions(arr, meta_sub, target_mode=target_mode)
+    oil_q, wc_q = invert_predictions(arr, meta_sub, target_mode=target_mode, wc_target_mode=wc_target_mode)
     out = meta_sub[
         ["well", "target_date", "lag_date", "oil_actual", "wc_actual", "anchor_oil", "anchor_wc", "last_oil", "last_wc"]
     ].copy().reset_index(drop=True)
@@ -557,9 +568,10 @@ def _run_cv_model_family(
     target_mode: str,
     model_type: str,
     seeds: Sequence[int] = (42, 43, 44),
+    wc_target_mode: str = "anchor_delta",
 ) -> List[Dict[str, Any]]:
     """Train & return per-fold OOF raw quantile predictions (N_val, 2, 3) for a model family."""
-    Y_all = make_targets(dataset.meta, target_mode=target_mode)
+    Y_all = make_targets(dataset.meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
     results = []
     for f in folds:
         scaler = PreCutoffScaler().fit(
@@ -631,7 +643,7 @@ def _run_cv_model_family(
                 "meta_va": meta_va,
                 "reg_va": reg_va,
                 "pred_q_raw": pred_q,
-                "df": _preds_to_df(meta_va, reg_va, pred_q, target_mode=target_mode),
+                "df": _preds_to_df(meta_va, reg_va, pred_q, target_mode=target_mode, wc_target_mode=wc_target_mode),
             }
         )
     return results
@@ -1114,9 +1126,18 @@ def run_pre_cutoff_cqr_and_dca_checks(
 
     # ---- (b) Symmetric vs. Asymmetric CQR strictly on pre-cutoff Fold 3 OOF ----
     cv_seeds = cfg.model.horizon_seeds
-    gru_cv = _run_cv_model_family(ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gru", seeds=cv_seeds)
-    tcn_cv = _run_cv_model_family(ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="tcn", seeds=cv_seeds)
-    gbr_cv = _run_cv_model_family(ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gbr", seeds=cv_seeds)
+    gru_cv = _run_cv_model_family(
+        ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gru",
+        seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+    )
+    tcn_cv = _run_cv_model_family(
+        ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="tcn",
+        seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+    )
+    gbr_cv = _run_cv_model_family(
+        ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gbr",
+        seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+    )
 
     oof_folds = []
     for rg, rt, rb in zip(gru_cv, tcn_cv, gbr_cv):
@@ -1124,7 +1145,15 @@ def run_pre_cutoff_cqr_and_dca_checks(
             [rg["pred_q_raw"], rt["pred_q_raw"], rb["pred_q_raw"]],
             [cfg.model.blend_gru_weight, cfg.model.blend_tcn_weight, cfg.model.blend_gbr_weight],
         )
-        oof_folds.append(_preds_to_df(rg["meta_va"], rg["reg_va"], bq, target_mode=cfg.features.target_mode))
+        oof_folds.append(
+            _preds_to_df(
+                rg["meta_va"],
+                rg["reg_va"],
+                bq,
+                target_mode=cfg.features.target_mode,
+                wc_target_mode=cfg.features.wc_target_mode,
+            )
+        )
 
     oof_f12 = pd.concat([oof_folds[0], oof_folds[1]], ignore_index=True)
     oof_f3 = oof_folds[2].copy()
@@ -1227,6 +1256,8 @@ def run_blend_permutation_importance(
     gru_wc_models: Optional[Sequence[nn.Module]] = None,
     tcn_oil_models: Optional[Sequence[nn.Module]] = None,
     tcn_wc_models: Optional[Sequence[nn.Module]] = None,
+    custom_pruning_spec: Optional[Dict[str, Any]] = None,
+    wc_target_mode: str = "anchor_delta",
 ) -> pd.DataFrame:
     """Step 7A (Blend): Within-well grouped permutation importance on the full CV-selected blend."""
     wg, wt, wb = blend_weights
@@ -1271,6 +1302,7 @@ def run_blend_permutation_importance(
                 pruning_preset=pruning_preset,
                 oil_pruning_preset=oil_pruning_preset,
                 wc_pruning_preset=wc_pruning_preset,
+                custom_pruning_spec=custom_pruning_spec,
             )
         else:
             preds_list: List[np.ndarray] = []
@@ -1287,7 +1319,9 @@ def run_blend_permutation_importance(
                 preds_list.append(gbr_model.predict(xt))
                 weights_use.append(wb)
             blended = blend_quantile_predictions(preds_list, weights_use)
-        oil_q, wc_q = invert_predictions(blended, meta_te, target_mode=target_mode)
+        oil_q, wc_q = invert_predictions(
+            blended, meta_te, target_mode=target_mode, wc_target_mode=wc_target_mode
+        )
         p_oil = oil_q[:, 1]
         p_wc = wc_q[:, 1]
         o_errs, w_errs = [], []
@@ -1353,6 +1387,8 @@ def run_permutation_importance(
     wc_pruning_preset: Optional[str] = None,
     gru_oil_models: Optional[Sequence[nn.Module]] = None,
     gru_wc_models: Optional[Sequence[nn.Module]] = None,
+    custom_pruning_spec: Optional[Dict[str, Any]] = None,
+    wc_target_mode: str = "anchor_delta",
 ) -> pd.DataFrame:
     """Step 7A: Within-well grouped permutation importance on the flagship P50 ensemble."""
     X_seq_all, static_all, _, _ = scaler.transform(dataset)
@@ -1379,6 +1415,7 @@ def run_permutation_importance(
                 pruning_preset=pruning_preset,
                 oil_pruning_preset=oil_pruning_preset,
                 wc_pruning_preset=wc_pruning_preset,
+                custom_pruning_spec=custom_pruning_spec,
             )
             xs_o, st_o, _ = slice_features_for_target(xs, st, X_tab_te, slices["oil"])
             xs_w, st_w, _ = slice_features_for_target(xs, st, X_tab_te, slices["wc"])
@@ -1388,7 +1425,9 @@ def run_permutation_importance(
         else:
             raw_preds = [predict_torch_model(m, xs, st, device)[0] for m in models]
             ens = np.sort(np.mean(raw_preds, axis=0), axis=-1)
-        oil_q, wc_q = invert_predictions(ens, meta_te, target_mode=target_mode)
+        oil_q, wc_q = invert_predictions(
+            ens, meta_te, target_mode=target_mode, wc_target_mode=wc_target_mode
+        )
         p_oil = oil_q[:, 1]
         p_wc = wc_q[:, 1]
         o_errs, w_errs = [], []
@@ -1455,6 +1494,8 @@ def _run_cv_neural_variant(
     max_epochs: int = 45,
     early_stop_patience: int = 10,
     lr_patience: int = 4,
+    wc_target_mode: str = "anchor_delta",
+    custom_pruning_spec: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Run CV for joint, decoupled, or asymmetric physics-regularized GRU, TCN, or GBR families."""
     oil_pr = oil_pruning_preset or pruning_preset
@@ -1466,7 +1507,7 @@ def _run_cv_neural_variant(
     results = []
     for f in folds:
         ds_f = fold_datasets[int(f["fold"]) - 1] if fold_datasets is not None else dataset
-        Y_all = make_targets(ds_f.meta, target_mode=target_mode)
+        Y_all = make_targets(ds_f.meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
         scaler = PreCutoffScaler().fit(
             ds_f,
             fit_mask=f["inner_tr"] if model_type != "gbr" else f["outer_tr"],
@@ -1485,6 +1526,7 @@ def _run_cv_neural_variant(
             pruning_preset=pruning_preset if decoupled_targets else "none",
             oil_pruning_preset=oil_pr if decoupled_targets else "none",
             wc_pruning_preset=wc_pr if decoupled_targets else "none",
+            custom_pruning_spec=custom_pruning_spec if decoupled_targets else None,
         )
 
         if model_type == "gbr":
@@ -1610,7 +1652,7 @@ def _run_cv_neural_variant(
                 "meta_va": meta_va,
                 "reg_va": reg_va,
                 "pred_q_raw": pred_q,
-                "df": _preds_to_df(meta_va, reg_va, pred_q, target_mode=target_mode),
+                "df": _preds_to_df(meta_va, reg_va, pred_q, target_mode=target_mode, wc_target_mode=wc_target_mode),
             }
         )
     return results
@@ -1961,13 +2003,19 @@ def _fit_per_fold_physics_models(
     prod_all: pd.DataFrame,
     inj_df: pd.DataFrame,
     folds: List[Dict[str, Any]],
+    refine_tau: bool = False,
+    throughput_mode: str = "produced_liquid",
+    k_ridge: float = 0.0,
 ) -> List[Tuple[CRMPModel, KovalFractionalFlowModel]]:
     """Strictly re-fit CRMP + Koval models inside each CV fold on `< fold_val_start`."""
     fold_models: List[Tuple[CRMPModel, KovalFractionalFlowModel]] = []
     for f in folds:
         vs = str(f["val_start"])
-        crmp_f = CRMPModel().fit(prod_all, inj_df, fit_cutoff=vs)
-        koval_f = KovalFractionalFlowModel().fit(prod_all, crmp_f, inj_df, fit_cutoff=vs)
+        crmp_f = CRMPModel(refine_tau=refine_tau).fit(prod_all, inj_df, fit_cutoff=vs)
+        koval_f = KovalFractionalFlowModel(
+            throughput_mode=throughput_mode,
+            k_ridge=k_ridge,
+        ).fit(prod_all, crmp_f, inj_df, fit_cutoff=vs)
         assert pd.Timestamp(crmp_f.fit_cutoff) <= pd.Timestamp(vs)
         assert pd.Timestamp(koval_f.fit_cutoff) <= pd.Timestamp(vs)
         fold_models.append((crmp_f, koval_f))
@@ -1995,25 +2043,33 @@ def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
         }
 
     base = base_sub.iloc[0]
-    cand = cand_sub.sort_values("oil_all_pct", ascending=True).iloc[0]
-    v_name = str(cand["variant"])
-    cfg_label = v_name[:-4] if v_name.endswith("_h90") else v_name
+    passing = cand_sub[
+        (cand_sub["oil_all_pct"].astype(float) < float(base["oil_all_pct"]))
+        & (cand_sub["wc_all_pts"].astype(float) < float(base["wc_all_pts"]))
+        & (cand_sub["oil_winkler"].astype(float) < float(base["oil_winkler"]))
+        & (cand_sub["wc_winkler"].astype(float) < float(base["wc_winkler"]))
+    ].copy()
 
-    wins_all4 = bool(
-        float(cand["oil_all_pct"]) < float(base["oil_all_pct"])
-        and float(cand["wc_all_pts"]) < float(base["wc_all_pts"])
-        and float(cand["oil_winkler"]) < float(base["oil_winkler"])
-        and float(cand["wc_winkler"]) < float(base["wc_winkler"])
-    )
-    if not wins_all4:
+    if len(passing) == 0:
+        diag = cand_sub.copy()
+        diag["_comp"] = diag["oil_all_pct"].astype(float) + 2.0 * diag["wc_all_pts"].astype(float)
+        diag["_wk"] = diag["oil_winkler"].astype(float) + 5.0 * diag["wc_winkler"].astype(float)
+        cand = diag.sort_values(["_comp", "_wk"], ascending=[True, True]).iloc[0]
+        v_name = str(cand["variant"])
         note = (
-            f"Retained default config for H=90: {v_name} did not beat joint_v1_baseline_h90 on all 4 "
-            f"pre-cutoff metrics (Oil {float(cand['oil_all_pct']):.2f}% vs {float(base['oil_all_pct']):.2f}%, "
+            f"Retained default config for H=90: no candidate beat joint_v1_baseline_h90 on all 4 "
+            f"pre-cutoff metrics (best composite {v_name}: Oil {float(cand['oil_all_pct']):.2f}% vs {float(base['oil_all_pct']):.2f}%, "
             f"WC {float(cand['wc_all_pts']):.2f} vs {float(base['wc_all_pts']):.2f} pts, "
             f"OilWk {float(cand['oil_winkler']):.3f} vs {float(base['oil_winkler']):.3f}, "
             f"WCWk {float(cand['wc_winkler']):.3f} vs {float(base['wc_winkler']):.3f})."
         )
         return {"h90_promoted": False, "h90_promotion_note": note}
+
+    passing["_comp"] = passing["oil_all_pct"].astype(float) + 2.0 * passing["wc_all_pts"].astype(float)
+    passing["_wk"] = passing["oil_winkler"].astype(float) + 5.0 * passing["wc_winkler"].astype(float)
+    cand = passing.sort_values(["_comp", "_wk"], ascending=[True, True]).iloc[0]
+    v_name = str(cand["variant"])
+    cfg_label = v_name[:-4] if v_name.endswith("_h90") else v_name
 
     def _bool_val(row: pd.Series, col: str, default: bool = False) -> bool:
         val = row.get(col, default)
@@ -2038,6 +2094,7 @@ def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
     h90_omono = _bool_val(cand, "oil_monotonic_quantiles", False)
     h90_wmono = _bool_val(cand, "wc_monotonic_quantiles", False)
     h90_wreg = _float_val(cand, "wc_physics_reg_weight", 0.0)
+    h90_wctm = _str_val(cand, "wc_target_mode", "anchor_delta")
 
     h90_cfg = {
         "config_label": cfg_label,
@@ -2048,6 +2105,7 @@ def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
         "oil_monotonic_quantiles": h90_omono,
         "wc_monotonic_quantiles": h90_wmono,
         "wc_physics_reg_weight": h90_wreg,
+        "wc_target_mode": h90_wctm,
         "source": "phase3_cv_h90.csv",
     }
     note = (
@@ -2068,6 +2126,7 @@ def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
         "h90_oil_monotonic_quantiles": h90_omono,
         "h90_wc_monotonic_quantiles": h90_wmono,
         "h90_wc_physics_reg_weight": h90_wreg,
+        "h90_wc_target_mode": h90_wctm,
         "h90_promotion_note": note,
     }
 
@@ -2144,8 +2203,14 @@ def run_phase3_cv(
         wg, wt, wb = 0.5, 0.25, 0.25
 
     # Export strictly pre-cutoff (< test_cutoff) CRMP + Koval diagnostics for inspection
-    crmp_pre = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.test_cutoff)
-    koval_pre = KovalFractionalFlowModel().fit(prod_all, crmp_pre, inj_df, fit_cutoff=cfg.splits.test_cutoff)
+    refine_tau = bool(cfg.features.crmp_refine_tau)
+    throughput_mode = str(cfg.features.koval_throughput_mode)
+    k_ridge = float(cfg.features.koval_k_ridge)
+    crmp_pre = CRMPModel(refine_tau=refine_tau).fit(prod_all, inj_df, fit_cutoff=cfg.splits.test_cutoff)
+    koval_pre = KovalFractionalFlowModel(
+        throughput_mode=throughput_mode,
+        k_ridge=k_ridge,
+    ).fit(prod_all, crmp_pre, inj_df, fit_cutoff=cfg.splits.test_cutoff)
     crmp_df = crmp_pre.to_parameters_df()
     koval_df = koval_pre.to_parameters_df()
     atomic_save_csv(crmp_df, cfg.paths.tables_dir / "crmp_parameters.csv")
@@ -2168,8 +2233,53 @@ def run_phase3_cv(
     fold_sum_df, fold_counts_str = _make_fold_count_summary(ds_v1, folds)
     fold_well_cols = _fold_well_columns(fold_sum_df)
 
-    print("\n=== Phase 3A — Fitting Per-Fold CRMP + Koval Strictly < fold_val_start ===", flush=True)
-    fold_phys_models = _fit_per_fold_physics_models(prod_all, inj_df, folds)
+    # Derive zero-snooping cv_derived pruning spec strictly from pre-cutoff CV (< test_cutoff)
+    pre_m_v1 = (pd.to_datetime(ds_v1.meta["target_date"]) < tc).to_numpy()
+    ds_v1_pre = HorizonDataset(
+        X_seq_raw=ds_v1.X_seq_raw[pre_m_v1],
+        static_raw=ds_v1.static_raw[pre_m_v1],
+        X_tab=ds_v1.X_tab.loc[pre_m_v1].reset_index(drop=True),
+        meta=ds_v1.meta.loc[pre_m_v1].reset_index(drop=True),
+        seq_feature_names=ds_v1.seq_feature_names,
+        binary_seq_indices=ds_v1.binary_seq_indices,
+        static_feature_names=ds_v1.static_feature_names,
+        scale_static_indices=ds_v1.scale_static_indices,
+        horizon_days=ds_v1.horizon_days,
+        feature_set=ds_v1.feature_set,
+        well_names=ds_v1.well_names,
+    )
+    folds_pre = _build_cv_folds(ds_v1_pre, cfg)
+    print(f"\n=== Phase 3A — Pre-Cutoff CV Feature-Group Importance (< {cfg.splits.test_cutoff}) ===", flush=True)
+    cv_imp_res = compute_pre_cutoff_cv_group_importance(
+        ds_v1_pre,
+        folds_pre,
+        cfg,
+        n_repeats=2 if smoke else cfg.model.n_perm_repeats,
+        seed=42,
+    )
+    cv_imp_df = cv_imp_res["importance_df"]
+    cv_pruning_spec = cv_imp_res["pruning_spec"]
+    prspec_hash = _hash_pruning_spec(cv_pruning_spec)
+    atomic_save_csv(cv_imp_df, cfg.paths.tables_dir / "pre_cutoff_cv_importance.csv")
+    print(
+        f"  cv_derived oil drop groups: {cv_pruning_spec['oil']['drop_groups']} | "
+        f"wc drop groups: {cv_pruning_spec['wc']['drop_groups']} | hash={prspec_hash}",
+        flush=True,
+    )
+
+    print(
+        f"\n=== Phase 3A — Fitting Per-Fold CRMP + Koval Strictly < fold_val_start "
+        f"(refine_tau={refine_tau}, throughput_mode={throughput_mode}, k_ridge={k_ridge}) ===",
+        flush=True,
+    )
+    fold_phys_models = _fit_per_fold_physics_models(
+        prod_all,
+        inj_df,
+        folds,
+        refine_tau=refine_tau,
+        throughput_mode=throughput_mode,
+        k_ridge=k_ridge,
+    )
     fold_ds_v3: List[HorizonDataset] = []
     for f, (crmp_f, koval_f) in zip(folds, fold_phys_models):
         ds_f = build_horizon_dataset(
@@ -2229,10 +2339,12 @@ def run_phase3_cv(
         wc_mono: bool,
         wc_phys_reg: float,
         horizon_tag: str = "H30",
+        wc_target_mode: str = "anchor_delta",
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
         sig = (
-            f"p3={horizon_tag}|v={name}|tm={target_mode}|fs={feat_set}|dec={decoupled}|"
+            f"p3={horizon_tag}|v={name}|tm={target_mode}|wctm={wc_target_mode}|fs={feat_set}|dec={decoupled}|"
             f"opr={oil_pr}|wpr={wc_pr}|omono={oil_mono}|wmono={wc_mono}|wreg={wc_phys_reg}|"
+            f"rtau={refine_tau}|ktm={throughput_mode}|kridge={k_ridge}|prspec={prspec_hash}|"
             f"folds={cfg.splits.cv_val_starts}|seeds={cv_seeds}|ep={max_ep}|smoke={smoke}"
         )
         sig_hash = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
@@ -2253,7 +2365,7 @@ def run_phase3_cv(
                     )
 
         print(
-            f"  [Phase3A CV {horizon_tag}] Running '{name}' (fs={feat_set}, dec={decoupled}, "
+            f"  [Phase3A CV {horizon_tag}] Running '{name}' (fs={feat_set}, dec={decoupled}, wctm={wc_target_mode}, "
             f"oil={oil_pr}/mono={oil_mono}, wc={wc_pr}/mono={wc_mono}, physreg={wc_phys_reg}, "
             f"folds={len(folds_ref)}, seeds={list(cv_seeds)}, ep={max_ep})",
             flush=True,
@@ -2265,6 +2377,8 @@ def run_phase3_cv(
             oil_monotonic_quantiles=oil_mono, wc_monotonic_quantiles=wc_mono,
             wc_physics_reg_weight=wc_phys_reg, fold_datasets=fold_ds_ref,
             max_epochs=max_ep, early_stop_patience=es_pat, lr_patience=lr_pat,
+            wc_target_mode=wc_target_mode,
+            custom_pruning_spec=cv_pruning_spec,
         )
         tcn_cv = _run_cv_neural_variant(
             ds_base, folds_ref, cfg, device, target_mode, "tcn", cv_seeds,
@@ -2273,6 +2387,8 @@ def run_phase3_cv(
             oil_monotonic_quantiles=oil_mono, wc_monotonic_quantiles=wc_mono,
             wc_physics_reg_weight=wc_phys_reg, fold_datasets=fold_ds_ref,
             max_epochs=max_ep, early_stop_patience=es_pat, lr_patience=lr_pat,
+            wc_target_mode=wc_target_mode,
+            custom_pruning_spec=cv_pruning_spec,
         )
         gbr_cv = _run_cv_neural_variant(
             ds_base, folds_ref, cfg, device, target_mode, "gbr", cv_seeds,
@@ -2280,24 +2396,28 @@ def run_phase3_cv(
             oil_pruning_preset=oil_pr, wc_pruning_preset=wc_pr,
             oil_monotonic_quantiles=False, wc_monotonic_quantiles=False,
             wc_physics_reg_weight=0.0, fold_datasets=fold_ds_ref,
+            wc_target_mode=wc_target_mode,
+            custom_pruning_spec=cv_pruning_spec,
         )
         atomic_save_joblib({"sig_hash": sig_hash, "gru": gru_cv, "tcn": tcn_cv, "gbr": gbr_cv}, ckpt_path)
         sync_artifact(ckpt_path, cfg.paths.models_dir, sync_dir)
         return gru_cv, tcn_cv, gbr_cv
 
-    # Variant grid: (name, feat_set, decoupled, oil_pr, wc_pr, oil_mono, wc_mono, wc_phys_reg)
+    # Sprint v0.6.0-B zero-snooping H=30 CV grid:
+    # (name, feat_set, decoupled, oil_pr, wc_pr, oil_mono, wc_mono, wc_phys_reg, wc_target_mode)
     variant_specs = [
-        ("joint_v1_baseline", "v1_baseline", False, "none", "none", False, False, 0.0),
-        ("joint_v3_crm_physics", "v3_crm_physics", False, "none", "none", False, False, 0.0),
-        ("asym_decoupled_v1", "v1_baseline", True, "prune_moderate", "none", True, False, 0.0),
-        ("asym_decoupled_v3_crm", "v3_crm_physics", True, "prune_moderate", "none", True, False, 0.0),
-        ("asym_decoupled_v3_crm_physreg", "v3_crm_physics", True, "prune_moderate", "none", True, False, 2.0),
+        ("joint_v1_baseline", "v1_baseline", False, "none", "none", False, False, 0.0, "anchor_delta"),
+        ("joint_v3_crm_physics", "v3_crm_physics", False, "none", "none", False, False, 0.0, "anchor_delta"),
+        ("asym_decoupled_v1", "v1_baseline", True, "cv_derived", "none", True, False, 0.0, "anchor_delta"),
+        ("asym_decoupled_v3_crm", "v3_crm_physics", True, "cv_derived", "none", True, False, 0.0, "anchor_delta"),
+        ("asym_decoupled_v3_crm_physreg", "v3_crm_physics", True, "cv_derived", "none", True, False, 2.0, "anchor_delta"),
+        ("asym_decoupled_v3_crm_koval_resid", "v3_crm_physics", True, "cv_derived", "none", True, False, 0.0, "koval_residual"),
     ]
 
     ablation_rows: List[Dict[str, Any]] = []
     blend_oof_by_variant: Dict[str, List[pd.DataFrame]] = {}
     blend_rows: Dict[str, Dict[str, Any]] = {}
-    spec_by_name: Dict[str, Tuple[str, bool, str, str, bool, bool, float]] = {}
+    spec_by_name: Dict[str, Tuple[str, bool, str, str, bool, bool, float, str]] = {}
 
     # Standalone physics reference row (non-promotable)
     phys_dfs_h30 = _eval_standalone_physics(ds_v1, folds, fold_phys_models)
@@ -2311,6 +2431,7 @@ def run_phase3_cv(
         "oil_monotonic_quantiles": False,
         "wc_monotonic_quantiles": False,
         "wc_physics_reg_weight": 0.0,
+        "wc_target_mode": "anchor_delta",
     })
     ablation_rows.append(phys_row_h30)
     print(
@@ -2320,10 +2441,11 @@ def run_phase3_cv(
     )
 
     print(f"\n=== Phase 3A — Pre-Cutoff H={cfg.features.horizon_days}d Ablation CV (< {cfg.splits.test_cutoff}) ===", flush=True)
-    for vname, fs, dec, opr, wpr, omono, wmono, wreg in variant_specs:
+    for vname, fs, dec, opr, wpr, omono, wmono, wreg, wctm in variant_specs:
         fds = fold_ds_v3 if fs == "v3_crm_physics" else None
         gru_cv, tcn_cv, gbr_cv = _run_or_load_p3(
-            vname, fs, ds_v1, folds, fds, dec, opr, wpr, omono, wmono, wreg, horizon_tag=f"H{cfg.features.horizon_days}"
+            vname, fs, ds_v1, folds, fds, dec, opr, wpr, omono, wmono, wreg,
+            horizon_tag=f"H{cfg.features.horizon_days}", wc_target_mode=wctm,
         )
         blend_dfs = []
         for rg, rt, rb in zip(gru_cv, tcn_cv, gbr_cv):
@@ -2331,7 +2453,9 @@ def run_phase3_cv(
                 [rg["pred_q_raw"], rt["pred_q_raw"], rb["pred_q_raw"]],
                 [wg, wt, wb],
             )
-            blend_dfs.append(_preds_to_df(rg["meta_va"], rg["reg_va"], bq, target_mode=target_mode))
+            blend_dfs.append(
+                _preds_to_df(rg["meta_va"], rg["reg_va"], bq, target_mode=target_mode, wc_target_mode=wctm)
+            )
 
         meta_cols = {
             "horizon_days": int(cfg.features.horizon_days),
@@ -2342,6 +2466,7 @@ def run_phase3_cv(
             "oil_monotonic_quantiles": omono,
             "wc_monotonic_quantiles": wmono,
             "wc_physics_reg_weight": wreg,
+            "wc_target_mode": wctm,
         }
         row_b = _eval_oof_bundle(blend_dfs, "Phase3A_Blend", vname, fold_counts_str, fold_well_cols)
         row_b.update(meta_cols)
@@ -2353,9 +2478,9 @@ def run_phase3_cv(
 
         blend_oof_by_variant[vname] = blend_dfs
         blend_rows[vname] = row_b
-        spec_by_name[vname] = (fs, dec, opr, wpr, omono, wmono, wreg)
+        spec_by_name[vname] = (fs, dec, opr, wpr, omono, wmono, wreg, wctm)
         print(
-            f"    -> {vname:30s} | Blend Oil={row_b['oil_all_pct']:.2f}% | WC={row_b['wc_all_pts']:.2f} pts "
+            f"    -> {vname:34s} | Blend Oil={row_b['oil_all_pct']:.2f}% | WC={row_b['wc_all_pts']:.2f} pts "
             f"| OilWk={row_b['oil_winkler']:.3f} | WCWk={row_b['wc_winkler']:.3f} "
             f"|| GRU Oil={row_g['oil_all_pct']:.2f}% | WC={row_g['wc_all_pts']:.2f} pts",
             flush=True,
@@ -2393,10 +2518,10 @@ def run_phase3_cv(
         winner_name = "joint_v1_baseline"
         promo_reason = "Retained joint_v1_baseline (no Phase 3A candidate cleared promotion gate without Winkler degradation)."
 
-    win_fs, win_dec, win_opr, win_wpr, win_omono, win_wmono, win_wreg = spec_by_name[winner_name]
+    win_fs, win_dec, win_opr, win_wpr, win_omono, win_wmono, win_wreg, win_wctm = spec_by_name[winner_name]
     win_row = blend_rows[winner_name]
     promo_note = (
-        f"{promo_reason} Winner={winner_name} (fs={win_fs}, dec={win_dec}, "
+        f"{promo_reason} Winner={winner_name} (fs={win_fs}, dec={win_dec}, wctm={win_wctm}, "
         f"oil={win_opr}/mono={win_omono}, wc={win_wpr}/mono={win_wmono}, wreg={win_wreg}): "
         f"Oil={win_row['oil_all_pct']:.2f}% (vs {base_row['oil_all_pct']:.2f}%), "
         f"WC={win_row['wc_all_pts']:.2f} pts (vs {base_row['wc_all_pts']:.2f}), "
@@ -2425,7 +2550,14 @@ def run_phase3_cv(
     folds_h90 = _build_cv_folds(ds_v1_h90, cfg)
     fsum_h90, fstr_h90 = _make_fold_count_summary(ds_v1_h90, folds_h90)
     fcols_h90 = _fold_well_columns(fsum_h90)
-    fold_phys_h90 = _fit_per_fold_physics_models(prod_all, inj_df, folds_h90)
+    fold_phys_h90 = _fit_per_fold_physics_models(
+        prod_all,
+        inj_df,
+        folds_h90,
+        refine_tau=refine_tau,
+        throughput_mode=throughput_mode,
+        k_ridge=k_ridge,
+    )
     fold_ds_v3_h90: List[HorizonDataset] = []
     for f, (crmp_f, koval_f) in zip(folds_h90, fold_phys_h90):
         ds_f90 = build_horizon_dataset(
@@ -2451,13 +2583,31 @@ def run_phase3_cv(
     h90_rows.append(pr90)
     ablation_rows.append(pr90)
 
-    for cname, csp, fds90 in (
-        ("joint_v1_baseline_h90", ("v1_baseline", False, "none", "none", False, False, 0.0), None),
+    h90_candidates = [
+        ("joint_v1_baseline_h90", ("v1_baseline", False, "none", "none", False, False, 0.0, "anchor_delta"), None),
         (f"{top_v3_name}_h90", top_v3_spec, fold_ds_v3_h90),
-    ):
-        fs90, dec90, opr90, wpr90, omono90, wmono90, wreg90 = csp
+        (
+            "joint_v3_crm_koval_resid_h90",
+            ("v3_crm_physics", False, "none", "none", False, False, 0.0, "koval_residual"),
+            fold_ds_v3_h90,
+        ),
+        (
+            "decoupled_v3_crm_koval_resid_h90",
+            ("v3_crm_physics", True, "cv_derived", "none", True, False, 0.0, "koval_residual"),
+            fold_ds_v3_h90,
+        ),
+    ]
+    seen_h90_names = set()
+    seen_h90_specs = set()
+    for cname, csp, fds90 in h90_candidates:
+        if cname in seen_h90_names or csp in seen_h90_specs:
+            continue
+        seen_h90_names.add(cname)
+        seen_h90_specs.add(csp)
+        fs90, dec90, opr90, wpr90, omono90, wmono90, wreg90, wctm90 = csp
         g90, t90, b90 = _run_or_load_p3(
-            cname, fs90, ds_v1_h90, folds_h90, fds90, dec90, opr90, wpr90, omono90, wmono90, wreg90, horizon_tag="H90"
+            cname, fs90, ds_v1_h90, folds_h90, fds90, dec90, opr90, wpr90, omono90, wmono90, wreg90,
+            horizon_tag="H90", wc_target_mode=wctm90,
         )
         dfs90 = [
             _preds_to_df(
@@ -2465,6 +2615,7 @@ def run_phase3_cv(
                 rg["reg_va"],
                 blend_quantile_predictions([rg["pred_q_raw"], rt["pred_q_raw"], rb["pred_q_raw"]], [wg, wt, wb]),
                 target_mode=target_mode,
+                wc_target_mode=wctm90,
             )
             for rg, rt, rb in zip(g90, t90, b90)
         ]
@@ -2478,6 +2629,7 @@ def run_phase3_cv(
             "oil_monotonic_quantiles": omono90,
             "wc_monotonic_quantiles": wmono90,
             "wc_physics_reg_weight": wreg90,
+            "wc_target_mode": wctm90,
         })
         h90_rows.append(r90)
         ablation_rows.append(r90)
@@ -2589,6 +2741,7 @@ def run_phase3_cv(
     selected.update(
         {
             "target_mode": target_mode,
+            "wc_target_mode": str(win_wctm),
             "feature_set": win_fs,
             "model_family": cfg.model.model_family,
             "model_label": model_label_str,
@@ -2604,6 +2757,10 @@ def run_phase3_cv(
             "wc_monotonic_quantiles": bool(win_wmono),
             "wc_physics_reg_weight": float(win_wreg),
             "wc_physics_drop_tol": float(cfg.model.wc_physics_drop_tol),
+            "crmp_refine_tau": bool(refine_tau),
+            "koval_throughput_mode": str(throughput_mode),
+            "koval_k_ridge": float(k_ridge),
+            "cv_pruning_spec": cv_pruning_spec,
             "aci_gamma": float(best_gamma),
             "min_hist": int(best_min_h),
             "max_hist": int(best_max_h),
@@ -2623,6 +2780,8 @@ def run_phase3_cv(
         "selected": selected,
         "phase3_cv_df": p3_cv_df,
         "phase3_h90_df": h90_df,
+        "pre_cutoff_cv_importance_df": cv_imp_df,
+        "cv_pruning_spec": cv_pruning_spec,
         "crmp_params_df": crmp_df,
         "koval_params_df": koval_df,
         "uptime_cv_df": uptime_cv_df,
@@ -2650,12 +2809,22 @@ def run_horizon_benchmark(
     needs_v3 = any(resolve_horizon_config(cfg, H)["feature_set"] == "v3_crm_physics" for H in horizons_to_run)
 
     crmp_tr = koval_tr = crmp_pre = koval_pre = None
+    refine_tau_h = bool(cfg.features.crmp_refine_tau)
+    throughput_mode_h = str(cfg.features.koval_throughput_mode)
+    k_ridge_h = float(cfg.features.koval_k_ridge)
+    prspec_hash_h = _hash_pruning_spec(cfg.model.cv_pruning_spec)
     if inj_df is not None:
-        crmp_pre = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.test_cutoff)
-        koval_pre = KovalFractionalFlowModel().fit(prod_all, crmp_pre, inj_df, fit_cutoff=cfg.splits.test_cutoff)
+        crmp_pre = CRMPModel(refine_tau=refine_tau_h).fit(prod_all, inj_df, fit_cutoff=cfg.splits.test_cutoff)
+        koval_pre = KovalFractionalFlowModel(
+            throughput_mode=throughput_mode_h,
+            k_ridge=k_ridge_h,
+        ).fit(prod_all, crmp_pre, inj_df, fit_cutoff=cfg.splits.test_cutoff)
         if needs_v3:
-            crmp_tr = CRMPModel().fit(prod_all, inj_df, fit_cutoff=cfg.splits.val_start)
-            koval_tr = KovalFractionalFlowModel().fit(prod_all, crmp_tr, inj_df, fit_cutoff=cfg.splits.val_start)
+            crmp_tr = CRMPModel(refine_tau=refine_tau_h).fit(prod_all, inj_df, fit_cutoff=cfg.splits.val_start)
+            koval_tr = KovalFractionalFlowModel(
+                throughput_mode=throughput_mode_h,
+                k_ridge=k_ridge_h,
+            ).fit(prod_all, crmp_tr, inj_df, fit_cutoff=cfg.splits.val_start)
 
     rows: List[Dict[str, Any]] = []
     for H in horizons_to_run:
@@ -2669,11 +2838,13 @@ def run_horizon_benchmark(
         wc_mono = bool(h_cfg["wc_monotonic_quantiles"])
         wc_reg = float(h_cfg["wc_physics_reg_weight"])
         wc_drop_tol = float(h_cfg["wc_physics_drop_tol"])
+        wc_tm = str(h_cfg["wc_target_mode"])
         mono_map = {"oil": oil_mono, "wc": wc_mono}
 
         sig_base_h = (
-            f"tm={cfg.features.target_mode}|fs={h_fs}|dec={decoupled}|"
+            f"tm={cfg.features.target_mode}|wctm={wc_tm}|fs={h_fs}|dec={decoupled}|"
             f"opr={oil_pr}|wpr={wc_pr}|omono={oil_mono}|wmono={wc_mono}|wreg={wc_reg}|"
+            f"rtau={refine_tau_h}|ktm={throughput_mode_h}|kridge={k_ridge_h}|prspec={prspec_hash_h}|"
             f"seeds={cfg.model.horizon_seeds}|ep={cfg.model.horizon_max_epochs}|"
             f"w=({cfg.model.blend_gru_weight},{cfg.model.blend_tcn_weight},{cfg.model.blend_gbr_weight})"
         )
@@ -2735,7 +2906,7 @@ def run_horizon_benchmark(
             shutin_threshold=cfg.features.regime_shutin_threshold,
         )
         xs_h, st_h, wt_h, _ = scaler_h.transform(ds_h)
-        Y_h = make_targets(ds_h.meta, target_mode=cfg.features.target_mode)
+        Y_h = make_targets(ds_h.meta, target_mode=cfg.features.target_mode, wc_target_mode=wc_tm)
         slices_h = build_target_feature_slices(
             ds_h.seq_feature_names,
             ds_h.static_feature_names,
@@ -2744,6 +2915,7 @@ def run_horizon_benchmark(
             pruning_preset="none",
             oil_pruning_preset=oil_pr,
             wc_pruning_preset=wc_pr,
+            custom_pruning_spec=cfg.model.cv_pruning_spec,
         )
 
         # Pooled Quantile HistGBR (P50 used for point error)
@@ -2824,8 +2996,8 @@ def run_horizon_benchmark(
         m_te_h = ds_h.meta.loc[te_m].copy().reset_index(drop=True)
         m_te_h["regime"] = m_te_h["well"].map(well_regime_ref).fillna("Continuous")
 
-        oil_gbr, wc_gbr = invert_predictions(gbr_pred_q, m_te_h, target_mode=cfg.features.target_mode)
-        oil_gru, wc_gru = invert_predictions(gru_pred_q, m_te_h, target_mode=cfg.features.target_mode)
+        oil_gbr, wc_gbr = invert_predictions(gbr_pred_q, m_te_h, target_mode=cfg.features.target_mode, wc_target_mode=wc_tm)
+        oil_gru, wc_gru = invert_predictions(gru_pred_q, m_te_h, target_mode=cfg.features.target_mode, wc_target_mode=wc_tm)
         m_te_h["oil_gbr"] = oil_gbr[:, 1]
         m_te_h["wc_gbr"] = wc_gbr[:, 1]
         m_te_h["oil_gru"] = oil_gru[:, 1]
@@ -2895,13 +3067,13 @@ def run_horizon_benchmark(
                     tcn_seeds_h.append(pt_h)
                 tcn_pred_q = np.sort(np.mean(tcn_seeds_h, axis=0), axis=-1)
             bl_q = blend_quantile_predictions([gru_pred_q, tcn_pred_q, gbr_pred_q], [blend_wg, blend_wt, blend_wb])
-            oil_bl, wc_bl = invert_predictions(bl_q, m_te_h, target_mode=cfg.features.target_mode)
+            oil_bl, wc_bl = invert_predictions(bl_q, m_te_h, target_mode=cfg.features.target_mode, wc_target_mode=wc_tm)
             m_te_h["oil_blend"] = oil_bl[:, 1]
             m_te_h["wc_blend"] = wc_bl[:, 1]
             has_blend = True
         elif 0.0 < blend_wg < 1.0:
             bl_q = blend_quantile_predictions([gru_pred_q, gbr_pred_q], [blend_wg, 1.0 - blend_wg])
-            oil_bl, wc_bl = invert_predictions(bl_q, m_te_h, target_mode=cfg.features.target_mode)
+            oil_bl, wc_bl = invert_predictions(bl_q, m_te_h, target_mode=cfg.features.target_mode, wc_target_mode=wc_tm)
             m_te_h["oil_blend"] = oil_bl[:, 1]
             m_te_h["wc_blend"] = wc_bl[:, 1]
             has_blend = True
@@ -3006,6 +3178,169 @@ def generate_phase2_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path:
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path
+
+
+def compute_pre_cutoff_cv_group_importance(
+    dataset: HorizonDataset,
+    folds: List[Dict[str, Any]],
+    cfg: PipelineConfig,
+    n_repeats: int = 3,
+    seed: int = 42,
+    drop_tol_oil_pct: float = 0.0,
+    drop_tol_wc_pts: float = 0.0,
+) -> Dict[str, Any]:
+    """Compute strictly pre-cutoff CV grouped permutation importance & deterministic pruning spec.
+
+    Uses `PooledQuantileHistGBR` per CV fold (fast, deterministic, CPU-safe) and asserts
+    `target_date < test_cutoff` on every single row used for training or importance evaluation.
+    Zero blind-test provenance (retires W2-H1).
+    """
+    tc = pd.Timestamp(cfg.splits.test_cutoff)
+    td_all = pd.to_datetime(dataset.meta["target_date"])
+    assert (td_all < tc).all(), (
+        f"LEAKAGE VIOLATION in compute_pre_cutoff_cv_group_importance: "
+        f"found row(s) with target_date >= test_cutoff ({cfg.splits.test_cutoff})."
+    )
+
+    tab_cols = list(dataset.X_tab.columns)
+    feature_groups = get_feature_groups(
+        seq_names=dataset.seq_feature_names,
+        static_names=dataset.static_feature_names,
+        n_wells_oh=0,
+        tab_names=tab_cols,
+    )
+    tab_groups = {
+        gname: list(info["tab"])  # type: ignore[arg-type]
+        for gname, info in feature_groups.items()
+        if info["tab"]
+    }
+
+    target_mode = cfg.features.target_mode
+    wc_target_mode = getattr(cfg.features, "wc_target_mode", "anchor_delta")
+    Y_all = make_targets(dataset.meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
+    rng = np.random.default_rng(seed)
+
+    deltas_by_group: Dict[str, Dict[str, List[float]]] = {
+        g: {"oil": [], "wc": []} for g in tab_groups
+    }
+
+    for f in folds:
+        outer_tr = np.asarray(f["outer_tr"], dtype=bool)
+        val_m = np.asarray(f["val_m"], dtype=bool)
+        assert (td_all.loc[outer_tr] < tc).all(), "outer_tr leaked >= test_cutoff!"
+        assert (td_all.loc[val_m] < tc).all(), "val_m leaked >= test_cutoff!"
+        if int(outer_tr.sum()) < 20 or int(val_m.sum()) < 5:
+            continue
+
+        scaler = PreCutoffScaler().fit(
+            dataset,
+            fit_mask=outer_tr,
+            regime_mask=outer_tr,
+            cutoff_date=f["val_start"],
+            shutin_threshold=cfg.features.regime_shutin_threshold,
+        )
+        _, _, w_all, _ = scaler.transform(dataset)
+        gbr = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=seed + int(f["fold"]))
+        gbr.fit(dataset.X_tab.loc[outer_tr], Y_all[outer_tr], sample_weight=w_all[outer_tr])
+
+        meta_va = dataset.meta.loc[val_m].copy().reset_index(drop=True)
+        X_va = dataset.X_tab.loc[val_m].copy().reset_index(drop=True)
+        wells_va = meta_va["well"].to_numpy()
+        well_idx = {w: np.where(wells_va == w)[0] for w in meta_va["well"].unique()}
+
+        def _eval_tab(xt: pd.DataFrame) -> Tuple[float, float]:
+            pq = gbr.predict(xt)
+            oq, wq = invert_predictions(pq, meta_va, target_mode=target_mode, wc_target_mode=wc_target_mode)
+            po = oq[:, 1]
+            pw = wq[:, 1]
+            o_e, w_e = [], []
+            for idx_w in well_idx.values():
+                yo = meta_va["oil_actual"].to_numpy(dtype=np.float64)[idx_w]
+                yw = meta_va["wc_actual"].to_numpy(dtype=np.float64)[idx_w]
+                denom = max(float(np.mean(yo)), 1e-6)
+                o_e.append(mean_absolute_error(yo, po[idx_w]) / denom * 100.0)
+                w_e.append(mean_absolute_error(yw, pw[idx_w]) * 100.0)
+            return float(np.mean(o_e)), float(np.mean(w_e))
+
+        base_oil, base_wc = _eval_tab(X_va)
+        for gname, gcols in tab_groups.items():
+            for _ in range(max(1, int(n_repeats))):
+                xp = X_va.copy()
+                for idx_w in well_idx.values():
+                    pidx = rng.permutation(idx_w)
+                    for c in gcols:
+                        if c in xp.columns:
+                            vals = xp[c].to_numpy(copy=True)
+                            vals[idx_w] = vals[pidx]
+                            xp[c] = vals
+                o_p, w_p = _eval_tab(xp)
+                deltas_by_group[gname]["oil"].append(o_p - base_oil)
+                deltas_by_group[gname]["wc"].append(w_p - base_wc)
+
+    rows = []
+    drop_oil_groups: List[str] = []
+    drop_wc_groups: List[str] = []
+    for gname in sorted(tab_groups.keys()):
+        o_arr = deltas_by_group[gname]["oil"]
+        w_arr = deltas_by_group[gname]["wc"]
+        o_mean = float(np.mean(o_arr)) if o_arr else 0.0
+        w_mean = float(np.mean(w_arr)) if w_arr else 0.0
+        o_std = float(np.std(o_arr)) if o_arr else 0.0
+        w_std = float(np.std(w_arr)) if w_arr else 0.0
+        if o_mean < drop_tol_oil_pct:
+            drop_oil_groups.append(gname)
+        if w_mean < drop_tol_wc_pts:
+            drop_wc_groups.append(gname)
+        rows.append(
+            {
+                "Feature Group": gname,
+                "Delta Oil Err (%)": o_mean,
+                "Delta Oil Err Std (%)": o_std,
+                "Delta WC Err (pts)": w_mean,
+                "Delta WC Err Std (pts)": w_std,
+                "N Eval": int(len(o_arr)),
+                "Drop Oil": bool(o_mean < drop_tol_oil_pct),
+                "Drop WC": bool(w_mean < drop_tol_wc_pts),
+            }
+        )
+
+    imp_df = pd.DataFrame(rows).sort_values("Delta Oil Err (%)", ascending=False).reset_index(drop=True)
+    def _guard_non_empty_seq(drop_groups: List[str], metric_col: str) -> List[str]:
+        all_seq = set(dataset.seq_feature_names)
+        kept = list(drop_groups)
+        while kept:
+            dropped = {dataset.seq_feature_names[i] for g in kept for i in feature_groups[g]["seq"]}  # type: ignore[union-attr]
+            if len(all_seq - dropped) >= 1:
+                break
+            worst_g = max(kept, key=lambda g: float(imp_df.loc[imp_df["Feature Group"] == g, metric_col].iloc[0]))
+            kept.remove(worst_g)
+        return kept
+
+    drop_oil_groups = _guard_non_empty_seq(drop_oil_groups, "Delta Oil Err (%)")
+    drop_wc_groups = _guard_non_empty_seq(drop_wc_groups, "Delta WC Err (pts)")
+
+    pruning_spec = {
+        "provenance": "pre_cutoff_cv",
+        "test_cutoff": str(cfg.splits.test_cutoff),
+        "oil": {
+            "drop_groups": sorted(drop_oil_groups),
+            "drop_seq": sorted({dataset.seq_feature_names[i] for g in drop_oil_groups for i in feature_groups[g]["seq"]}),  # type: ignore[union-attr]
+            "drop_static": sorted({dataset.static_feature_names[i] for g in drop_oil_groups for i in feature_groups[g]["stat"]}),  # type: ignore[union-attr]
+            "drop_tab": sorted({c for g in drop_oil_groups for c in feature_groups[g]["tab"]}),  # type: ignore[union-attr]
+        },
+        "wc": {
+            "drop_groups": sorted(drop_wc_groups),
+            "drop_seq": sorted({dataset.seq_feature_names[i] for g in drop_wc_groups for i in feature_groups[g]["seq"]}),  # type: ignore[union-attr]
+            "drop_static": sorted({dataset.static_feature_names[i] for g in drop_wc_groups for i in feature_groups[g]["stat"]}),  # type: ignore[union-attr]
+            "drop_tab": sorted({c for g in drop_wc_groups for c in feature_groups[g]["tab"]}),  # type: ignore[union-attr]
+        },
+    }
+    return {
+        "importance_df": imp_df,
+        "pruning_spec": pruning_spec,
+        "test_cutoff": str(cfg.splits.test_cutoff),
+        "max_target_date": str(td_all.max().strftime("%Y-%m-%d")),
+    }
 
 
 def generate_phase3a_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path:

@@ -615,3 +615,318 @@ def test_compute_crmp_features_kp_none_future_perturbation_invariance():
     f1_pre = feat_1["SYN-P1"].loc[feat_1["SYN-P1"].index <= t0]
     f2_pre = feat_2["SYN-P1"].loc[feat_2["SYN-P1"].index <= t0]
     pd.testing.assert_frame_equal(f1_pre, f2_pre)
+
+
+def test_crmp_refine_tau_mass_balance_convergence_and_causality():
+    """CRMPModel(refine_tau=True) preserves sum_j f_ij <= 1.0, converges, and is strictly < fit_cutoff causal."""
+    raw, _ = _make_synthetic_crmp_fixture(seed=41)
+    cutoff = pd.Timestamp("2015-05-01")
+    inj_1 = build_per_injector_daily(raw)
+    prod_1 = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
+
+    m1 = CRMPModel(refine_tau=True).fit(prod_1, inj_1, fit_cutoff=cutoff)
+    for iw in m1.injector_wells:
+        col_sum = sum(p.f_weights.get(iw, 0.0) for p in m1.producer_params.values())
+        assert col_sum <= 1.0 + 1e-8
+    for p in m1.producer_params.values():
+        assert p.converged is True
+        assert p.tau_days > 0.0
+        assert p.J_bhp >= 0.0
+
+    # Future perturbation >= fit_cutoff must not alter fitted params
+    raw_mut = raw.copy()
+    fut = raw_mut["DATEPRD"] >= cutoff
+    raw_mut.loc[fut, "BORE_OIL_VOL"] = raw_mut.loc[fut, "BORE_OIL_VOL"].fillna(0.0) + 9999.0
+    raw_mut.loc[fut, "BORE_WI_VOL"] = raw_mut.loc[fut, "BORE_WI_VOL"].fillna(0.0) + 9999.0
+    inj_2 = build_per_injector_daily(raw_mut)
+    prod_2 = prepare_producer_daily(raw_mut, excluded_producers=("15/9-F-5",))
+    m2 = CRMPModel(refine_tau=True).fit(prod_2, inj_2, fit_cutoff=cutoff)
+    pd.testing.assert_frame_equal(m1.to_parameters_df(), m2.to_parameters_df())
+
+
+def test_koval_allocated_injection_ridge_causality_and_parity():
+    """KovalFractionalFlowModel(throughput_mode='allocated_injection', k_ridge=0.05) is causal, avoids K saturation, and matches train/inference."""
+    raw, _ = _make_synthetic_crmp_fixture(seed=53)
+    cutoff = pd.Timestamp("2015-05-01")
+    inj_1 = build_per_injector_daily(raw)
+    prod_1 = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
+    crmp_1 = CRMPModel().fit(prod_1, inj_1, fit_cutoff=cutoff)
+
+    kov_no_ridge = KovalFractionalFlowModel(throughput_mode="allocated_injection", k_ridge=0.0).fit(
+        prod_1, crmp_1, inj_1, fit_cutoff=cutoff
+    )
+    kov_ridge = KovalFractionalFlowModel(throughput_mode="allocated_injection", k_ridge=0.05).fit(
+        prod_1, crmp_1, inj_1, fit_cutoff=cutoff
+    )
+    for w, prm in kov_ridge.producer_params.items():
+        assert prm.K_val < 25.0, f"k_ridge=0.05 should prevent K=25.0 saturation on well {w}"
+
+    # Fallback to produced liquid when crmp_model or inj_df is None
+    kov_fb = KovalFractionalFlowModel(throughput_mode="allocated_injection", k_ridge=0.05).fit(
+        prod_1, None, None, fit_cutoff=cutoff
+    )
+    assert len(kov_fb.producer_params) == len(kov_no_ridge.producer_params)
+
+    # Strict causality: mutating data >= cutoff must not alter fitted params
+    raw_mut = raw.copy()
+    fut = raw_mut["DATEPRD"] >= cutoff
+    raw_mut.loc[fut, "BORE_WAT_VOL"] = raw_mut.loc[fut, "BORE_WAT_VOL"].fillna(0.0) + 5000.0
+    raw_mut.loc[fut, "BORE_WI_VOL"] = raw_mut.loc[fut, "BORE_WI_VOL"].fillna(0.0) + 5000.0
+    inj_2 = build_per_injector_daily(raw_mut)
+    prod_2 = prepare_producer_daily(raw_mut, excluded_producers=("15/9-F-5",))
+    kov_ridge_2 = KovalFractionalFlowModel(throughput_mode="allocated_injection", k_ridge=0.05).fit(
+        prod_2, crmp_1, inj_2, fit_cutoff=cutoff
+    )
+    pd.testing.assert_frame_equal(kov_ridge.to_parameters_df(), kov_ridge_2.to_parameters_df())
+
+    # Train / inference throughput parity: compute_crmp_features and predict_crmp_koval_baseline agree on koval_wc_at_t
+    feats = compute_crmp_features(prod_1, inj_1, crmp_1, kov_ridge, horizon_days=30)
+    sample_rows = []
+    for w, df_w in feats.items():
+        d_lag = pd.Timestamp("2015-03-01")
+        if d_lag in df_w.index:
+            sample_rows.append(
+                {
+                    "well": w,
+                    "win_end_date": d_lag,
+                    "lag_date": d_lag,
+                    "target_date": d_lag + pd.Timedelta(days=30),
+                    "anchor_oil": 400.0,
+                    "anchor_wc": 0.35,
+                }
+            )
+    assert len(sample_rows) >= 2
+    meta_s = pd.DataFrame(sample_rows)
+    base_pred = predict_crmp_koval_baseline(meta_s, prod_1, inj_1, crmp_1, kov_ridge)
+    for i, r in meta_s.iterrows():
+        f_wc = float(feats[r["well"]].loc[r["lag_date"], "koval_wc_at_t"])
+        b_wc = float(base_pred.loc[i, "koval_wc_at_lag"])
+        assert np.isclose(f_wc, b_wc, atol=1e-6), f"Parity mismatch for {r['well']}: {f_wc} vs {b_wc}"
+
+
+def test_h90_promotion_gate_filters_all4_then_selects_composite_winner():
+    """H1: Gate must filter to all-4 winners FIRST, then pick lowest composite (tie-break Winkler)."""
+    df = pd.DataFrame(
+        [
+            {
+                "variant": "joint_v1_baseline_h90",
+                "feature_set": "v1_baseline",
+                "oil_all_pct": 36.0,
+                "wc_all_pts": 10.0,
+                "oil_winkler": 3.0,
+                "wc_winkler": 0.80,
+            },
+            # Lowest oil overall, but fails WC -> MUST be filtered out
+            {
+                "variant": "failing_lowest_oil_h90",
+                "feature_set": "v3_crm_physics",
+                "oil_all_pct": 25.0,
+                "wc_all_pts": 10.5,
+                "oil_winkler": 2.5,
+                "wc_winkler": 0.70,
+            },
+            # Passes all 4, lower oil than winner, but worse composite (31.0 + 2*9.8 = 50.6)
+            {
+                "variant": "passing_higher_composite_h90",
+                "feature_set": "v3_crm_physics",
+                "decoupled_targets": False,
+                "wc_target_mode": "anchor_delta",
+                "oil_all_pct": 31.0,
+                "wc_all_pts": 9.8,
+                "oil_winkler": 2.8,
+                "wc_winkler": 0.75,
+            },
+            # Passes all 4 and wins composite (32.0 + 2*8.0 = 48.0) -> MUST be promoted
+            {
+                "variant": "passing_composite_winner_h90",
+                "feature_set": "v3_crm_physics",
+                "decoupled_targets": True,
+                "oil_pruning_preset": "cv_derived",
+                "wc_pruning_preset": "none",
+                "oil_monotonic_quantiles": True,
+                "wc_monotonic_quantiles": False,
+                "wc_target_mode": "koval_residual",
+                "oil_all_pct": 32.0,
+                "wc_all_pts": 8.0,
+                "oil_winkler": 2.9,
+                "wc_winkler": 0.72,
+            },
+        ]
+    )
+    gate = evaluate_h90_promotion_gate(df)
+    assert gate["h90_promoted"] is True
+    assert gate["h90_config_label"] == "passing_composite_winner"
+    assert gate["h90_wc_target_mode"] == "koval_residual"
+    assert gate["h90_config"]["wc_target_mode"] == "koval_residual"
+
+    # Tie-break on oil_winkler + 5.0 * wc_winkler when composite scores are identical
+    df_tie = pd.DataFrame(
+        [
+            df.iloc[0].to_dict(),
+            {
+                "variant": "tie_worse_wk_h90",
+                "feature_set": "v3_crm_physics",
+                "oil_all_pct": 32.0,
+                "wc_all_pts": 8.0,
+                "oil_winkler": 2.9,
+                "wc_winkler": 0.75,
+            },
+            {
+                "variant": "tie_better_wk_h90",
+                "feature_set": "v3_crm_physics",
+                "oil_all_pct": 32.0,
+                "wc_all_pts": 8.0,
+                "oil_winkler": 2.9,
+                "wc_winkler": 0.65,
+            },
+        ]
+    )
+    gate_tie = evaluate_h90_promotion_gate(df_tie)
+    assert gate_tie["h90_promoted"] is True
+    assert gate_tie["h90_config_label"] == "tie_better_wk"
+
+
+def test_koval_allocated_injection_pre_first_oil_and_missing_day_parity():
+    """H2: Pre-first-oil zero rows + missing calendar day must yield exact parity across fit/features/baseline/row helper."""
+    from volve.features import _row_crmp_koval_features_with_pred
+
+    raw, _ = _make_synthetic_crmp_fixture(seed=61)
+    # Prepend 15 pre-first-oil zero-volume rows for SYN-P1 (while injectors are active)
+    p1_first = pd.to_datetime(raw.loc[raw["NPD_WELL_BORE_NAME"] == "SYN-P1", "DATEPRD"]).min()
+    pre_dates = pd.date_range(p1_first - pd.Timedelta(days=15), periods=15, freq="D")
+    pre_inj = pd.DataFrame(
+        {
+            "DATEPRD": pre_dates,
+            "NPD_WELL_BORE_NAME": "15/9-F-4",
+            "FLOW_KIND": "injection",
+            "ON_STREAM_HRS": 24.0,
+            "AVG_DOWNHOLE_PRESSURE": 0.0,
+            "AVG_CHOKE_SIZE_P": 0.0,
+            "AVG_WHP_P": 0.0,
+            "AVG_WHT_P": 0.0,
+            "DP_CHOKE_SIZE": 0.0,
+            "BORE_OIL_VOL": 0.0,
+            "BORE_GAS_VOL": 0.0,
+            "BORE_WAT_VOL": 0.0,
+            "BORE_WI_VOL": 3500.0,
+        }
+    )
+    pre_p1 = pd.DataFrame(
+        {
+            "DATEPRD": pre_dates,
+            "NPD_WELL_BORE_NAME": "SYN-P1",
+            "FLOW_KIND": "production",
+            "ON_STREAM_HRS": 0.0,
+            "AVG_DOWNHOLE_PRESSURE": 0.0,
+            "AVG_CHOKE_SIZE_P": 0.0,
+            "AVG_WHP_P": 0.0,
+            "AVG_WHT_P": 0.0,
+            "DP_CHOKE_SIZE": 0.0,
+            "BORE_OIL_VOL": 0.0,
+            "BORE_GAS_VOL": 0.0,
+            "BORE_WAT_VOL": 0.0,
+            "BORE_WI_VOL": 0.0,
+        }
+    )
+    # Remove one calendar day in the middle of SYN-P1 history
+    drop_mask = (raw["NPD_WELL_BORE_NAME"] == "SYN-P1") & (pd.to_datetime(raw["DATEPRD"]) == pd.Timestamp("2014-06-15"))
+    assert int(drop_mask.sum()) == 1
+    raw_aug = pd.concat([pre_inj, pre_p1, raw.loc[~drop_mask]], ignore_index=True)
+
+    inj = build_per_injector_daily(raw_aug)
+    prod = prepare_producer_daily(raw_aug, excluded_producers=("15/9-F-5",))
+    cutoff = "2015-05-01"
+    crmp = CRMPModel().fit(prod, inj, fit_cutoff=cutoff)
+    kov = KovalFractionalFlowModel(throughput_mode="allocated_injection", k_ridge=0.05).fit(
+        prod, crmp, inj, fit_cutoff=cutoff
+    )
+    feats = compute_crmp_features(prod, inj, crmp, kov, horizon_days=30)
+
+    # W_max_fit in fit() must match cumulative throughput in compute_crmp_features() at last pre-cutoff active date
+    p1_feat = feats["SYN-P1"]
+    last_pre = pd.Timestamp(cutoff) - pd.Timedelta(days=1)
+    assert np.isclose(kov.producer_params["SYN-P1"].W_max_fit, float(p1_feat.loc[last_pre, "cum_liq"]), atol=1e-6)
+
+    d_lag = pd.Timestamp("2015-03-01")
+    eff_inj = float(p1_feat.loc[d_lag, "crm_eff_inj"])
+    vrr_val = float(p1_feat.loc[d_lag, "crm_vrr_30d"])
+    cum_lag = float(p1_feat.loc[d_lag, "cum_liq"])
+    # Pick anchor matching compute_crmp_features' 7d window (d_lag) so all 3 paths compute identical values
+    anc_oil = 400.0
+    anc_wc = 0.35
+    meta_one = pd.DataFrame(
+        [
+            {
+                "well": "SYN-P1",
+                "win_end_date": d_lag,
+                "lag_date": d_lag,
+                "target_date": d_lag + pd.Timedelta(days=30),
+                "anchor_oil": anc_oil,
+                "anchor_wc": anc_wc,
+            }
+        ]
+    )
+    base_one = predict_crmp_koval_baseline(meta_one, prod, inj, crmp, kov)
+    r_eff, r_vrr, r_lr, r_wcd, r_wcr, r_wcp = _row_crmp_koval_features_with_pred(
+        "SYN-P1", 30.0, anc_oil, anc_wc, eff_inj, vrr_val, cum_lag, crmp, kov
+    )
+    assert np.isclose(float(p1_feat.loc[d_lag, "koval_wc_at_t"]), float(base_one.loc[0, "koval_wc_at_lag"]), atol=1e-9)
+    assert np.isclose(r_eff, float(base_one.loc[0, "crm_eff_inj"]), atol=1e-9)
+    assert np.isclose(r_wcp, float(base_one.loc[0, "koval_wc_pred"]), atol=1e-9)
+    assert np.isclose(r_wcd, float(base_one.loc[0, "koval_wc_delta"]), atol=1e-9)
+    assert np.isclose(r_wcr, float(base_one.loc[0, "koval_wc_resid"]), atol=1e-9)
+    assert np.isclose(r_lr, float(base_one.loc[0, "crm_log_oil_ratio"]), atol=1e-9)
+
+    # Verify dW = 30 * eff_inj formula explicitly under allocated_injection
+    kp = kov.producer_params["SYN-P1"]
+    td_eq = KovalFractionalFlowModel.koval_invert_td(anc_wc, kp.K_val)
+    exp_wc_p = float(KovalFractionalFlowModel.koval_fw(td_eq + max(30.0 * eff_inj, 0.0) / kp.V_p, kp.K_val))
+    assert np.isclose(float(base_one.loc[0, "koval_wc_pred"]), exp_wc_p, atol=1e-9)
+    assert np.isclose(r_wcp, exp_wc_p, atol=1e-9)
+
+
+def test_cv_derived_pruning_slices_and_physics_config_persistence():
+    """H3: cv_derived requires custom_pruning_spec with str entries; selected_config round-trips physics fields."""
+    from volve.features import V1_SEQ_NAMES, V1_STATIC_NAMES, V1_TAB_COLS
+
+    tab_cols = list(V1_TAB_COLS) + ["well_id"]
+    with pytest.raises(ValueError, match="custom_pruning_spec"):
+        build_target_feature_slices(
+            list(V1_SEQ_NAMES), list(V1_STATIC_NAMES), 3, tab_cols, oil_pruning_preset="cv_derived"
+        )
+
+    bad_spec = {"oil": {"drop_seq": [0, 1], "drop_static": [], "drop_tab": []}, "wc": {"drop_seq": [], "drop_static": [], "drop_tab": []}}
+    with pytest.raises(TypeError, match="str feature names"):
+        build_target_feature_slices(
+            list(V1_SEQ_NAMES), list(V1_STATIC_NAMES), 3, tab_cols,
+            oil_pruning_preset="cv_derived", custom_pruning_spec=bad_spec,
+        )
+
+    good_spec = {
+        "provenance": "pre_cutoff_cv",
+        "oil": {"drop_seq": ["wc_ff"], "drop_static": ["anchor_wc"], "drop_tab": ["anchor_wc"]},
+        "wc": {"drop_seq": [], "drop_static": [], "drop_tab": []},
+    }
+    slices = build_target_feature_slices(
+        list(V1_SEQ_NAMES), list(V1_STATIC_NAMES), 3, tab_cols,
+        oil_pruning_preset="cv_derived", wc_pruning_preset="none", custom_pruning_spec=good_spec,
+    )
+    assert "wc_ff" not in slices["oil"].seq_names
+    assert "wc_ff" in slices["wc"].seq_names
+
+    cfg = PipelineConfig()
+    _apply_selected_config(
+        cfg,
+        {
+            "wc_target_mode": "koval_residual",
+            "crmp_refine_tau": True,
+            "koval_throughput_mode": "allocated_injection",
+            "koval_k_ridge": 0.05,
+            "cv_pruning_spec": good_spec,
+        },
+    )
+    assert cfg.features.wc_target_mode == "koval_residual"
+    assert cfg.features.crmp_refine_tau is True
+    assert cfg.features.koval_throughput_mode == "allocated_injection"
+    assert cfg.features.koval_k_ridge == pytest.approx(0.05)
+    assert cfg.model.cv_pruning_spec == good_spec
