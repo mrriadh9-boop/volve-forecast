@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python ../scripts/hooks/block_raw_data_edits.py",
+            "command": "python scripts/hooks/block_raw_data_edits.py",
             "timeout": 10
           }
         ]

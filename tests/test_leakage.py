@@ -473,3 +473,32 @@ def test_raw_data_hook_blocks_raw_and_allows_src():
         )
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout)["decision"] == expect
+
+
+def test_prepare_producer_daily_masks_known_f12_water_anomalies():
+    """Verify verified 15/9-F-12 May 2008 water-spike rows mask wat_24h/water_cut without dropping rows or altering oil_24h."""
+    raw = pd.DataFrame(
+        {
+            "DATEPRD": pd.to_datetime(["2008-05-23", "2008-05-24", "2008-05-25", "2008-05-26"]),
+            "NPD_WELL_BORE_NAME": ["15/9-F-12"] * 4,
+            "FLOW_KIND": ["production"] * 4,
+            "ON_STREAM_HRS": [24.0, 24.0, 24.0, 24.0],
+            "AVG_DOWNHOLE_PRESSURE": [250.0, 250.0, 250.0, 250.0],
+            "BORE_OIL_VOL": [5019.23, 5034.28, 5045.72, 5053.01],
+            "BORE_WAT_VOL": [19.71, 8019.72, 8019.74, 19.77],
+        }
+    )
+    prod = prepare_producer_daily(raw).set_index("DATEPRD")
+    assert len(prod) == 4
+
+    for anom_dt, exp_oil in (("2008-05-24", 5034.28), ("2008-05-25", 5045.72)):
+        row = prod.loc[pd.Timestamp(anom_dt)]
+        assert np.isnan(row["wat_24h"])
+        assert np.isnan(row["water_cut"])
+        assert row["oil_24h"] == pytest.approx(exp_oil)
+
+    for ok_dt, exp_oil, exp_wat in (("2008-05-23", 5019.23, 19.71), ("2008-05-26", 5053.01, 19.77)):
+        row = prod.loc[pd.Timestamp(ok_dt)]
+        assert row["wat_24h"] == pytest.approx(exp_wat)
+        assert row["water_cut"] == pytest.approx(exp_wat / (exp_oil + exp_wat))
+        assert row["oil_24h"] == pytest.approx(exp_oil)
