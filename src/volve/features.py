@@ -455,8 +455,9 @@ def build_horizon_dataset(
             index=idx,
         )
         wat_pos = g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
+        wat_valid = g["BORE_WAT_VOL"].notna()
         wat_raw = pd.Series(
-            np.where(is_active == 1.0, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
+            np.where((is_active == 1.0) & wat_valid, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
             index=idx,
         )
         wc_raw = wat_raw / (oil_raw + wat_raw)
@@ -543,7 +544,7 @@ def build_horizon_dataset(
 
         start_pos = horizon_days + seq_len - 1
         for pos in range(start_pos, len(idx)):
-            if is_act_arr[pos] != 1.0:
+            if is_act_arr[pos] != 1.0 or not np.isfinite(wc_raw_arr[pos]):
                 continue
 
             lag_lo = pos - horizon_days - lag_tolerance_days
@@ -833,8 +834,9 @@ def build_calendar_stage2_dataset(
             index=idx,
         )
         wat_pos = g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
+        wat_valid = g["BORE_WAT_VOL"].notna()
         wat_raw = pd.Series(
-            np.where(is_active == 1.0, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
+            np.where((is_active == 1.0) & wat_valid, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
             index=idx,
         )
         wc_raw = wat_raw / (oil_raw + wat_raw)

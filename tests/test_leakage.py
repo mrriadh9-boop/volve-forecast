@@ -476,29 +476,65 @@ def test_raw_data_hook_blocks_raw_and_allows_src():
 
 
 def test_prepare_producer_daily_masks_known_f12_water_anomalies():
-    """Verify verified 15/9-F-12 May 2008 water-spike rows mask wat_24h/water_cut without dropping rows or altering oil_24h."""
+    """Verify verified 15/9-F-12 May 2008 water-spike rows mask BORE_WAT_VOL/wat_24h/water_cut and propagate cleanly."""
+    dates = pd.date_range("2008-03-01", periods=180, freq="D")
+    n = len(dates)
+    oil_vals = np.full(n, 5030.0)
+    wat_vals = np.full(n, 15.0)
+    date_map = {
+        pd.Timestamp("2008-05-23"): (5019.23, 19.71),
+        pd.Timestamp("2008-05-24"): (5034.28, 8019.72),
+        pd.Timestamp("2008-05-25"): (5045.72, 8019.74),
+        pd.Timestamp("2008-05-26"): (5053.01, 19.77),
+    }
+    for i, dt_val in enumerate(dates):
+        if dt_val in date_map:
+            oil_vals[i], wat_vals[i] = date_map[dt_val]
+
     raw = pd.DataFrame(
         {
-            "DATEPRD": pd.to_datetime(["2008-05-23", "2008-05-24", "2008-05-25", "2008-05-26"]),
-            "NPD_WELL_BORE_NAME": ["15/9-F-12"] * 4,
-            "FLOW_KIND": ["production"] * 4,
-            "ON_STREAM_HRS": [24.0, 24.0, 24.0, 24.0],
-            "AVG_DOWNHOLE_PRESSURE": [250.0, 250.0, 250.0, 250.0],
-            "BORE_OIL_VOL": [5019.23, 5034.28, 5045.72, 5053.01],
-            "BORE_WAT_VOL": [19.71, 8019.72, 8019.74, 19.77],
+            "DATEPRD": dates,
+            "NPD_WELL_BORE_NAME": ["15/9-F-12"] * n,
+            "FLOW_KIND": ["production"] * n,
+            "ON_STREAM_HRS": np.full(n, 24.0),
+            "AVG_DOWNHOLE_PRESSURE": np.full(n, 250.0),
+            "AVG_WHP_P": np.full(n, 80.0),
+            "AVG_WHT_P": np.full(n, 70.0),
+            "AVG_CHOKE_SIZE_P": np.full(n, 43.0),
+            "BORE_OIL_VOL": oil_vals,
+            "BORE_WAT_VOL": wat_vals,
+            "BORE_WI_VOL": np.zeros(n),
         }
     )
-    prod = prepare_producer_daily(raw).set_index("DATEPRD")
-    assert len(prod) == 4
+    prod = prepare_producer_daily(raw)
+    prod_idx = prod.set_index("DATEPRD")
+    assert len(prod_idx) == n
 
     for anom_dt, exp_oil in (("2008-05-24", 5034.28), ("2008-05-25", 5045.72)):
-        row = prod.loc[pd.Timestamp(anom_dt)]
+        row = prod_idx.loc[pd.Timestamp(anom_dt)]
+        assert np.isnan(row["BORE_WAT_VOL"])
         assert np.isnan(row["wat_24h"])
         assert np.isnan(row["water_cut"])
+        assert row["BORE_OIL_VOL"] == pytest.approx(exp_oil)
         assert row["oil_24h"] == pytest.approx(exp_oil)
 
     for ok_dt, exp_oil, exp_wat in (("2008-05-23", 5019.23, 19.71), ("2008-05-26", 5053.01, 19.77)):
-        row = prod.loc[pd.Timestamp(ok_dt)]
+        row = prod_idx.loc[pd.Timestamp(ok_dt)]
+        assert row["BORE_WAT_VOL"] == pytest.approx(exp_wat)
         assert row["wat_24h"] == pytest.approx(exp_wat)
         assert row["water_cut"] == pytest.approx(exp_wat / (exp_oil + exp_wat))
         assert row["oil_24h"] == pytest.approx(exp_oil)
+
+    wi = build_field_water_injection(raw)
+    ds = build_horizon_dataset(prod, wi, horizon_days=30, seq_len=30, min_well_samples=50)
+    assert len(ds.meta) > 0
+    assert np.isfinite(ds.meta["wc_actual"].to_numpy()).all()
+    assert np.isfinite(ds.meta["anchor_wc"].to_numpy()).all()
+    assert np.isfinite(ds.X_seq_raw).all()
+    # Anomaly dates must be absent as target rows (guarded finite wc_actual)
+    t_dates = set(pd.to_datetime(ds.meta["target_date"]))
+    assert pd.Timestamp("2008-05-24") not in t_dates
+    assert pd.Timestamp("2008-05-25") not in t_dates
+    # wc_ff channel must never spike above 0.05 across all sequences spanning May 24-25
+    wc_ff_idx = ds.seq_feature_names.index("wc_ff")
+    assert float(ds.X_seq_raw[:, :, wc_ff_idx].max()) < 0.05

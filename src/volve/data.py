@@ -176,6 +176,6 @@ def prepare_producer_daily(
     prod_dates = pd.to_datetime(prod["DATEPRD"])
     for anom_well, anom_date in KNOWN_WATER_ANOMALY_ROWS:
         anom_mask = (prod["NPD_WELL_BORE_NAME"] == anom_well) & (prod_dates == pd.Timestamp(anom_date))
-        prod.loc[anom_mask, ["wat_24h", "water_cut"]] = np.nan
+        prod.loc[anom_mask, ["BORE_WAT_VOL", "wat_24h", "water_cut"]] = np.nan
     prod.loc[prod["AVG_DOWNHOLE_PRESSURE"] <= 0, "AVG_DOWNHOLE_PRESSURE"] = np.nan
     return prod.reset_index(drop=True)
