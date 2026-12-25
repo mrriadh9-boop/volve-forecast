@@ -539,3 +539,78 @@ def test_mode2_dynamic_val_start_custom_tcut() -> None:
     sb = res["scoreboard_df"]
     expected_obs = float(obs_df.loc[obs_df["month_start"] >= pd.Timestamp(custom_tcut), "oil_vol_obs"].sum() / 1000.0)
     assert np.allclose(sb["field_cum_oil_obs_ksm3"].to_numpy(dtype=float), expected_obs, atol=1e-3)
+
+
+def test_norne_cli_help_parse_args_and_runtime_warning(tmp_path) -> None:
+    """Verify norne_benchmark CLI --help exits cleanly, NORNE_TCUT is str, and corrupt opm_report warns."""
+    import subprocess
+    import sys
+
+    from volve.norne_benchmark import NORNE_TCUT, OPM_RUNTIME_SEC, _load_opm_runtime_sec, parse_args
+
+    assert isinstance(NORNE_TCUT, str) and NORNE_TCUT == "2005-09-01"
+
+    ns = parse_args(["--norne-dir", str(tmp_path), "--t-cut", "2004-06-01", "--seeds", "1", "2", "--max-epochs", "5"])
+    assert ns.norne_dir == str(tmp_path)
+    assert ns.t_cut == "2004-06-01"
+    assert ns.seeds == [1, 2]
+    assert ns.max_epochs == 5
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "volve.norne_benchmark", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"norne_benchmark --help failed: {proc.stderr}"
+    assert "--norne-dir" in proc.stdout and "--t-cut" in proc.stdout
+
+    # Malformed opm_report.md emits UserWarning and falls back to OPM_RUNTIME_SEC
+    (tmp_path / "opm_report.md").write_text("Case Timings (s): `{'case0_hist_ref': 'not_a_float'}`\n", encoding="utf-8")
+    with pytest.warns(UserWarning, match="Failed to parse OPM runtime timings"):
+        timings = _load_opm_runtime_sec(tmp_path)
+    assert timings == OPM_RUNTIME_SEC
+
+
+def test_norne_plot_without_opm_and_report_custom_dir_and_tcut(tmp_path) -> None:
+    """Verify _plot_mode1_figure works without OPM CSVs and summary_report honors --norne-dir & --t-cut."""
+    from pathlib import Path
+    from volve.norne_benchmark import (
+        _plot_mode1_figure,
+        load_norne_panels,
+        run_mode1_open_loop_benchmark,
+        write_norne_summary_report,
+    )
+
+    repo_norne = Path(__file__).resolve().parents[1] / "outputs" / "norne"
+    obs, inj = load_norne_panels(norne_dir=repo_norne)
+    custom_tcut = "2005-03-01"
+
+    # Mode 1 without opm_dir (no opm_scoreboard.csv / opm_per_well_metrics.csv)
+    m1 = run_mode1_open_loop_benchmark(obs, inj, opm_dir=None, t_cut=custom_tcut)
+    fig_path = tmp_path / "open_loop_no_opm.png"
+    _plot_mode1_figure(obs, m1, None, fig_path, pd.Timestamp(custom_tcut))
+    assert fig_path.is_file() and fig_path.stat().st_size > 0
+
+    # Custom opm_report.md inside tmp_path must be read by write_norne_summary_report (not hardcoded outputs/norne)
+    (tmp_path / "opm_report.md").write_text(
+        "Case Timings (s): `{'case0_hist_ref': 123.45, 'opm_blind_bhp_frozen_inj': 11.11, "
+        "'opm_blind_lrat_frozen_inj': 22.22, 'opm_oracle_inj_bhp': 33.33}`\n",
+        encoding="utf-8",
+    )
+    sb2_stub = m1["scoreboard_df"].head(1).copy()
+    sb2_stub["horizon_months"] = 1
+    for col in (
+        "oil_cov_cal_pct", "oil_cov_cal_active_pct", "wc_cov_cal_pct",
+        "oil_winkler_cal", "wc_winkler_cal", "max_oil_p10_cal",
+        "mc_p90_ksm3", "mc_p10_ksm3", "mc_p50_drift_pct", "mc_width_reduction_pct", "mc_actual_in_band",
+    ):
+        sb2_stub[col] = np.nan
+    pw_cmp = m1["per_well_df"].copy()
+    pw_cmp["mode"] = "mode1_open_loop"
+    rep_path = tmp_path / "summary_report.md"
+    write_norne_summary_report(m1, {"scoreboard_df": sb2_stub, "cv_df": sb2_stub}, pw_cmp, rep_path, t_cut=custom_tcut)
+    rep_txt = rep_path.read_text(encoding="utf-8")
+    assert "`123.45s`" in rep_txt and "`11.11–33.33s`" in rep_txt
+    assert "`21` blind months `2005-03-01 .. 2006-11-01`" in rep_txt

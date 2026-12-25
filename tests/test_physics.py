@@ -234,7 +234,8 @@ def test_koval_fractional_flow_bounds_monotonicity_and_recovery():
     assert abs(p1.V_p - true_vp) / true_vp < 0.25
 
 
-def test_physics_strict_zero_leakage_future_perturbation():
+@pytest.mark.parametrize("horizon_days", [30, 90])
+def test_physics_strict_zero_leakage_future_perturbation(horizon_days):
     """Mutating ALL raw production & injection rows strictly > t0 leaves params and features bit-for-bit identical."""
     raw, _ = _make_synthetic_crmp_fixture(seed=7)
     t0 = pd.Timestamp("2015-05-01")
@@ -246,15 +247,15 @@ def test_physics_strict_zero_leakage_future_perturbation():
     prod_1 = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
     crmp_1 = CRMPModel().fit(prod_1, inj_1, fit_cutoff=cutoff_str)
     kov_1 = KovalFractionalFlowModel().fit(prod_1, crmp_1, inj_1, fit_cutoff=cutoff_str)
-    feat_1 = compute_crmp_features(prod_1, inj_1, crmp_1, kov_1, horizon_days=30)
+    feat_1 = compute_crmp_features(prod_1, inj_1, crmp_1, kov_1, horizon_days=horizon_days)
     ds_1 = build_horizon_dataset(
-        prod_1, wi_1, horizon_days=30, feature_set="v3_crm_physics",
+        prod_1, wi_1, horizon_days=horizon_days, feature_set="v3_crm_physics",
         inj_df=inj_1, crmp_model=crmp_1, koval_model=kov_1,
     )
 
     # Missing both fitted models and explicit cutoff must raise ValueError
     with pytest.raises(ValueError, match="physics_fit_cutoff"):
-        build_horizon_dataset(prod_1, wi_1, horizon_days=30, feature_set="v3_crm_physics", inj_df=inj_1)
+        build_horizon_dataset(prod_1, wi_1, horizon_days=horizon_days, feature_set="v3_crm_physics", inj_df=inj_1)
 
     # Perturb ALL production & injection rows strictly after t0
     raw_mut = raw.copy()
@@ -270,9 +271,9 @@ def test_physics_strict_zero_leakage_future_perturbation():
     prod_2 = prepare_producer_daily(raw_mut, excluded_producers=("15/9-F-5",))
     crmp_2 = CRMPModel().fit(prod_2, inj_2, fit_cutoff=cutoff_str)
     kov_2 = KovalFractionalFlowModel().fit(prod_2, crmp_2, inj_2, fit_cutoff=cutoff_str)
-    feat_2 = compute_crmp_features(prod_2, inj_2, crmp_2, kov_2, horizon_days=30)
+    feat_2 = compute_crmp_features(prod_2, inj_2, crmp_2, kov_2, horizon_days=horizon_days)
     ds_2 = build_horizon_dataset(
-        prod_2, wi_2, horizon_days=30, feature_set="v3_crm_physics",
+        prod_2, wi_2, horizon_days=horizon_days, feature_set="v3_crm_physics",
         inj_df=inj_2, crmp_model=crmp_2, koval_model=kov_2,
     )
 
@@ -346,6 +347,7 @@ def test_asymmetric_decoupled_slices_forward_parity_and_wc_physreg(tmp_path):
 
     cfg = ModelConfig(max_epochs=2, batch_size=64, use_amp=False, wc_physics_reg_weight=2.0, wc_physics_drop_tol=0.05)
     device = torch.device("cpu")
+    torch.manual_seed(0)
     m_oil = SingleTargetQuantileGRU(xs_o.shape[2], st_o.shape[1], hidden=16, monotonic_quantiles=True)
     m_oil, _ = train_torch_model(
         m_oil, xs_o[tr_m], st_o[tr_m], Y[tr_m, 0], w_all[tr_m],
@@ -1001,3 +1003,352 @@ def test_generate_summary_report_dynamic_version_and_cv_importance(tmp_path, mon
     assert "pre_cutoff_cv_importance.csv" not in text_no_imp
     assert "cv_ablation_h30.csv" in text_no_imp
     assert "## 3. Pre-Cutoff CV Ablation" in text_no_imp
+
+
+def test_crmp_refine_tau_non_convergence_warns_and_records_status(monkeypatch):
+    """Non-convergence in CRMPModel Stage-2 tau refinement must emit UserWarning and set converged=False."""
+    from scipy.optimize import OptimizeResult
+    import volve.physics as phys_mod
+
+    raw, _ = _make_synthetic_crmp_fixture(seed=71)
+    inj = build_per_injector_daily(raw)
+    prod = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
+
+    orig_ls = phys_mod.least_squares
+
+    def _fake_ls(fun, x0, *args, **kwargs):
+        res = orig_ls(fun, x0, *args, **kwargs)
+        # Stage-2 tau refinement passes max_nfev=150 (Stage-1 uses max_nfev=250)
+        if kwargs.get("max_nfev") == 150:
+            return OptimizeResult(x=res.x, cost=res.cost, success=False, status=0, message="mocked tau refine fail")
+        return res
+
+    monkeypatch.setattr(phys_mod, "least_squares", _fake_ls)
+    with pytest.warns(UserWarning, match="Stage-2 tau refinement least_squares did not converge"):
+        crmp = CRMPModel(refine_tau=True).fit(prod, inj, fit_cutoff="2015-06-01")
+    for prm in crmp.producer_params.values():
+        assert prm.converged is False
+        assert prm.opt_status == 0
+
+
+def test_cli_physics_step_loads_selected_config_and_honors_cli_overrides(tmp_path, monkeypatch):
+    """cli --steps physics must load selected_config.json before fitting and still honor explicit CLI flags."""
+    import json
+    from pathlib import Path
+    import volve.cli as cli_mod
+
+    # 1. Verify tracked outputs/tables/selected_config.json parity with _apply_selected_config
+    repo_root = Path(__file__).resolve().parents[1]
+    sel_real_path = repo_root / "outputs" / "tables" / "selected_config.json"
+    with open(sel_real_path, "r", encoding="utf-8") as fh:
+        sel_real = json.load(fh)
+    cfg_real = PipelineConfig()
+    _apply_selected_config(cfg_real, sel_real)
+    assert cfg_real.features.target_mode == sel_real["target_mode"] == "median_log1p"
+    assert cfg_real.features.wc_target_mode == sel_real["wc_target_mode"] == "anchor_delta"
+    assert cfg_real.features.crmp_refine_tau is True
+    assert cfg_real.features.koval_throughput_mode == "allocated_injection"
+    assert cfg_real.features.koval_k_ridge == pytest.approx(0.0)
+    assert cfg_real.calibration.aci_gamma == pytest.approx(sel_real["aci_gamma"])
+    assert cfg_real.calibration.min_hist == int(sel_real["min_hist"])
+    assert cfg_real.calibration.max_hist == int(sel_real["max_hist"])
+    assert cfg_real.calibration.asymmetric is bool(sel_real["asymmetric"])
+    assert cfg_real.calibration.causal_val_warmup is bool(sel_real["causal_val_warmup"])
+    assert cfg_real.model.h90_wc_target_mode == sel_real["h90_wc_target_mode"] == "koval_residual"
+
+    # 2. Verify cli.main(['--steps', 'physics']) pre-loads selected_config.json and lets CLI flags override
+    raw, _ = _make_synthetic_crmp_fixture(seed=83)
+    out_dir = tmp_path / "outputs"
+    tables_dir = out_dir / "tables"
+    models_dir = tmp_path / "models"
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    with open(tables_dir / "selected_config.json", "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "crmp_refine_tau": True,
+                "koval_throughput_mode": "allocated_injection",
+                "koval_k_ridge": 0.05,
+            },
+            fh,
+        )
+
+    captured: list[tuple[bool, str, float]] = []
+
+    def _spy_export(prod_all, inj_df, cfg, save_model_path=None, sync_dir=None):
+        captured.append(
+            (
+                bool(cfg.features.crmp_refine_tau),
+                str(cfg.features.koval_throughput_mode),
+                float(cfg.features.koval_k_ridge),
+            )
+        )
+        df_dummy = pd.DataFrame([{"producer": "SYN-P1", "tau_days": 30.0}])
+        return None, None, df_dummy, df_dummy
+
+    monkeypatch.setattr(cli_mod, "load_raw_volve", lambda _p: raw)
+    monkeypatch.setattr(cli_mod, "_export_pre_cutoff_physics", _spy_export)
+
+    cli_mod.main(["--steps", "physics", "--output-dir", str(out_dir), "--models-dir", str(models_dir)])
+    assert captured[-1] == (True, "allocated_injection", 0.05)
+
+    cli_mod.main(
+        [
+            "--steps",
+            "physics",
+            "--output-dir",
+            str(out_dir),
+            "--models-dir",
+            str(models_dir),
+            "--no-crmp-refine-tau",
+            "--koval-throughput-mode",
+            "produced_liquid",
+            "--koval-k-ridge",
+            "0.0",
+        ]
+    )
+    assert captured[-1] == (False, "produced_liquid", 0.0)
+
+
+def test_evaluation_zero_oil_empty_df_and_report_git_warning(tmp_path, monkeypatch):
+    """Guard zero-oil denominators, empty-DataFrame means, and git-failure warning in summary report."""
+    import subprocess
+    import warnings
+    from volve.evaluation import (
+        block_bootstrap_ci,
+        build_calibration_scoreboard,
+        build_test_scoreboard,
+        generate_summary_report,
+        summarize_cqr_dataframe,
+    )
+
+    # Zero-oil well must not trigger ZeroDivisionError or inf/nan
+    df_zero = pd.DataFrame(
+        {
+            "well": ["ZERO-W", "ZERO-W"],
+            "regime": ["Continuous", "Continuous"],
+            "target_date": pd.to_datetime(["2015-06-01", "2015-06-02"]),
+            "oil_actual": [0.0, 0.0],
+            "anchor_oil": [0.0, 0.0],
+            "oil_P90_low": [0.0, 0.0],
+            "oil_P50_mid": [0.0, 0.0],
+            "oil_P10_high": [10.0, 10.0],
+            "oil_P90_cal": [0.0, 0.0],
+            "oil_P10_cal": [10.0, 10.0],
+            "wc_actual": [0.5, 0.5],
+            "anchor_wc": [0.5, 0.5],
+            "wc_P90_low": [0.4, 0.4],
+            "wc_P50_mid": [0.5, 0.5],
+            "wc_P10_high": [0.6, 0.6],
+            "wc_P90_cal": [0.4, 0.4],
+            "wc_P10_cal": [0.6, 0.6],
+        }
+    )
+    sb_raw = build_test_scoreboard(df_zero)
+    sb_cal = build_calibration_scoreboard(df_zero)
+    assert np.isfinite(float(sb_raw.loc[sb_raw["Well"] == "ZERO-W", "Oil P50 Ens (%)"].iloc[0]))
+    assert np.isfinite(float(sb_cal.loc[sb_cal["Well"] == "ZERO-W", "Oil P50 (%)"].iloc[0]))
+
+    # Empty DataFrame must not emit RuntimeWarning (Mean of empty slice) or raise ValueError
+    empty_df = df_zero.iloc[0:0].copy()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cqr_sum = summarize_cqr_dataframe(empty_df, "Empty", "Sym")
+        pt, lo, hi = block_bootstrap_ci(empty_df, lambda _d: 0.0, n_boot=10)
+    assert not caught, f"Unexpected warnings on empty DataFrame: {[str(w.message) for w in caught]}"
+    assert cqr_sum["Rows"] == 0 and np.isnan(cqr_sum["Oil Cov (%)"])
+    assert pt == 0.0 and np.isnan(lo) and np.isnan(hi)
+
+    # Git failure in generate_summary_report must emit UserWarning and still write report
+    def _raise_git(*args, **kwargs):
+        raise FileNotFoundError("git not found")
+
+    monkeypatch.setattr(subprocess, "check_output", _raise_git)
+    cfg = PipelineConfig()
+    cfg.paths.root = tmp_path
+    cfg.paths.tables_dir = tmp_path / "outputs" / "tables"
+    cfg.paths.tables_dir.mkdir(parents=True, exist_ok=True)
+    rep_out = tmp_path / "report_nogit.md"
+    with pytest.warns(UserWarning, match="Could not determine git branch"):
+        generate_summary_report(cfg, rep_out)
+    assert rep_out.is_file() and "# Summary Report" in rep_out.read_text(encoding="utf-8")
+
+
+def test_cli_cv_baseline_ignores_stale_selected_config_and_cqr_oof_preserves_overrides(tmp_path, monkeypatch):
+    """cv_baseline starts from clean defaults; cqr_oof preserves CLI physics overrides and receives inj_df."""
+    import json
+    import volve.cli as cli_mod
+
+    raw, _ = _make_synthetic_crmp_fixture(seed=93)
+    out_dir = tmp_path / "outputs"
+    tables_dir = out_dir / "tables"
+    models_dir = tmp_path / "models"
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    with open(tables_dir / "selected_config.json", "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "feature_set": "v3_crm_physics",
+                "target_mode": "median_log1p",
+                "crmp_refine_tau": True,
+                "koval_throughput_mode": "allocated_injection",
+                "koval_k_ridge": 0.05,
+            },
+            fh,
+        )
+
+    monkeypatch.setattr(cli_mod, "load_raw_volve", lambda _p: raw)
+
+    # 1. cv_baseline must NOT pre-apply stale selected_config.json
+    seen_cvb: dict[str, object] = {}
+
+    def _spy_cvb(prod_all, wi_df, cfg):
+        seen_cvb["feature_set"] = cfg.features.feature_set
+        seen_cvb["target_mode"] = cfg.features.target_mode
+        seen_cvb["crmp_refine_tau"] = cfg.features.crmp_refine_tau
+        return {"feature_set": "v1_baseline", "target_mode": "median_log"}
+
+    monkeypatch.setattr(cli_mod, "run_pre_cutoff_cv", _spy_cvb)
+    cli_mod.main(["--steps", "cv_baseline", "--output-dir", str(out_dir), "--models-dir", str(models_dir)])
+    assert seen_cvb == {
+        "feature_set": "v1_baseline",
+        "target_mode": "median_log",
+        "crmp_refine_tau": False,
+    }
+
+    # 2. cqr_oof must receive inj_df and preserve explicit CLI physics overrides for downstream steps
+    with open(tables_dir / "selected_config.json", "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "feature_set": "v1_baseline",
+                "crmp_refine_tau": True,
+                "koval_throughput_mode": "allocated_injection",
+                "koval_k_ridge": 0.05,
+            },
+            fh,
+        )
+    seen_cqr: dict[str, object] = {}
+
+    def _spy_cqr(prod_all, wi_df, cfg, val_oof_5seed_df=None, inj_df=None):
+        seen_cqr["inj_df_passed"] = inj_df is not None
+        seen_cqr["during_cqr"] = (
+            cfg.features.crmp_refine_tau,
+            cfg.features.koval_throughput_mode,
+            cfg.features.koval_k_ridge,
+        )
+        return {}
+
+    def _spy_report(cfg, out_path):
+        seen_cqr["after_cqr"] = (
+            cfg.features.crmp_refine_tau,
+            cfg.features.koval_throughput_mode,
+            cfg.features.koval_k_ridge,
+        )
+        out_path.write_text("# stub\n", encoding="utf-8")
+        return out_path
+
+    monkeypatch.setattr(cli_mod, "run_pre_cutoff_cqr_and_dca_checks", _spy_cqr)
+    monkeypatch.setattr(cli_mod, "generate_summary_report", _spy_report)
+    monkeypatch.setattr(cli_mod, "_load_cached_artifacts", lambda _cfg, _dev: {"val_oof_df": None})
+
+    cli_mod.main(
+        [
+            "--steps", "cqr_oof", "report",
+            "--output-dir", str(out_dir),
+            "--models-dir", str(models_dir),
+            "--no-crmp-refine-tau",
+            "--koval-throughput-mode", "produced_liquid",
+            "--koval-k-ridge", "0.0",
+        ]
+    )
+    assert seen_cqr["inj_df_passed"] is True
+    assert seen_cqr["during_cqr"] == (False, "produced_liquid", 0.0)
+    assert seen_cqr["after_cqr"] == (False, "produced_liquid", 0.0)
+
+
+def test_eval_oof_zero_oil_winkler_empty_constant_crmp_r2_and_zero_on_hrs(tmp_path):
+    """Guard zero-oil _eval_oof_bundle, empty winkler, dynamic report cutoff, constant CRMP R2, and on_hrs==0."""
+    import warnings
+    from volve.evaluation import _eval_oof_bundle, generate_summary_report, winkler_interval_score
+
+    # 1. Zero-oil F-1 C / F-15 D in _eval_oof_bundle must stay finite
+    df_zero = pd.DataFrame(
+        {
+            "well": ["15/9-F-1 C", "15/9-F-15 D"],
+            "regime": ["Cyclic", "Continuous"],
+            "oil_actual": [0.0, 0.0],
+            "anchor_oil": [0.0, 0.0],
+            "oil_P90_low": [0.0, 0.0],
+            "oil_P50_mid": [0.0, 0.0],
+            "oil_P10_high": [5.0, 5.0],
+            "wc_actual": [0.5, 0.5],
+            "anchor_wc": [0.5, 0.5],
+            "wc_P90_low": [0.4, 0.4],
+            "wc_P50_mid": [0.5, 0.5],
+            "wc_P10_high": [0.6, 0.6],
+        }
+    )
+    row_oof = _eval_oof_bundle([df_zero], "Exp", "zero", "", {})
+    assert np.isfinite(row_oof["oil_f1c_pct"]) and np.isfinite(row_oof["oil_f15d_pct"])
+
+    # 2. Empty winkler_interval_score must return NaN without RuntimeWarning
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wk_empty = winkler_interval_score(np.array([]), np.array([]), np.array([]))
+    assert np.isnan(wk_empty) and not caught
+
+    # 3. generate_summary_report must render custom cfg.splits.test_cutoff in CSV headers
+    cfg = PipelineConfig()
+    cfg.splits.test_cutoff = "2014-12-01"
+    cfg.paths.root = tmp_path
+    cfg.paths.tables_dir = tmp_path / "outputs" / "tables"
+    cfg.paths.tables_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"producer": "P1", "tau_days": 30.0}]).to_csv(cfg.paths.tables_dir / "crmp_parameters.csv", index=False)
+    rep_p = tmp_path / "rep_custom_cut.md"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        generate_summary_report(cfg, rep_p)
+    rep_txt = rep_p.read_text(encoding="utf-8")
+    assert "CRMP Connectivity Parameters (< 2014-12-01)" in rep_txt
+    assert "2015-06-01" not in rep_txt
+
+    # 4. Constant liquid rate in CRMPModel.fit must yield NaN R2 (not -1e14 blow-up)
+    dates = pd.date_range("2014-01-01", periods=120, freq="D")
+    prod_const = pd.DataFrame(
+        {
+            "DATEPRD": dates,
+            "NPD_WELL_BORE_NAME": "SYN-CONST",
+            "FLOW_KIND": "production",
+            "ON_STREAM_HRS": 24.0,
+            "AVG_DOWNHOLE_PRESSURE": 0.0,
+            "BORE_OIL_VOL": 500.0,
+            "BORE_WAT_VOL": 100.0,
+            "is_active": 1.0,
+            "oil_24h": 500.0,
+            "wat_24h": 100.0,
+            "water_cut": 100.0 / 600.0,
+        }
+    )
+    inj_zero = pd.DataFrame(
+        {"wi::INJ-1": 0.0, "wi_7d::INJ-1": 0.0, "wi_30d::INJ-1": 0.0, "wi_60d::INJ-1": 0.0},
+        index=dates,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        crmp_c = CRMPModel().fit(prod_const, inj_zero, fit_cutoff="2014-04-01")
+    assert np.isnan(crmp_c.producer_params["SYN-CONST"].r2_liq_train)
+
+    # 5. prepare_producer_daily must not divide by zero when ON_STREAM_HRS == 0.0
+    raw_zero_hr = pd.DataFrame(
+        {
+            "DATEPRD": pd.to_datetime(["2015-01-01", "2015-01-02"]),
+            "NPD_WELL_BORE_NAME": ["W1", "W1"],
+            "FLOW_KIND": ["production", "production"],
+            "ON_STREAM_HRS": [0.0, 24.0],
+            "BORE_OIL_VOL": [0.0, 240.0],
+            "BORE_WAT_VOL": [0.0, 60.0],
+            "AVG_DOWNHOLE_PRESSURE": [200.0, 200.0],
+        }
+    )
+    with np.errstate(divide="raise", invalid="raise"):
+        prep = prepare_producer_daily(raw_zero_hr)
+    assert np.isnan(prep.loc[0, "oil_24h"]) and prep.loc[1, "oil_24h"] == pytest.approx(240.0)

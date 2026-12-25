@@ -12,7 +12,7 @@ $$
 \text{Oil Mean Error (\\%)} = \frac{1}{|W|} \sum_{w \in W} \left( \frac{\sum_{i \in w} |y_i - \hat{y}_i|}{\sum_{i \in w} y_i} \times 100 \right) = \frac{1}{|W|} \sum_{w \in W} \left( \frac{\text{MAE}_w}{\bar{y}_w} \times 100 \right)
 $$
 
-Every well receives equal weight (`1/5` across all 5 wells, `1/4` across the 4 continuous wells). This is not micro row-mean MAPE or sMAPE.
+Every well receives equal weight (`1/5` across all 5 wells, `1/4` across the 4 continuous wells). This is not micro row-mean MAPE or sMAPE. For Volve, the baseline column (`Oil Naive (%)`, labeled **7d median baseline** below) evaluates each well's 7-day trailing active median (`anchor_oil`), matching `src/volve/evaluation.py`, rather than a single-day carry-forward.
 
 **Water Cut Mean Error (pts)** (unweighted macro well-mean MAE in percentage points):
 
@@ -40,9 +40,10 @@ Evaluated in log-space for oil (`log(max(q, 1.0))`) and linear `[0, 1]` space fo
 
 Test split: `>= 2015-06-01` (`1,724` producing well-days, `2,226` calendar well-days), 30-day horizon.
 
-| Metric | Last observed value | Ensemble (50/25/25) | 95% Block-Bootstrap CI |
+| Metric | 7d median baseline (`anchor_oil`) | Ensemble (50/25/25) | 95% Block-Bootstrap CI |
 | :--- | :---: | :---: | :---: |
 | Oil WAPE — all 5 wells (`1,724` producing well-days) | 20.56% | 17.91% (+2.65 pts vs. baseline) | 15.45% – 21.10% |
+| Oil WAPE improvement (7d median baseline − Ensemble, all 5 wells) | — | +2.65 pts | +1.58 – +3.80 pts |
 | Oil WAPE — continuous (4 wells) | 15.66% | 13.15% | 11.74% – 14.54% |
 | Oil WAPE — cyclic (`15/9-F-1 C`) | 40.17% | 36.96% (HistGBR: 33.87%) | — |
 | Water cut MAE — all 5 wells | 3.97 pts | 3.26 pts | 2.85 – 3.73 pts |
@@ -82,7 +83,7 @@ All design choices, physics parameters, scalers, uptime models, and calibration 
 | Joint ensemble (CRMP features) | 23.10 | 4.39 | 63.7 | 59.5 | 1.585 | 0.268 | Rejected |
 | Decoupled ensemble (CRMP + physics reg.) | 23.31 | 4.48 | 69.7 | 61.2 | 1.607 | 0.274 | Rejected |
 | Standalone CRMP + Koval | 24.80 | 4.41 | 0.0 | 2.5 | 3.094 | 0.441 | Baseline |
-| Last observed value | 19.31 | 4.19 | — | — | — | — | Baseline |
+| 7d median baseline | 19.31 | 4.19 | — | — | — | — | Baseline |
 
 ### 90-Day CV Check ([cv_ablation_h90.csv](../outputs/tables/cv_ablation_h90.csv), `N = 1,101`)
 
@@ -92,7 +93,7 @@ All design choices, physics parameters, scalers, uptime models, and calibration 
 | Physics-assisted ensemble (decoupled, Koval residual) | 33.33 | 8.32 | 2.776 | 0.647 | Runner-up |
 | Baseline ensemble (standard features) | 36.62 | 10.89 | 2.940 | 0.831 | Replaced at 90d |
 | Standalone CRMP + Koval | 38.89 | 9.74 | 7.825 | 0.974 | Baseline |
-| Last observed value | 38.53 | 10.85 | — | — | Baseline |
+| 7d median baseline | 38.53 | 10.85 | — | — | Baseline |
 
 ---
 
@@ -102,7 +103,7 @@ All design choices, physics parameters, scalers, uptime models, and calibration 
 
 - **Gauge health audit and `15/9-F-12` fallback ([gauge_health_audit.csv](../outputs/tables/gauge_health_audit.csv)):** `15/9-F-12` lost its downhole pressure gauge after `2010-10-11` (`912 / 2,798` valid active days, `32.6%` uptime), while surface sensors (WHP, WHT, choke) stayed 100% intact. Bounded causal forward-fill plus a missing-gauge flag keeps all `2,798` active days. In CRMP, `J_bhp` is automatically set to `0.0` (`tau = 365 d`, `f_F4 = 0.698`, `f_F5 = 0.180`, liquid fit `R² = -0.062`), yielding `21.04%` standalone CRMP oil error on `15/9-F-12`.
 - **`15/9-F-5` injector-only handling:** `15/9-F-5` ran as a water injector (`3,146` rows) and converted to an oil producer on `2016-04-11` (0 pre-cutoff active producer days). It stays in field and per-injector water injection (`FLOW_KIND == "injection"`, zero-filled after conversion) and is excluded from producer modeling across all horizons and uptime datasets.
-- **Standalone physics signal on `15/9-F-11` and water cut:** With column-scaled CRMP (refined time constants) and allocated-injection Koval throughput, pre-cutoff CRMP + Koval hits `9.91%` oil WAPE on `15/9-F-11` (better than last observed `14.63%`, rolling DCA `14.22%`, and the ensemble `12.17%`). Standalone Koval also beats the last observed value on water cut at both 30 days (`3.58` vs. `3.97 pts`) and 90 days (`6.26` vs. `7.85 pts`).
+- **Standalone physics signal on `15/9-F-11` and water cut:** With column-scaled CRMP (refined time constants) and allocated-injection Koval throughput, pre-cutoff CRMP + Koval hits `9.91%` oil WAPE on `15/9-F-11` (better than the 7d median baseline `14.63%`, rolling DCA `14.22%`, and the ensemble `12.17%`). Standalone Koval also beats the 7d median baseline on water cut at both 30 days (`3.58` vs. `3.97 pts`) and 90 days (`6.26` vs. `7.85 pts`).
 - **Young-well Koval upper-bound saturation ([koval_parameters.csv](../outputs/tables/koval_parameters.csv)):** Under allocated-injection throughput, low pre-cutoff cumulative water pushes `15/9-F-1 C` (`W_max = 0.258 Mm³`), `15/9-F-11` (`0.360 Mm³`), and `15/9-F-15 D` (`0.092 Mm³`) to the heterogeneity upper bound (`K = 25.0`). Mature producers `15/9-F-12` (`K = 1.96`, `W_max = 11.81 Mm³`) and `15/9-F-14` (`K = 3.41`, `W_max = 10.71 Mm³`) are well constrained.
 - **90-day water-cut residual extrapolation:** Pre-cutoff CV promoted the physics-assisted ensemble for 90 days, which lowered oil error to `28.66%` across all 5 wells (`+7.55%` vs. baseline) and `27.22%` on continuous wells (`+6.39%` vs. baseline). However, 90-day water cut ensemble error was `9.27 pts` versus `7.85 pts` baseline because the GRU head extrapolated the Koval residual during late-life shift (`10.66 pts` all 5 wells, `11.96 pts` continuous). The histogram gradient boosting model (`7.10 pts`) and standalone Koval (`6.26 pts`) both beat the baseline. The promoted 90-day configuration was kept unchanged to avoid test-set tuning.
 
@@ -114,7 +115,7 @@ All design choices, physics parameters, scalers, uptime models, and calibration 
 
 ### 30-day per-well accuracy (`1,724` producing well-days)
 
-| Well | Regime | Oil Last Obs (%) | Static Arps (%) | Rolling DCA (%) | CRMP+Koval (%) | HistGBR (%) | GRU (%) | Ensemble (%) | WC Last Obs (pts) | WC Koval (pts) | WC Ensemble (pts) |
+| Well | Regime | Oil 7d Median (%) | Static Arps (%) | Rolling DCA (%) | CRMP+Koval (%) | HistGBR (%) | GRU (%) | Ensemble (%) | WC 7d Median (pts) | WC Koval (pts) | WC Ensemble (pts) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `15/9-F-11` | Continuous | 14.6 | 36.2 | 14.2 | 9.9 | 15.6 | 11.5 | 12.2 | 4.1 | 3.7 | 3.2 |
 | `15/9-F-12` | Continuous | 16.0 | 59.2 | 14.3 | 21.0 | 12.6 | 12.4 | 11.6 | 2.3 | 1.6 | 1.6 |
@@ -157,7 +158,7 @@ The simulation draws 2,000 correlated multi-well paths with AR(1) error persiste
 
 ### Calendar-day oil and uptime breakdown (`2,226` calendar well-days)
 
-| Well | Cal. Days | Actual (`kSm³`) | Last Obs Err (%) | 2-Stage (`kSm³`) | 2-Stage Err (%) | Shut-In Err (`kSm³`) | Rate Err (`kSm³`) | ML Hurdle Err (%) |
+| Well | Cal. Days | Actual (`kSm³`) | 7d Median Err (%) | 2-Stage (`kSm³`) | 2-Stage Err (%) | Shut-In Err (`kSm³`) | Rate Err (`kSm³`) | ML Hurdle Err (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `15/9-F-11` | 475 | 420.7 | +10.5% | 448.4 | +6.6% | +1.9 | +25.7 | -6.9% |
 | `15/9-F-12` | 475 | 146.7 | +12.9% | 153.5 | +4.7% | +5.3 | +1.5 | -18.1% |
@@ -182,7 +183,7 @@ Within-well grouped permutation importance ([permutation_importance.csv](../outp
 
 ### Multi-horizon accuracy (7, 30, and 90 days)
 
-| Horizon | Scope | Oil Last Obs (%) | CRMP+Koval (%) | HistGBR (%) | GRU (%) | Ensemble (%) | vs. Last Obs | WC Last Obs (pts) | Koval WC (pts) | HistGBR WC (pts) | Ensemble WC (pts) |
+| Horizon | Scope | Oil 7d Median (%) | CRMP+Koval (%) | HistGBR (%) | GRU (%) | Ensemble (%) | vs. 7d Median | WC 7d Median (pts) | Koval WC (pts) | HistGBR WC (pts) | Ensemble WC (pts) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 7d | Continuous | 8.6 | 8.3 | 8.2 | 7.9 | 7.5 | +12.4% | 1.5 | 1.4 | 1.5 | 1.3 |
 | 7d | All 5 wells | 15.1 | 16.7 | 13.8 | 14.9 | 13.4 | +11.8% | 3.0 | 3.0 | 2.6 | 2.4 |
@@ -270,4 +271,4 @@ Oil models train strictly on active-to-active monthly transitions (`oil_actual >
 - **Unpredictable shut-ins:** Operational choke changes and interventions dominate calendar-day oil error on intermittent Volve wells (`15/9-F-15 D`: `94.9%` shut-in error share; `15/9-F-1 C`: `44.4%` actual uptime), which is why trailing 60-day average uptime beats tree-based classifiers. In Norne Mode 1, open-loop models cannot see post-cutoff shut-ins (`B-1H` active 2/15 months, `E-2AH` 6/15, `D-4AH` 8/15).
 - **0D physics and deck observability limits:** On Volve, `15/9-F-12` lost its downhole pressure gauge after `2010-10-11` (`J_bhp = 0.0`, liquid fit `R² = -0.062`), young wells hit Koval `K = 25.0`, and `F-1 C`, `F-11`, and `F-12` sit on `tau` bounds. On Norne, zero historical water injection rates in the schedule require extracting achieved injection from the OPM history run (`WWIT`/`WGIT`, with `C-1H` capped at 600 bara on 78/281 pre-cutoff steps); the 10-well CRMP mass balance omits roughly 10 abandoned older producers; the linear gas equivalence factor (`Bg = 0.004 rm³/Sm³`) approximates 3-phase black-oil gas dissolution; and `E-3CH` carries an atmospheric `1.01325 bara` floor in `NORNE_ATW2013.DATA`.
 - **Monte Carlo and calendar-day oil scope:** Both daily and monthly Monte Carlo simulations apply a Gaussian copula to active-rate residuals only (excluding shut-in uncertainty) and estimate persistent bias `gamma` from small block counts (`max_gamma = 0.25`; pooled `0.216` on Volve; 3-month blocks on Norne). Pre-cutoff validation out-of-fold predictions used for CQR warmup carry mild early-stopping optimism. Calendar-day oil uses an extended forward-fill fallback on shut-ins longer than 10 days, and Norne Mode 2 handles young-well cold starts (`E-2AH`, `E-3CH`) without a separate monthly uptime model.
-- **90-day water-cut residual extrapolation:** The physics-assisted ensemble improves 90-day oil error (`28.66%` all 5 wells, `27.22%` continuous), but the GRU head extrapolates the Koval residual under late-life shift (`10.66 pts` vs. Koval `6.26`, HistGBR `7.10`, and last observed `7.85`). Bounded residual heads can be tested via pre-cutoff CV in future work.
+- **90-day water-cut residual extrapolation:** The physics-assisted ensemble improves 90-day oil error (`28.66%` all 5 wells, `27.22%` continuous), but the GRU head extrapolates the Koval residual under late-life shift (`10.66 pts` vs. Koval `6.26`, HistGBR `7.10`, and 7d median baseline `7.85`). Bounded residual heads can be tested via pre-cutoff CV in future work.

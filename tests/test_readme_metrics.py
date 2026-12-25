@@ -9,10 +9,15 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 README_PATH = REPO_ROOT / "README.md"
+RESULTS_PATH = REPO_ROOT / "docs/RESULTS.md"
 
 
 def _load_readme() -> str:
     return README_PATH.read_text(encoding="utf-8")
+
+
+def _load_results() -> str:
+    return RESULTS_PATH.read_text(encoding="utf-8")
 
 
 def test_readme_volve_headline_metrics_match_csvs() -> None:
@@ -20,10 +25,14 @@ def test_readme_volve_headline_metrics_match_csvs() -> None:
 
     sb5 = pd.read_csv(REPO_ROOT / "outputs/tables/test_scoreboard.csv").set_index("Well")
     sb6 = pd.read_csv(REPO_ROOT / "outputs/tables/calibration_scoreboard.csv").set_index("Well")
+    boot = pd.read_csv(REPO_ROOT / "outputs/tables/bootstrap_cis.csv").set_index("Metric")
     cum = pd.read_csv(REPO_ROOT / "outputs/tables/cumulative_active_oil.csv").set_index("Well")
     mc = pd.read_csv(REPO_ROOT / "outputs/tables/portfolio_mc.csv").set_index("Well")
     bk = pd.read_csv(REPO_ROOT / "outputs/tables/calendar_oil_summary.csv").set_index("Well")
     hor = pd.read_csv(REPO_ROOT / "outputs/tables/horizon_benchmark.csv")
+
+    boot_diff = boot.loc["Oil Naive - P50 Margin (% pts)"]
+    results_doc = _load_results()
 
     h7 = hor[(hor["Horizon (days)"] == 7) & (hor["Scope"] == "All 5 wells")].iloc[0]
     h90 = hor[(hor["Horizon (days)"] == 90) & (hor["Scope"] == "All 5 wells")].iloc[0]
@@ -58,11 +67,16 @@ def test_readme_volve_headline_metrics_match_csvs() -> None:
         f"{h90['WC Naive (pts)']:.1f}",
         f"{h90['WC Koval (pts)']:.1f}",
         f"{h90['WC Blend (pts)']:.1f}",
-        # 30-day CQR+ACI coverages (calibrated & raw)
+        # 30-day CQR+ACI coverages (calibrated & raw) and oil/WC width tradeoff
         f"{sb6.loc['MEAN (All 5 wells)', 'Oil Cov CQR (%)']:.1f}%",
         f"{sb6.loc['MEAN (All 5 wells)', 'WC Cov CQR (%)']:.1f}%",
         f"{sb6.loc['MEAN (All 5 wells)', 'Oil Cov Raw (%)']:.1f}%",
         f"{sb6.loc['MEAN (All 5 wells)', 'WC Cov Raw (%)']:.1f}%",
+        f"{sb6.loc['MEAN (All 5 wells)', 'Oil Width Raw (Sm3/d)']:.1f}",
+        f"{sb6.loc['MEAN (All 5 wells)', 'Oil Width CQR (Sm3/d)']:.1f}",
+        # Paired bootstrap improvement CI bounds
+        f"{boot_diff['CI_95_Low']:.2f}",
+        f"{boot_diff['CI_95_High']:.2f}",
         # Active-day cumulative + MC P90-P10 bounds + width reduction
         f"{cum_tot['P50 (kSm3)']:.1f} kSm³",
         f"{cum_tot['Actual (kSm3)']:.1f} kSm³",
@@ -79,6 +93,14 @@ def test_readme_volve_headline_metrics_match_csvs() -> None:
     missing = [tok for tok in expected_tokens if tok not in readme]
     assert not missing, f"Volve README metrics drifted from CSVs: {missing}"
 
+    results_expected = [
+        f"{boot_diff['Estimate']:+.2f} pts",
+        f"{boot_diff['CI_95_Low']:+.2f}",
+        f"{boot_diff['CI_95_High']:+.2f}",
+    ]
+    results_missing = [tok for tok in results_expected if tok not in results_doc]
+    assert not results_missing, f"Volve RESULTS.md bootstrap CI drifted from CSVs: {results_missing}"
+
 
 def test_readme_norne_headline_metrics_match_csvs() -> None:
     readme = _load_readme()
@@ -91,20 +113,26 @@ def test_readme_norne_headline_metrics_match_csvs() -> None:
     expected_tokens = [
         # Mode 1 observed field oil
         f"{n1.loc['opm_blind_bhp_frozen_inj', 'field_cum_oil_obs_ksm3']:,.1f} kSm³",
-        # Mode 1 OPM Flow vs CRMP+Koval
+        # Mode 1 OPM Flow vs CRMP+Koval (including all-10 water cut)
         f"{n1.loc['opm_blind_bhp_frozen_inj', 'oil_wape_continuous_pct']:.1f}%",
         f"{n1.loc['opm_blind_bhp_frozen_inj', 'wc_mae_continuous_pts']:.1f}",
+        f"{n1.loc['opm_blind_bhp_frozen_inj', 'wc_mean_error_pts']:.1f}",
         f"{n1.loc['opm_blind_bhp_frozen_inj', 'field_cum_oil_err_pct']:+.1f}%",
         f"{n1.loc['opm_oracle_inj_bhp', 'field_cum_oil_err_pct']:+.1f}%",
         f"{n1.loc['crmp_koval_open_loop_frozen_inj', 'oil_wape_continuous_pct']:.1f}%",
         f"{n1.loc['crmp_koval_open_loop_frozen_inj', 'wc_mae_continuous_pts']:.1f}",
+        f"{n1.loc['crmp_koval_open_loop_frozen_inj', 'wc_mean_error_pts']:.1f}",
         f"{n1.loc['crmp_koval_open_loop_frozen_inj', 'field_cum_oil_err_pct']:+.1f}%",
         f"{n1.loc['crmp_koval_open_loop_frozen_inj', 'total_runtime_sec']:.2f} s",
-        # Mode 2 1-month and 3-month continuous oil WAPE
+        # Mode 2 1-month and 3-month continuous oil WAPE and key expanded rows
         f"{n2_1.loc['rolling_dca', 'oil_wape_continuous_pct']:.1f}%",
         f"{n2_3.loc['rolling_dca', 'oil_wape_continuous_pct']:.1f}%",
+        f"{n2_3.loc['Q-HistGBR', 'oil_wape_continuous_pct']:.1f}%",
+        f"{n2_3.loc['Q-GRU', 'oil_wape_continuous_pct']:.1f}%",
+        f"{n2_3.loc['Q-GRU', 'wc_mae_continuous_pts']:.1f}",
         f"{n2_1.loc['Blend (50/25/25)', 'oil_wape_continuous_pct']:.1f}%",
         f"{n2_3.loc['Blend (50/25/25)', 'oil_wape_continuous_pct']:.1f}%",
+        f"{n2_3.loc['Blend (50/25/25)', 'wc_mean_error_pts']:.1f}",
         f"{n2_1.loc['rolling_naive', 'oil_wape_continuous_pct']:.1f}%",
         f"{n2_3.loc['rolling_naive', 'oil_wape_continuous_pct']:.1f}%",
     ]

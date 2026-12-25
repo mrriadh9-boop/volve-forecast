@@ -13,6 +13,7 @@ Two explicitly separated modes share the exact monthly volume-weighted cohort
 
 from __future__ import annotations
 
+import argparse
 import ast
 import datetime as dt
 import re
@@ -34,7 +35,6 @@ from volve.calibration import (
     MC_LOG_CLIP_LO,
     _cap_mc_log_scales,
     _clipped_split_lognormal_log_shift,
-    _enforce_raw_monotonicity,
     _extract_log_scales,
     _project_psd_corr,
     _project_psd_cov,
@@ -66,7 +66,7 @@ from volve.physics import (
 # Locked Norne Benchmark Constants
 # ---------------------------------------------------------------------------
 
-NORNE_TCUT: str = NORNE_DEFAULT_TCUT
+NORNE_TCUT: str = NORNE_DEFAULT_TCUT.isoformat()
 NORNE_SCORED_WELLS: Tuple[str, ...] = (
     "B-1H",
     "B-2H",
@@ -151,8 +151,13 @@ def _load_opm_runtime_sec(opm_dir: Optional[Path | str]) -> Dict[str, Tuple[floa
                     if cn in parsed:
                         r_sec = float(parsed[cn])
                         timings[cn] = (h_sec, r_sec, h_sec + r_sec)
-    except (OSError, ValueError, SyntaxError, TypeError):
-        pass
+    except (OSError, ValueError, SyntaxError, TypeError) as exc:
+        warnings.warn(
+            f"Failed to parse OPM runtime timings from {report_path} ({type(exc).__name__}: {exc}); "
+            "falling back to default OPM_RUNTIME_SEC.",
+            UserWarning,
+            stacklevel=2,
+        )
     return timings
 
 # Pre-cutoff 3-fold expanding CV windows (strictly < 2005-09-01; 6 months each)
@@ -630,7 +635,10 @@ class MonthlyCRMPKovalModel:
                 tau = ti["tau"]
                 t_idx = np.arange(len(q_sub), dtype=np.float64)
                 dec = np.exp(-t_idx / tau)
-                inj_term = sum(f_proj[j] * _crm_exp_filter(I_sub[:, j], tau) for j in range(n_inj))
+                inj_term = sum(
+                    (f_proj[j] * _crm_exp_filter(I_sub[:, j], tau) for j in range(n_inj)),
+                    np.zeros(len(q_sub), dtype=np.float64),
+                )
                 y_fit = q_sub[act_sub]
                 d_fit = dec[act_sub]
                 denom_d = float(np.dot(d_fit, d_fit))
@@ -1514,7 +1522,7 @@ def fit_predict_norne_ml_split(
     gru_fit_s, gru_inf_s = 0.0, 0.0
     for s in seeds:
         seed_everything(s)
-        mo = SingleTargetQuantileGRU(
+        mo: torch.nn.Module = SingleTargetQuantileGRU(
             n_seq_f, n_stat_f, hidden=32, num_layers=1, n_q=3,
             gru_dropout=0.0, head_dropout=0.15, monotonic_quantiles=True,
         )
@@ -1529,7 +1537,7 @@ def fit_predict_norne_ml_split(
         gru_inf_s += ms_o / 1000.0
         gru_o_preds.append(p_o)
 
-        mw = SingleTargetQuantileGRU(
+        mw: torch.nn.Module = SingleTargetQuantileGRU(
             n_seq_f, n_stat_f, hidden=32, num_layers=1, n_q=3,
             gru_dropout=0.0, head_dropout=0.15, monotonic_quantiles=False,
         )
@@ -1856,7 +1864,9 @@ def simulate_monthly_correlated_cumulative_oil(
     pooled_phi = float(np.mean(valid_p)) if valid_p else 0.40
     phi_vec = np.array(
         [
-            pooled_phi if raw_phis[i] is None else float(np.clip((n_pairs[i] / (n_pairs[i] + 8.0)) * raw_phis[i] + (8.0 / (n_pairs[i] + 8.0)) * pooled_phi, 0.0, 0.90))
+            pooled_phi
+            if (p_raw := raw_phis[i]) is None
+            else float(np.clip((n_pairs[i] / (n_pairs[i] + 8.0)) * p_raw + (8.0 / (n_pairs[i] + 8.0)) * pooled_phi, 0.0, 0.90))
             for i in range(n_w)
         ],
         dtype=np.float64,
@@ -2390,7 +2400,8 @@ def _plot_mode1_figure(
 
     # (c) D-1CH Water Cut Recovery (OPM vs CRMP+Koval, optional Mode 2 Blend H=1m)
     ax = axes[1, 0]
-    d1_obs = obs.loc[(obs["well"] == "D-1CH") & (obs["month_start"] >= "2005-03-01")].sort_values("month_start")
+    d1_start = t_cut_ts - pd.DateOffset(months=6)
+    d1_obs = obs.loc[(obs["well"] == "D-1CH") & (obs["month_start"] >= d1_start)].sort_values("month_start")
     ax.plot(d1_obs["month_start"], d1_obs["wc_obs"] * 100.0, color="black", lw=2.3, label="Observed D-1CH")
     d1_cf = panels1["crmp_koval_open_loop_frozen_inj"].loc[lambda d: d["well"] == "D-1CH"].sort_values("month_start")
     if not pw1.empty:
@@ -2423,20 +2434,23 @@ def _plot_mode1_figure(
 
     # (d) Continuous 6-well Oil WAPE breakdown
     ax = axes[1, 1]
-    case_cols = ["opm_blind_bhp_frozen_inj", "crmp_koval_open_loop_frozen_inj", "arps_dca_open_loop"]
+    case_specs = [
+        ("opm_blind_bhp_frozen_inj", "OPM Flow (frozen inj)", "#e74c3c"),
+        ("crmp_koval_open_loop_frozen_inj", "CRMP + Koval (frozen inj)", "#16a085"),
+        ("arps_dca_open_loop", "Arps DCA", "#2980b9"),
+    ]
+    case_cols = [c for c, _, _ in case_specs]
     cont_pw = pw1.loc[(pw1["well"].isin(NORNE_CONTINUOUS_WELLS)) & (pw1["case_name"].isin(case_cols))]
     if not cont_pw.empty:
-        piv = (
-            cont_pw.pivot(index="well", columns="case_name", values="oil_wape_pct")
-            .reindex(list(NORNE_CONTINUOUS_WELLS))[case_cols]
+        piv_raw = cont_pw.pivot(index="well", columns="case_name", values="oil_wape_pct").reindex(
+            list(NORNE_CONTINUOUS_WELLS)
         )
-        piv.rename(
-            columns={
-                "opm_blind_bhp_frozen_inj": "OPM Flow (frozen inj)",
-                "crmp_koval_open_loop_frozen_inj": "CRMP + Koval (frozen inj)",
-                "arps_dca_open_loop": "Arps DCA",
-            }
-        ).plot(kind="bar", ax=ax, color=["#e74c3c", "#16a085", "#2980b9"])
+        avail_specs = [(c, lbl, col) for c, lbl, col in case_specs if c in piv_raw.columns]
+        if avail_specs:
+            piv = piv_raw[[c for c, _, _ in avail_specs]]
+            piv.rename(columns={c: lbl for c, lbl, _ in avail_specs}).plot(
+                kind="bar", ax=ax, color=[col for _, _, col in avail_specs]
+            )
     ax.set_title("(d) Continuous 6-Well Open-Loop Oil WAPE (%)", fontweight="bold", fontsize=10.5)
     ax.set_xlabel("")
     ax.set_ylabel("Oil WAPE (%)")
@@ -2715,13 +2729,22 @@ def write_norne_summary_report(
             )
         audit_lines.append("```text\n" + pd.DataFrame(audit_rows).to_string(index=False) + "\n```")
 
-    opm_t = _load_opm_runtime_sec("outputs/norne")
+    opm_t = _load_opm_runtime_sec(out_path.parent)
     h_t = opm_t["wconhist_oracle"][0]
     r_lo = min(opm_t[c][1] for c in ("opm_blind_bhp_frozen_inj", "opm_blind_lrat_frozen_inj", "opm_oracle_inj_bhp"))
     r_hi = max(opm_t[c][1] for c in ("opm_blind_bhp_frozen_inj", "opm_blind_lrat_frozen_inj", "opm_oracle_inj_bhp"))
+    pred_panels = mode1_res.get("pred_panels") or {}
+    sample_panel = next(iter(pred_panels.values()), None)
+    if sample_panel is not None and not sample_panel.empty and "month_start" in sample_panel.columns:
+        bm = sorted(pd.to_datetime(sample_panel["month_start"], format="mixed").unique())
+        n_blind_m = len(bm)
+        bm_range = f"{pd.Timestamp(bm[0]).strftime('%Y-%m-%d')} .. {pd.Timestamp(bm[-1]).strftime('%Y-%m-%d')}"
+    else:
+        n_blind_m = 15
+        bm_range = f"{t_cut} .. 2006-11-01"
     lines = [
         "# Norne Head-to-Head Benchmark Summary",
-        f"- **Branch:** `main` | **T_cut:** `{t_cut}` (`15` blind months `2005-09-01 .. 2006-11-01`)",
+        f"- **Branch:** `main` | **T_cut:** `{t_cut}` (`{n_blind_m}` blind months `{bm_range}`)",
         f"- **Cohort Parity:** `10` scored wells (`6` continuous, `4` intermittent); `4` excluded (`{list(NORNE_EXCLUDED_WELLS)}`)",
         f"- **Exact Ground-Truth Conservation:** `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3` **verified across EVERY row** of Mode 1 & Mode 2 (`tol = 0.001 kSm3`).",
         "- **Zero-Leakage Note:** Analytical & ML models consume ONLY observed producer/injector monthly data (never OPM-simulated rates, WC, or WBHP). `wconhist_oracle` is WC-only and excluded from Oil rankings.",
@@ -2789,8 +2812,58 @@ def run_norne_benchmark(
     return {"mode1": mode1_res, "mode2": mode2_res, "per_well_cmp": per_well_cmp}
 
 
-if __name__ == "__main__":
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parse CLI arguments for the Norne Mode 1 + Mode 2 benchmark runner."""
+    parser = argparse.ArgumentParser(
+        description="Run the Norne head-to-head benchmark (Mode 1 open-loop + Mode 2 rolling monthly)."
+    )
+    parser.add_argument(
+        "--norne-dir",
+        default="outputs/norne",
+        help="Directory containing Norne observed/OPM CSVs and destination for outputs (default: outputs/norne).",
+    )
+    parser.add_argument(
+        "--raw-summary-csv",
+        default=None,
+        help="Optional path to raw norne_history_summary.csv for rebuilding monthly injector totals.",
+    )
+    parser.add_argument(
+        "--t-cut",
+        default=NORNE_TCUT,
+        help=f"Blind forecast cutoff date YYYY-MM-DD (default: {NORNE_TCUT}).",
+    )
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        default=[42, 43, 44],
+        help="Random seeds for Mode 2 GRU/TCN ensembles (default: 42 43 44).",
+    )
+    parser.add_argument(
+        "--max-epochs",
+        type=int,
+        default=60,
+        help="Maximum training epochs for Mode 2 neural models (default: 60).",
+    )
+    return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    """CLI entrypoint for `python -m volve.norne_benchmark`."""
+    args = parse_args(argv)
     t_start = time.perf_counter()
-    res = run_norne_benchmark()
+    run_norne_benchmark(
+        norne_dir=args.norne_dir,
+        raw_summary_csv=args.raw_summary_csv,
+        t_cut=args.t_cut,
+        seeds=tuple(args.seeds),
+        max_epochs=int(args.max_epochs),
+    )
+    report_path = Path(args.norne_dir) / "summary_report.md"
     print(f"\n[DONE] Norne benchmark completed in {time.perf_counter() - t_start:.1f}s")
-    print(Path("outputs/norne/summary_report.md").read_text(encoding="utf-8"))
+    if report_path.is_file():
+        print(report_path.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    main()

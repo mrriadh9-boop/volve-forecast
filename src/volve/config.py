@@ -131,11 +131,11 @@ class ModelConfig:
 @dataclass
 class CalibrationConfig:
     alpha: float = 0.20
-    min_hist: int = 25
-    max_hist: int = 90
+    min_hist: int = 15
+    max_hist: int = 60
     use_aci: bool = True
-    aci_gamma: float = 0.02
-    causal_val_warmup: bool = False
+    aci_gamma: float = 0.01
+    causal_val_warmup: bool = True
     asymmetric: bool = False
     mc_n_sims: int = 2000
     mc_seed: int = 42
@@ -400,25 +400,25 @@ def get_feature_groups(
     static_names: List[str],
     n_wells_oh: int,
     tab_names: Optional[List[str]] = None,
-) -> Dict[str, Dict[str, object]]:
+) -> Dict[str, Dict[str, Any]]:
     """Build feature-group index mapping dynamically from feature names."""
-    groups: Dict[str, Dict[str, object]] = {
+    groups: Dict[str, Dict[str, Any]] = {
         name: {"seq": [], "stat": [], "tab": [], "label": label}
         for name, label in _GROUP_DISPLAY_LABELS.items()
     }
     for idx, fname in enumerate(seq_names):
         gname = _GROUP_MAP_SEQ.get(fname)
         if gname is not None:
-            groups[gname]["seq"].append(idx)  # type: ignore[union-attr]
+            groups[gname]["seq"].append(idx)
     for idx, fname in enumerate(static_names):
         gname = _GROUP_MAP_STATIC.get(fname)
         if gname is not None:
-            groups[gname]["stat"].append(n_wells_oh + idx)  # type: ignore[union-attr]
+            groups[gname]["stat"].append(n_wells_oh + idx)
     if tab_names is not None:
         for fname in tab_names:
             gname = _GROUP_MAP_TAB.get(fname)
             if gname is not None:
-                groups[gname]["tab"].append(fname)  # type: ignore[union-attr]
+                groups[gname]["tab"].append(fname)
     return {k: v for k, v in groups.items() if v["seq"] or v["stat"] or v["tab"]}
 
 

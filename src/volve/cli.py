@@ -8,7 +8,7 @@ import pickle
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -73,7 +73,6 @@ from volve.models import (
     count_parameters,
     load_torch_checkpoint,
     predict_torch_model,
-    save_torch_checkpoint,
     train_torch_model,
 )
 from volve.physics import (
@@ -333,7 +332,7 @@ def _train_production(
     resume: bool = False,
     sync_dir: Optional[Path] = None,
     uptime_ml_mode: str = "hurdle_cls_cond",
-    uptime_naive_mode: str = "naive_trailing_30d",
+    uptime_naive_mode: str = "naive_trailing_60d",
     inj_df: Optional[pd.DataFrame] = None,
     crmp_model_train: Optional[CRMPModel] = None,
     koval_model_train: Optional[KovalFractionalFlowModel] = None,
@@ -864,7 +863,6 @@ def main(argv: Optional[List[str]] = None) -> None:
     cfg = PipelineConfig()
     cfg.model.use_amp = bool(args.amp)
     cfg.model.device = str(args.device)
-    _apply_cli_physics_overrides(cfg, args)
     if args.data_path:
         cfg.paths.raw_excel = Path(args.data_path)
 
@@ -898,6 +896,17 @@ def main(argv: Optional[List[str]] = None) -> None:
     cfg.paths.ensure_dirs()
 
     requested = list(ALL_STEPS) if "all" in args.steps else args.steps
+    # Pre-load saved pre-cutoff selection before running `physics` (or downstream steps)
+    # so `volve --steps physics` honors promoted physics settings while still allowing
+    # explicit CLI flags (`--crmp-refine-tau`, `--koval-throughput-mode`, `--koval-k-ridge`)
+    # to override `selected_config.json`. Skip pre-loading for `cv_baseline` so baseline
+    # CV always starts from clean PipelineConfig defaults.
+    if not ("cv_baseline" in requested and not args.skip_train):
+        preloaded_sel = _load_saved_selection(cfg)
+        if preloaded_sel is not None:
+            _apply_selected_config(cfg, preloaded_sel)
+    _apply_cli_physics_overrides(cfg, args)
+
     device = resolve_device(cfg.model.device)
     t_total = time.perf_counter()
 
@@ -1050,7 +1059,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     if "train" in requested and not args.skip_train:
         assert dataset is not None
         up_ml_mode = str(saved_sel.get("uptime_ml_model", "hurdle_cls_cond")) if saved_sel else "hurdle_cls_cond"
-        up_nai_mode = str(saved_sel.get("uptime_naive_model", "naive_trailing_30d")) if saved_sel else "naive_trailing_30d"
+        up_nai_mode = str(saved_sel.get("uptime_naive_model", "naive_trailing_60d")) if saved_sel else "naive_trailing_60d"
         artifacts = _train_production(
             dataset, prod_all, field_wi_df, cfg, device,
             resume=args.resume, sync_dir=sync_dir,
@@ -1060,13 +1069,21 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if "cqr_oof" in requested:
         val_oof_ref = artifacts["val_oof_df"] if artifacts is not None else None
-        run_pre_cutoff_cqr_and_dca_checks(prod_all, field_wi_df, cfg, val_oof_5seed_df=val_oof_ref)
+        run_pre_cutoff_cqr_and_dca_checks(
+            prod_all,
+            field_wi_df,
+            cfg,
+            val_oof_5seed_df=val_oof_ref,
+            inj_df=inj_df,
+        )
         saved_sel = _load_saved_selection(cfg)
         if saved_sel is not None:
             _apply_selected_config(cfg, saved_sel)
+        _apply_cli_physics_overrides(cfg, args)
 
     pred_df: Optional[pd.DataFrame] = None
     if "eval" in requested and artifacts is not None:
+        assert dataset is not None and te_mask is not None
         scaler: PreCutoffScaler = artifacts["scaler"]
         decoupled = bool(artifacts.get("decoupled_targets", cfg.model.decoupled_targets))
         pruning = str(artifacts.get("pruning_preset", cfg.model.pruning_preset))
@@ -1581,6 +1598,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         )
 
     if "importance" in requested and artifacts is not None:
+        assert dataset is not None and te_mask is not None
         blend_weights = (
             cfg.model.blend_gru_weight,
             cfg.model.blend_tcn_weight,
@@ -1656,6 +1674,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         if artifacts is not None:
             well_regime_ref = artifacts["scaler"].well_regime
         else:
+            assert dataset is not None and tr_mask is not None and tr_gbr_mask is not None
             sc_tmp = PreCutoffScaler().fit(
                 dataset,
                 fit_mask=tr_mask,

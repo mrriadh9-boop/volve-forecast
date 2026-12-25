@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -15,6 +17,7 @@ from volve.calibration import (
     simulate_correlated_cumulative_oil,
     validate_portfolio_mc_calibration,
 )
+from volve.config import CalibrationConfig
 
 
 def _make_synthetic_preds(start: str, n_days: int, well: str = "15/9-F-11", seed: int = 0) -> pd.DataFrame:
@@ -76,6 +79,21 @@ def test_cqr_aci_strictly_causal_no_future_peek(asymmetric, use_warmup):
             cal_orig.loc[check_mask, col].to_numpy(),
             cal_mut.loc[check_mask, col].to_numpy(),
         )
+
+
+def test_cqr_defaults_match_calibration_config():
+    """Ensure apply_causal_cqr_aci defaults stay aligned with CalibrationConfig and selected_config.json."""
+    sig = inspect.signature(apply_causal_cqr_aci)
+    cfg = CalibrationConfig()
+    for name in ("alpha", "min_hist", "max_hist", "use_aci", "aci_gamma", "asymmetric"):
+        assert sig.parameters[name].default == getattr(cfg, name), (
+            f"Default mismatch for {name}: fn={sig.parameters[name].default!r} vs cfg={getattr(cfg, name)!r}"
+        )
+    assert cfg.min_hist == 15
+    assert cfg.max_hist == 60
+    assert cfg.aci_gamma == 0.01
+    assert cfg.asymmetric is False
+    assert cfg.causal_val_warmup is True
 
 
 def test_cqr_warmup_rejects_overlapping_dates():

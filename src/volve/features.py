@@ -451,12 +451,12 @@ def build_horizon_dataset(
         is_active = ((on_hrs >= min_on_stream_hrs) & (g["BORE_OIL_VOL"] > 0)).astype(float)
 
         oil_raw = pd.Series(
-            np.where(is_active == 1.0, (g["BORE_OIL_VOL"] / on_hrs) * 24.0, np.nan),
+            np.where(is_active == 1.0, (g["BORE_OIL_VOL"] / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
             index=idx,
         )
         wat_pos = g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
         wat_raw = pd.Series(
-            np.where(is_active == 1.0, (wat_pos / on_hrs) * 24.0, np.nan),
+            np.where(is_active == 1.0, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
             index=idx,
         )
         wc_raw = wat_raw / (oil_raw + wat_raw)
@@ -1333,7 +1333,12 @@ class PreCutoffScaler:
         self,
         dataset: HorizonDataset,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, pd.Series]:
-        if self.seq_mean is None or self.seq_std is None:
+        if (
+            self.seq_mean is None
+            or self.seq_std is None
+            or self.static_mean is None
+            or self.static_std is None
+        ):
             raise RuntimeError("PreCutoffScaler must be fitted before transform().")
 
         X_seq = dataset.X_seq_raw.copy()

@@ -482,7 +482,7 @@ def parse_norne_schedule_dates_and_wells(
                     )
                     if not is_file:
                         state["missing_includes"].append(raw_inc)
-                    elif should_expand:
+                    elif should_expand and resolved is not None:
                         _parse_file(resolved, depth=depth + 1)
                 continue
 
@@ -2021,7 +2021,7 @@ def extract_native_step_panel(
     src_days = (src_dates - src_dates[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
 
     use_target = target_dates is not None and len(target_dates) >= 2
-    if use_target:
+    if target_dates is not None and len(target_dates) >= 2:
         out_dates = pd.DatetimeIndex(sorted({pd.Timestamp(d) for d in target_dates}))
         out_days = (out_dates - src_dates[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
     else:
@@ -2059,6 +2059,10 @@ def extract_native_step_panel(
                 dv_o[1:] = np.diff(c_o_sim)
                 dv_w[1:] = np.diff(c_w_sim)
 
+        woprh: Optional[np.ndarray] = None
+        wwprh: Optional[np.ndarray] = None
+        dv_oh: Optional[np.ndarray] = None
+        dv_wh: Optional[np.ndarray] = None
         if include_history:
             c_o_obs, _ = _cumulative_from_vector_or_trapezoid(src_days, df, f"WOPTH:{well}", f"WOPRH:{well}")
             c_w_obs, _ = _cumulative_from_vector_or_trapezoid(src_days, df, f"WWPTH:{well}", f"WWPRH:{well}")
@@ -2079,8 +2083,6 @@ def extract_native_step_panel(
                 if len(out_dates) > 1:
                     dv_oh[1:] = np.diff(c_o_obs)
                     dv_wh[1:] = np.diff(c_w_obs)
-        else:
-            woprh = wwprh = dv_oh = dv_wh = None
 
         for idx in range(len(out_dates)):
             liq_s = wopr[idx] + wwpr[idx]
@@ -2560,9 +2562,19 @@ def recompute_norne_opm_outputs(
     cont_wells = sorted(w for w, r in regime_map.items() if r == "continuous")
     inter_wells = sorted(w for w, r in regime_map.items() if r == "intermittent")
 
+    blind_months_opm = sorted(
+        pd.to_datetime(obs_monthly.loc[obs_monthly["month_start"] >= t_cut_ts, "month_start"], format="mixed").unique()
+    )
+    n_opm_months = len(blind_months_opm)
+    opm_month_range = (
+        f"{pd.Timestamp(blind_months_opm[0]).strftime('%Y-%m-%d')} .. {pd.Timestamp(blind_months_opm[-1]).strftime('%Y-%m-%d')}"
+        if blind_months_opm
+        else f"{t_cut_d}"
+    )
+
     report_lines = [
         "# Norne OPM Flow Blind-Restart Report",
-        f"- **Branch:** `main` | **T_cut:** `{t_cut_d}` (`15` complete months `2005-09-01 .. 2006-11-01`; `{len(target_dates) - 1}` shared schedule dates)",
+        f"- **Branch:** `main` | **T_cut:** `{t_cut_d}` (`{n_opm_months}` complete months `{opm_month_range}`; `{len(target_dates) - 1}` shared schedule dates)",
         f"- **Scored Producers ({len(eval_wells)}):** `{eval_wells}`",
         f"  - Continuous (`>=12/15` active mo, `{len(cont_wells)}`): `{cont_wells}`",
         f"  - Intermittent / Abandoned (`<12/15` active mo, `{len(inter_wells)}`): `{inter_wells}`",
