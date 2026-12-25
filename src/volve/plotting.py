@@ -51,30 +51,46 @@ def plot_field_history_and_gauges(
     tc_dt = pd.Timestamp(test_cutoff)
     pdg_fail_dt = pd.Timestamp("2010-10-11")
 
+    shared_handles: List[Any] = []
+    shared_labels: List[str] = []
+
     for ax, w in zip(axes, order):
         g = act[act["NPD_WELL_BORE_NAME"] == w].sort_values("DATEPRD")
         d, v_oil = break_gaps(g["DATEPRD"], g["oil_24h"].values)
-        ax.plot(d, v_oil, color="#1f4e79", linewidth=1.1, label="24h-eq Oil Rate")
-        ax.axvline(vs_dt, color="#d97706", linestyle="--", linewidth=1.2, label="Val Start (2015-03)" if w == order[0] else None)
-        ax.axvline(tc_dt, color="#b91c1c", linestyle="-", linewidth=1.5, label="Blind Test Cutoff (2015-06)" if w == order[0] else None)
+        (h_oil,) = ax.plot(d, v_oil, color="#1f4e79", linewidth=1.1, label="Active oil rate")
+        h_vs = ax.axvline(vs_dt, color="#d97706", linestyle="--", linewidth=1.2, label="Validation start (Mar 2015)")
+        h_tc = ax.axvline(tc_dt, color="#b91c1c", linestyle="-", linewidth=1.5, label="Test cutoff (Jun 2015)")
+        if w == order[0]:
+            shared_handles.extend([h_oil, h_vs, h_tc])
+            shared_labels.extend(["Active oil rate", "Validation start (Mar 2015)", "Test cutoff (Jun 2015)"])
         if w == "15/9-F-12":
-            ax.axvline(pdg_fail_dt, color="#6b21a8", linestyle=":", linewidth=1.6, label="F-12 PDG Failure (2010-10)")
+            h_pdg = ax.axvline(pdg_fail_dt, color="#6b21a8", linestyle=":", linewidth=1.6, label="F-12 gauge failure (Oct 2010)")
+            shared_handles.append(h_pdg)
+            shared_labels.append("F-12 gauge failure (Oct 2010)")
             ax.annotate(
-                "PDG failed (2010-10-11)\n→ surface fallback + pdg_miss",
+                "Downhole pressure gauge failed (Oct 2010)",
                 xy=(pdg_fail_dt, float(np.nanmax(g["oil_24h"])) * 0.72),
                 xytext=(pdg_fail_dt + pd.Timedelta(days=120), float(np.nanmax(g["oil_24h"])) * 0.78),
-                fontsize=8,
+                fontsize=8.2,
                 color="#581c87",
                 arrowprops=dict(arrowstyle="->", color="#6b21a8", lw=1.0),
             )
         ax.set_ylabel("Oil\n(Sm³/24h)", fontsize=9)
-        ax.set_title(f"{w} — Active Oil Rate History ({len(g)} active days)", loc="left", fontsize=10, fontweight="bold")
+        ax.set_title(f"{w} ({len(g)} active days)", loc="left", fontsize=10, fontweight="bold")
         ax.grid(alpha=0.25)
-        ax.legend(loc="upper right", fontsize=8)
 
     axes[-1].set_xlabel("Date")
-    fig.suptitle("Equinor Volve Field — 5 Producers (15/9-F-5 Excluded from Modeling)", fontsize=12, fontweight="bold", y=1.005)
-    plt.tight_layout()
+    fig.suptitle("Volve field — producing well history", fontsize=12, fontweight="bold", y=1.015)
+    fig.legend(
+        shared_handles,
+        shared_labels,
+        loc="upper center",
+        ncol=4,
+        bbox_to_anchor=(0.5, 0.988),
+        frameon=True,
+        fontsize=8.8,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
@@ -145,7 +161,7 @@ def plot_step6_calibrated(
     """Plot causal CQR+ACI calibrated P90/P50/P10 bands vs. raw coverage."""
     plt = _get_plt(show)
     order = cal_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
-    fig, axes = plt.subplots(len(order), 2, figsize=(15, 3.6 * len(order)))
+    fig, axes = plt.subplots(len(order), 2, figsize=(15, 3.35 * len(order)))
     if len(order) == 1:
         axes = np.array([axes])
 
@@ -164,11 +180,11 @@ def plot_step6_calibrated(
             o_hi,
             color="#dc2626",
             alpha=0.18,
-            label=f"CQR+ACI ({r['Oil Cov CQR (%)']:.0f}% vs {r['Oil Cov Raw (%)']:.0f}% raw)",
+            label=f"80% interval ({r['Oil Cov CQR (%)']:.0f}% vs {r['Oil Cov Raw (%)']:.0f}% raw)",
         )
-        axes[i, 0].plot(d, o_act, color="black", linewidth=1.35, label="Actual oil")
-        axes[i, 0].plot(d, o_mid, color="#dc2626", linewidth=1.3, label=f"P50 ({r['Oil P50 (%)']:.1f}%)")
-        axes[i, 0].set_title(f"{w} ({r['Regime']}) — Calibrated 30d Oil Band (Target 80%)")
+        axes[i, 0].plot(d, o_act, color="black", linewidth=1.35, label="Actual")
+        axes[i, 0].plot(d, o_mid, color="#dc2626", linewidth=1.3, label=f"P50 ({r['Oil P50 (%)']:.1f}% WAPE)")
+        axes[i, 0].set_title(f"{w} ({r['Regime']})", loc="left", fontsize=10, fontweight="bold")
         axes[i, 0].set_ylabel("Oil (Sm³/24h)")
         axes[i, 0].grid(alpha=0.2)
         axes[i, 0].tick_params(axis="x", labelsize=8)
@@ -185,18 +201,121 @@ def plot_step6_calibrated(
             w_hi,
             color="#0d9488",
             alpha=0.18,
-            label=f"CQR+ACI ({r['WC Cov CQR (%)']:.0f}% vs {r['WC Cov Raw (%)']:.0f}% raw)",
+            label=f"80% interval ({r['WC Cov CQR (%)']:.0f}% vs {r['WC Cov Raw (%)']:.0f}% raw)",
         )
-        axes[i, 1].plot(d, w_act, color="black", linewidth=1.35, label="Actual WC")
+        axes[i, 1].plot(d, w_act, color="black", linewidth=1.35, label="Actual")
         axes[i, 1].plot(d, w_mid, color="#0d9488", linewidth=1.3, label="P50")
-        axes[i, 1].set_title(f"{w} — Calibrated 30d Water Cut Band (Target 80%)")
+        axes[i, 1].set_title(f"{w}", loc="left", fontsize=10, fontweight="bold")
         axes[i, 1].set_ylabel("Water Cut (%)")
         axes[i, 1].set_ylim(-2, 102)
         axes[i, 1].grid(alpha=0.2)
         axes[i, 1].tick_params(axis="x", labelsize=8)
         axes[i, 1].legend(loc="best", fontsize=8)
 
-    plt.tight_layout()
+    fig.text(
+        0.28,
+        0.992,
+        "30-Day Oil Rate — Calibrated 80% Prediction Interval",
+        ha="center",
+        va="top",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+    fig.text(
+        0.75,
+        0.992,
+        "30-Day Water Cut — Calibrated 80% Prediction Interval",
+        ha="center",
+        va="top",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.975])
+    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_step6_highlight(
+    cal_df: pd.DataFrame,
+    scoreboard_df: pd.DataFrame,
+    out_path: Path,
+    wells: Tuple[str, ...] = ("15/9-F-12", "15/9-F-1 C"),
+    show: bool = False,
+) -> None:
+    """Compact 2-well highlight (continuous + cyclic) for README presentation."""
+    plt = _get_plt(show)
+    fig, axes = plt.subplots(len(wells), 2, figsize=(13.5, 3.4 * len(wells)))
+    if len(wells) == 1:
+        axes = np.array([axes])
+
+    for i, w in enumerate(wells):
+        te = cal_df[cal_df["well"] == w].sort_values("target_date")
+        r = scoreboard_df[scoreboard_df["Well"] == w].iloc[0]
+
+        d, o_act = break_gaps(te["target_date"], te["oil_actual"].values)
+        _, o_lo = break_gaps(te["target_date"], te["oil_P90_cal"].values)
+        _, o_mid = break_gaps(te["target_date"], te["oil_P50_mid"].values)
+        _, o_hi = break_gaps(te["target_date"], te["oil_P10_cal"].values)
+
+        axes[i, 0].fill_between(
+            d,
+            o_lo,
+            o_hi,
+            color="#dc2626",
+            alpha=0.18,
+            label=f"80% interval ({r['Oil Cov CQR (%)']:.0f}% vs {r['Oil Cov Raw (%)']:.0f}% raw)",
+        )
+        axes[i, 0].plot(d, o_act, color="black", linewidth=1.35, label="Actual")
+        axes[i, 0].plot(d, o_mid, color="#dc2626", linewidth=1.3, label=f"P50 ({r['Oil P50 (%)']:.1f}% WAPE)")
+        axes[i, 0].set_title(f"{w} ({r['Regime']})", loc="left", fontsize=10, fontweight="bold")
+        axes[i, 0].set_ylabel("Oil (Sm³/24h)")
+        axes[i, 0].grid(alpha=0.2)
+        axes[i, 0].tick_params(axis="x", labelsize=8)
+        axes[i, 0].legend(loc="best", fontsize=8)
+
+        _, w_act = break_gaps(te["target_date"], te["wc_actual"].values * 100.0)
+        _, w_lo = break_gaps(te["target_date"], te["wc_P90_cal"].values * 100.0)
+        _, w_mid = break_gaps(te["target_date"], te["wc_P50_mid"].values * 100.0)
+        _, w_hi = break_gaps(te["target_date"], te["wc_P10_cal"].values * 100.0)
+
+        axes[i, 1].fill_between(
+            d,
+            w_lo,
+            w_hi,
+            color="#0d9488",
+            alpha=0.18,
+            label=f"80% interval ({r['WC Cov CQR (%)']:.0f}% vs {r['WC Cov Raw (%)']:.0f}% raw)",
+        )
+        axes[i, 1].plot(d, w_act, color="black", linewidth=1.35, label="Actual")
+        axes[i, 1].plot(d, w_mid, color="#0d9488", linewidth=1.3, label="P50")
+        axes[i, 1].set_title(f"{w}", loc="left", fontsize=10, fontweight="bold")
+        axes[i, 1].set_ylabel("Water Cut (%)")
+        axes[i, 1].set_ylim(-2, 102)
+        axes[i, 1].grid(alpha=0.2)
+        axes[i, 1].tick_params(axis="x", labelsize=8)
+        axes[i, 1].legend(loc="best", fontsize=8)
+
+    fig.text(
+        0.28,
+        0.992,
+        "30-Day Oil Rate (80% Prediction Interval)",
+        ha="center",
+        va="top",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+    fig.text(
+        0.75,
+        0.992,
+        "30-Day Water Cut (80% Prediction Interval)",
+        ha="center",
+        va="top",
+        fontsize=11.5,
+        fontweight="bold",
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.945])
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
@@ -255,55 +374,49 @@ def plot_step7b_horizons(
     out_path: Path,
     show: bool = False,
 ) -> None:
-    """Plot 7d / 30d / 90d forecast skill decay across models and regimes."""
+    """Plot 7d / 30d / 90d forecast skill decay for all 5 wells."""
     plt = _get_plt(show)
     h_all = hor_df[hor_df["Scope"] == "All 5 wells"].sort_values("Horizon (days)")
-    h_con = hor_df[hor_df["Scope"] == "Continuous"].sort_values("Horizon (days)")
     horizons = sorted(h_all["Horizon (days)"].unique().tolist())
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.7))
-    axes[0].plot(h_all["Horizon (days)"], h_all["Oil Naive (%)"], "o:", color="gray", linewidth=1.8, label="Naive (All 5)")
-    axes[0].plot(h_all["Horizon (days)"], h_all["Oil Q-HistGBR (%)"], "s-.", color="#7e22ce", linewidth=1.6, label="Q-HistGBR (All 5)")
-    axes[0].plot(h_all["Horizon (days)"], h_all["Oil Q-GRU (%)"], "o-", color="#dc2626", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
-    if "Oil Blend (%)" in h_all.columns:
-        axes[0].plot(h_all["Horizon (days)"], h_all["Oil Blend (%)"], "^-", color="#0f766e", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
-    if "Oil CRMP+Koval (%)" in h_all.columns:
-        axes[0].plot(h_all["Horizon (days)"], h_all["Oil CRMP+Koval (%)"], "v--", color="#d97706", linewidth=1.8, label="CRMP+Koval Physics (All 5)")
-    axes[0].plot(h_con["Horizon (days)"], h_con["Oil Q-GRU (%)"], "D--", color="#ea580c", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
-    axes[0].set_xticks(horizons)
-    if "Feature_Set" in h_all.columns:
-        x_labels = []
-        for h_val, fs_val in zip(h_all["Horizon (days)"], h_all["Feature_Set"]):
-            fs_s = str(fs_val)
-            if fs_s == "v3_crm_physics":
-                x_labels.append(f"{int(h_val)}\n(v3_crm)")
-            elif int(h_val) >= 90 and fs_s != str(h_all["Feature_Set"].iloc[0]):
-                x_labels.append(f"{int(h_val)}\n({fs_s})")
-            else:
-                x_labels.append(f"{int(h_val)}")
-        axes[0].set_xticklabels(x_labels)
-    axes[0].set_xlabel("Forecast Horizon (Days Ahead)")
-    axes[0].set_ylabel("Mean Well Oil Error (%)")
-    axes[0].set_title("Oil Forecast Skill Decay Across Horizons")
-    axes[0].grid(alpha=0.3)
-    axes[0].legend(loc="best", fontsize=8.5)
+    x_labels = []
+    for h_val, fs_val in zip(h_all["Horizon (days)"], h_all["Feature_Set"]) if "Feature_Set" in h_all.columns else [(h, "") for h in horizons]:
+        fs_s = str(fs_val)
+        if fs_s == "v3_crm_physics":
+            x_labels.append(f"{int(h_val)}d\n(+physics)")
+        elif int(h_val) >= 90 and "Feature_Set" in h_all.columns and fs_s != str(h_all["Feature_Set"].iloc[0]):
+            x_labels.append(f"{int(h_val)}d\n(+physics)")
+        else:
+            x_labels.append(f"{int(h_val)}d")
 
-    axes[1].plot(h_all["Horizon (days)"], h_all["WC Naive (pts)"], "o:", color="gray", linewidth=1.8, label="Naive (All 5)")
-    axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-HistGBR (pts)"], "s-.", color="#7e22ce", linewidth=1.6, label="Q-HistGBR (All 5)")
-    axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-GRU (%)"] if "WC Q-GRU (%)" in h_all.columns else h_all["WC Q-GRU (pts)"], "o-", color="#0d9488", linewidth=2.2, label="Q-GRU 3-Seed (All 5)")
-    if "WC Blend (pts)" in h_all.columns:
-        axes[1].plot(h_all["Horizon (days)"], h_all["WC Blend (pts)"], "^-", color="#1d4ed8", linewidth=2.0, label="GRU+TCN+GBR Blend (All 5)")
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.7))
+    axes[0].plot(h_all["Horizon (days)"], h_all["Oil Naive (%)"], "o:", color="gray", linewidth=1.9, label="Last observed")
+    if "Oil CRMP+Koval (%)" in h_all.columns:
+        axes[0].plot(h_all["Horizon (days)"], h_all["Oil CRMP+Koval (%)"], "v--", color="#d97706", linewidth=1.9, label="Physics (CRMP+Koval)")
+    axes[0].plot(h_all["Horizon (days)"], h_all["Oil Q-HistGBR (%)"], "s-.", color="#7e22ce", linewidth=1.8, label="HistGBR")
+    if "Oil Blend (%)" in h_all.columns:
+        axes[0].plot(h_all["Horizon (days)"], h_all["Oil Blend (%)"], "^-", color="#0f766e", linewidth=2.2, label="Final ensemble")
+    axes[0].set_xticks(horizons)
+    axes[0].set_xticklabels(x_labels)
+    axes[0].set_xlabel("Forecast horizon (days ahead)")
+    axes[0].set_ylabel("Mean well oil error (%)")
+    axes[0].set_title("Oil error across horizons (all 5 wells)", fontsize=11, fontweight="bold")
+    axes[0].grid(alpha=0.3)
+    axes[0].legend(loc="best", fontsize=8.8)
+
+    axes[1].plot(h_all["Horizon (days)"], h_all["WC Naive (pts)"], "o:", color="gray", linewidth=1.9, label="Last observed")
     if "WC Koval (pts)" in h_all.columns:
-        axes[1].plot(h_all["Horizon (days)"], h_all["WC Koval (pts)"], "v--", color="#d97706", linewidth=1.8, label="Koval Physics (All 5)")
-    axes[1].plot(h_con["Horizon (days)"], h_con["WC Q-GRU (pts)"], "D--", color="#0284c7", linewidth=2.0, label="Q-GRU 3-Seed (Continuous)")
+        axes[1].plot(h_all["Horizon (days)"], h_all["WC Koval (pts)"], "v--", color="#d97706", linewidth=1.9, label="Physics (CRMP+Koval)")
+    axes[1].plot(h_all["Horizon (days)"], h_all["WC Q-HistGBR (pts)"], "s-.", color="#7e22ce", linewidth=1.8, label="HistGBR")
+    if "WC Blend (pts)" in h_all.columns:
+        axes[1].plot(h_all["Horizon (days)"], h_all["WC Blend (pts)"], "^-", color="#1d4ed8", linewidth=2.2, label="Final ensemble")
     axes[1].set_xticks(horizons)
-    if "Feature_Set" in h_all.columns:
-        axes[1].set_xticklabels(x_labels)
-    axes[1].set_xlabel("Forecast Horizon (Days Ahead)")
-    axes[1].set_ylabel("Mean Water Cut Error (pts)")
-    axes[1].set_title("Water Cut Skill Decay Across Horizons")
+    axes[1].set_xticklabels(x_labels)
+    axes[1].set_xlabel("Forecast horizon (days ahead)")
+    axes[1].set_ylabel("Mean water cut error (pts)")
+    axes[1].set_title("Water cut error across horizons (all 5 wells)", fontsize=11, fontweight="bold")
     axes[1].grid(alpha=0.3)
-    axes[1].legend(loc="best", fontsize=8.5)
+    axes[1].legend(loc="best", fontsize=8.8)
 
     plt.tight_layout()
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
@@ -349,7 +462,7 @@ def plot_step6_portfolio_cumulative_mc(
     )
     ax_top.plot(dates, sim_bundle["cum_naive_p10"], color="#6b7280", linestyle="--", linewidth=1.3)
     ax_top.set_title(
-        f"Portfolio Cumulative Active-Day Oil — Correlated Simulation ({sim_bundle['method']}) vs. Naive Daily Sum",
+        "Portfolio Cumulative Active-Day Oil — Correlated Monte Carlo vs. Daily Sum",
         fontsize=12,
         fontweight="bold",
     )
@@ -361,17 +474,23 @@ def plot_step6_portfolio_cumulative_mc(
     ax_hist = fig.add_subplot(gs[1, 0])
     draws = sim_bundle["final_portfolio_draws"]
     ax_hist.hist(draws, bins=38, color="#3b82f6", alpha=0.55, edgecolor="#1e3a8a", linewidth=0.4)
-    ax_hist.axvline(sim_bundle["p90_mc_total_ksm3"], color="#1d4ed8", linestyle="--", linewidth=1.6, label=f"P90_mc = {sim_bundle['p90_mc_total_ksm3']:.1f}")
-    ax_hist.axvline(sim_bundle["p50_mc_total_ksm3"], color="#1e40af", linestyle="-", linewidth=1.8, label=f"P50_mc = {sim_bundle['p50_mc_total_ksm3']:.1f}")
-    ax_hist.axvline(sim_bundle["p10_mc_total_ksm3"], color="#1d4ed8", linestyle="--", linewidth=1.6, label=f"P10_mc = {sim_bundle['p10_mc_total_ksm3']:.1f}")
-    ax_hist.axvline(sim_bundle["actual_total_ksm3"], color="black", linestyle="-", linewidth=2.2, label=f"Actual = {sim_bundle['actual_total_ksm3']:.1f}")
-    ax_hist.axvline(sim_bundle["naive_p90_total_ksm3"], color="#6b7280", linestyle=":", linewidth=1.4, label="Naive Sum P90/P10")
+    ax_hist.axvline(
+        sim_bundle["p90_mc_total_ksm3"],
+        color="#1d4ed8",
+        linestyle="--",
+        linewidth=1.6,
+        label=f"MC P90–P10 ({sim_bundle['p90_mc_total_ksm3']:.1f}–{sim_bundle['p10_mc_total_ksm3']:.1f})",
+    )
+    ax_hist.axvline(sim_bundle["p10_mc_total_ksm3"], color="#1d4ed8", linestyle="--", linewidth=1.6)
+    ax_hist.axvline(sim_bundle["p50_mc_total_ksm3"], color="#1e40af", linestyle="-", linewidth=1.8, label=f"MC P50 ({sim_bundle['p50_mc_total_ksm3']:.1f})")
+    ax_hist.axvline(sim_bundle["actual_total_ksm3"], color="black", linestyle="-", linewidth=2.2, label=f"Actual ({sim_bundle['actual_total_ksm3']:.1f})")
+    ax_hist.axvline(sim_bundle["naive_p90_total_ksm3"], color="#6b7280", linestyle=":", linewidth=1.4, label="Daily sum P90–P10")
     ax_hist.axvline(sim_bundle["naive_p10_total_ksm3"], color="#6b7280", linestyle=":", linewidth=1.4)
     ax_hist.set_title("Final Portfolio Cumulative Distribution (kSm³)", fontsize=10.5, fontweight="bold")
     ax_hist.set_xlabel("Total Active-Day Oil (kSm³)")
     ax_hist.set_ylabel("Simulated Paths")
     ax_hist.grid(alpha=0.25)
-    ax_hist.legend(loc="best", fontsize=7.8)
+    ax_hist.legend(loc="best", fontsize=8.0)
 
     # Bottom-right panel: pre-cutoff OOF residual correlation heatmap
     ax_hm = fig.add_subplot(gs[1, 1])
@@ -397,41 +516,8 @@ def plot_step6_portfolio_cumulative_mc(
                 txt = f"{corr[i, j]:+.2f}"
                 color = "black" if abs(corr[i, j]) < 0.6 else "white"
             ax_hm.text(j, i, txt, ha="center", va="center", fontsize=7.6, color=color, fontweight="bold" if i == j else "normal")
-    fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Cross-Well Residual Corr")
-    title_extra = f", pooled γ={cm.pooled_gamma:.2f}" if sim_bundle["method"] == "gaussian_ar1_bias" else ""
-    ax_hm.set_title(
-        f"Pre-Cutoff OOF Residual Corr & AR(1) φ{title_extra}\n({cm.oof_min_date} .. {cm.oof_max_date}, N={cm.n_oof_rows})",
-        fontsize=9.8,
-        fontweight="bold",
-    )
-
-    lines: List[str] = []
-    if oof_val_df is not None and len(oof_val_df) > 0:
-        sub = oof_val_df[oof_val_df["Method"] == sim_bundle["method"]]
-        if len(sub) > 0:
-            lines.append("OOF Rolling 80% Cov (Pre-Cutoff):")
-            for _, row in sub.sort_values("Window (days)").iterrows():
-                lines.append(
-                    f"  {int(row['Window (days)'])}d (n={int(row['N Windows'])}): "
-                    f"MC {row['MC Cov 80 (%)']:.0f}% vs Naive {row['Naive Cov 80 (%)']:.0f}%"
-                )
-    if blind_val_df is not None and len(blind_val_df) > 0:
-        sub_b = blind_val_df[blind_val_df["Method"] == sim_bundle["method"]]
-        if len(sub_b) > 0:
-            lines.append("Blind-Test Rolling 80% Cov:")
-            for _, row in sub_b.sort_values("Window (days)").iterrows():
-                lines.append(
-                    f"  {int(row['Window (days)'])}d (n={int(row['N Windows'])}): "
-                    f"MC {row['MC Cov 80 (%)']:.0f}% vs Naive {row['Naive Cov 80 (%)']:.0f}%"
-                )
-    if lines:
-        fig.text(
-            0.52,
-            0.005,
-            "\n".join(lines),
-            fontsize=8.0,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1"),
-        )
+    fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Residual correlation")
+    ax_hm.set_title("Cross-well residual correlation (pre-cutoff)", fontsize=10.5, fontweight="bold")
 
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:
@@ -444,26 +530,19 @@ def plot_step6c_booked_calendar_oil(
     out_path: Path,
     show: bool = False,
 ) -> None:
-    """2-panel Step 6C diagnostic: booked calendar-day oil comparison + shut-in vs. rate error decomposition."""
+    """2-panel diagnostic: calendar-day oil comparison + shut-in vs. rate error breakdown."""
     plt = _get_plt(show)
     well_df = booked_df[
         ~booked_df["Well"].astype(str).str.startswith(("FIELD TOTAL", "MEAN |Well Err|"))
     ].copy().reset_index(drop=True)
     tot_rows = booked_df[booked_df["Well"].astype(str).str.startswith("FIELD TOTAL")]
-    macro_rows = booked_df[booked_df["Well"].astype(str).str.startswith("MEAN |Well Err|")]
 
     sel_mode = (
         str(booked_df["Selected_Stage1_Mode"].iloc[0])
         if ("Selected_Stage1_Mode" in booked_df.columns and len(booked_df) > 0)
         else "CV-Selected"
     )
-    macro_txt = ""
-    if len(macro_rows) > 0:
-        mr = macro_rows.iloc[0]
-        macro_txt = (
-            f" | MEAN |Well Err|: CV-Sel {float(mr['CV-Selected Err (%)']):.2f}% "
-            f"vs Naive {float(mr['Naive Err (%)']):.2f}% vs ML {float(mr['ML Hurdle Err (%)']):.2f}%"
-        )
+    two_stage_label = "2-stage (60-day uptime)" if sel_mode == "naive_trailing_60d" else f"2-stage ({sel_mode})"
 
     labels = [str(w).replace("15/9-", "") for w in well_df["Well"]]
     if len(tot_rows) > 0:
@@ -479,14 +558,14 @@ def plot_step6c_booked_calendar_oil(
     x = np.arange(len(well_df))
     w_bar = 0.20
     ax0 = axes[0]
-    ax0.bar(x - 1.5 * w_bar, well_df["Actual Booked (kSm3)"], width=w_bar, color="#0f172a", label="Actual Booked")
-    ax0.bar(x - 0.5 * w_bar, well_df["Naive Booked (kSm3)"], width=w_bar, color="#94a3b8", label="Naive")
-    ax0.bar(x + 0.5 * w_bar, well_df["CV-Selected 2-Stage (kSm3)"], width=w_bar, color="#0f766e", label=f"CV-Sel ({sel_mode})")
-    ax0.bar(x + 1.5 * w_bar, well_df["ML Hurdle Challenger (kSm3)"], width=w_bar, color="#d97706", alpha=0.88, label="ML Hurdle")
+    ax0.bar(x - 1.5 * w_bar, well_df["Actual Booked (kSm3)"], width=w_bar, color="#0f172a", label="Actual")
+    ax0.bar(x - 0.5 * w_bar, well_df["Naive Booked (kSm3)"], width=w_bar, color="#94a3b8", label="Last observed")
+    ax0.bar(x + 0.5 * w_bar, well_df["CV-Selected 2-Stage (kSm3)"], width=w_bar, color="#0f766e", label=two_stage_label)
+    ax0.bar(x + 1.5 * w_bar, well_df["ML Hurdle Challenger (kSm3)"], width=w_bar, color="#d97706", alpha=0.88, label="ML hurdle")
     ax0.set_xticks(x)
     ax0.set_xticklabels(labels, fontsize=9.5)
-    ax0.set_ylabel("Booked Calendar Oil (kSm³)")
-    ax0.set_title("Booked Calendar-Day Oil by Producer", fontsize=11, fontweight="bold")
+    ax0.set_ylabel("Calendar-day oil (kSm³)")
+    ax0.set_title("Calendar-day oil by producer", fontsize=11, fontweight="bold")
     ax0.grid(axis="y", alpha=0.25)
     ax0.legend(loc="best", fontsize=8.3)
 
@@ -498,25 +577,31 @@ def plot_step6c_booked_calendar_oil(
     rt_vals = decomp_df["Rate Err (kSm3)"].to_numpy(dtype=np.float64)
     sh_shares = decomp_df["Shut-In Err Share (%)"].to_numpy(dtype=np.float64)
 
-    ax1.barh(y - h_bar / 2.0, sh_vals, height=h_bar, color="#2563eb", alpha=0.88, label="Shut-In / Uptime Err")
-    ax1.barh(y + h_bar / 2.0, rt_vals, height=h_bar, color="#dc2626", alpha=0.85, label="Active-Day Rate Err")
+    ax1.barh(y - h_bar / 2.0, sh_vals, height=h_bar, color="#2563eb", alpha=0.88, label="Shut-in / uptime error")
+    ax1.barh(y + h_bar / 2.0, rt_vals, height=h_bar, color="#dc2626", alpha=0.85, label="Active-day rate error")
     ax1.axvline(0.0, color="black", linewidth=0.9)
-    max_abs = max(float(np.max(np.abs(np.concatenate([sh_vals, rt_vals])))) if len(decomp_df) > 0 else 10.0, 5.0)
-    ax1.set_xlim(-max_abs * 1.45, max_abs * 1.45)
+    all_vals = np.concatenate([sh_vals, rt_vals]) if len(decomp_df) > 0 else np.array([0.0])
+    min_v, max_v = float(np.min(all_vals)), float(np.max(all_vals))
+    if min_v >= -8.0 and max_v <= 45.0:
+        lo, hi = -10.0, 55.0
+    else:
+        lo, hi = min(-10.0, min_v * 1.25), max(55.0, max_v * 1.38)
+    ax1.set_xlim(lo, hi)
+    offset_x = 1.2 if hi <= 60.0 else hi * 0.025
     for yi, sv, rv, share in zip(y, sh_vals, rt_vals, sh_shares):
-        pos_x = max(sv, rv, 0.0) + max_abs * 0.04
-        ax1.text(pos_x, yi, f"SI={share:.0f}%", va="center", ha="left", fontsize=7.8, color="#334155")
+        pos_x = max(sv, rv, 0.0) + offset_x
+        ax1.text(pos_x, yi, f"{share:.0f}% shut-in", va="center", ha="left", fontsize=8.0, color="#334155")
     ax1.set_yticks(y)
     ax1.set_yticklabels(d_labels, fontsize=9.2)
     ax1.invert_yaxis()
-    ax1.set_xlabel("Booked Oil Error (kSm³, Forecast − Actual)")
-    ax1.set_title("Exact Error Decomposition: Shut-In vs. Rate", fontsize=11, fontweight="bold")
+    ax1.set_xlabel("Calendar-day oil error (kSm³, forecast − actual)")
+    ax1.set_title("Error breakdown: shut-in vs. rate", fontsize=11, fontweight="bold")
     ax1.grid(axis="x", alpha=0.25)
     ax1.legend(loc="best", fontsize=8.3)
 
     fig.suptitle(
-        f"Step 6C — 2-Stage Calendar-Day Booked Oil (Stage-1: {sel_mode}){macro_txt}",
-        fontsize=11.5,
+        "Calendar-day oil and error breakdown",
+        fontsize=12,
         fontweight="bold",
         y=1.01,
     )
@@ -557,38 +642,37 @@ def plot_crmp_connectivity(
             v = mat[i, j]
             color = "white" if v >= 0.55 else "#0f172a"
             ax_hm.text(j, i, f"{v:.3f}", ha="center", va="center", fontsize=9.5, color=color, fontweight="bold")
-    fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Allocation Factor f_ij")
-    ax_hm.set_title("Injector -> Producer Allocation (f_ij)", fontsize=11, fontweight="bold")
+    fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Allocation factor")
+    ax_hm.set_title("Injector-to-producer allocation", fontsize=11, fontweight="bold")
 
     ax_tau = axes[1]
     y_pos = np.arange(len(producers))
     taus = params_df["tau_days"].to_numpy(dtype=np.float64)
     j_vals = params_df["J_bhp"].to_numpy(dtype=np.float64) if "J_bhp" in params_df.columns else np.zeros(len(producers))
-    r2_vals = params_df["r2_liq_train"].to_numpy(dtype=np.float64) if "r2_liq_train" in params_df.columns else np.zeros(len(producers))
     colors = ["#0284c7" if j > 0 else "#64748b" for j in j_vals]
     bars = ax_tau.barh(y_pos, taus, color=colors, alpha=0.88, edgecolor="#0f172a", linewidth=0.5)
     ax_tau.set_yticks(y_pos)
     ax_tau.set_yticklabels([p.replace("15/9-", "") for p in producers], fontsize=9.5)
     ax_tau.invert_yaxis()
     max_tau = max(float(np.max(taus)) if len(taus) > 0 else 100.0, 50.0)
-    ax_tau.set_xlim(0.0, max_tau * 1.48)
-    for bar, tau_v, j_v, r2_v in zip(bars, taus, j_vals, r2_vals):
-        j_txt = f"J={j_v:.1f}" if j_v > 0 else "PDG fallback (J=0)"
+    ax_tau.set_xlim(0.0, max_tau * 1.65)
+    for bar, tau_v, j_v in zip(bars, taus, j_vals):
+        lbl = f"{tau_v:.0f} d" if j_v > 0 else f"{tau_v:.0f} d (no downhole gauge)"
         ax_tau.text(
-            float(bar.get_width()) + max_tau * 0.02,
+            float(bar.get_width()) + max_tau * 0.025,
             bar.get_y() + bar.get_height() / 2.0,
-            f"{tau_v:.0f}d | {j_txt} | R²={r2_v:+.2f}",
+            lbl,
             va="center",
-            fontsize=8.3,
+            fontsize=8.6,
             color="#0f172a",
         )
-    ax_tau.set_xlabel("Drainage Time Constant tau_j (days)")
-    ax_tau.set_title("Reservoir Time Constants, BHP Gain & Liquid Fit R²", fontsize=11, fontweight="bold")
+    ax_tau.set_xlabel("Drainage time constant (days)")
+    ax_tau.set_title("Drainage time constant", fontsize=11, fontweight="bold")
     ax_tau.grid(axis="x", alpha=0.25)
 
     fig.suptitle(
-        f"Equinor Volve — Pre-Cutoff CRMP Connectivity Diagnostics (< {fit_cutoff})",
-        fontsize=12.5,
+        f"Volve field — pre-cutoff CRMP connectivity (< {fit_cutoff})",
+        fontsize=12,
         fontweight="bold",
         y=1.01,
     )

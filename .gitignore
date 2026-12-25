@@ -85,3 +85,9 @@ scripts/zero_trust_wave*.py
 volve_repo_snapshot.zip
 
 ANTIGRAVITY_TOOLS.md
+
+# Internal workflow ledgers, handoff exports & review snapshots
+docs/PROJECT_STATE.md
+evaluation_package/
+outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md
+outputs/phase3b_norne/PHASE3B_NORNE_OPM_REPORT.md

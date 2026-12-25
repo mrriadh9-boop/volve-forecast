@@ -2320,7 +2320,7 @@ def run_mode2_rolling_benchmark(
 def _plot_mode1_figure(
     obs_monthly: pd.DataFrame,
     mode1_res: Dict[str, Any],
-    mode2_res: Dict[str, Any],
+    mode2_res: Optional[Dict[str, Any]],
     out_path: Path,
     t_cut_ts: pd.Timestamp,
 ) -> None:
@@ -2340,102 +2340,111 @@ def _plot_mode1_figure(
     ax = axes[0, 0]
     obs_b = obs.loc[(obs["month_start"] >= t_cut_ts) & (obs["well"].isin(NORNE_SCORED_WELLS))]
     obs_cum = obs_b.groupby("month_start")["oil_vol_obs"].sum().sort_index().cumsum() / 1000.0
-    ax.plot(obs_cum.index, obs_cum.values, color="black", lw=2.4, label=f"Observed ({obs_cum.iloc[-1]:.1f} kSm3)")
-    for cn, col, ls in [
-        ("naive_frozen_tcut", "#7f8c8d", ":"),
-        ("arps_dca_open_loop", "#2980b9", "--"),
-        ("crmp_koval_open_loop_frozen_inj", "#16a085", "-"),
-        ("crmp_koval_open_loop_oracle_inj", "#27ae60", "-."),
+    ax.plot(obs_cum.index, obs_cum.values, color="black", lw=2.4, label=f"Observed ({obs_cum.iloc[-1]:,.1f} kSm³)")
+    for cn, lbl_base, col, ls in [
+        ("naive_frozen_tcut", "Last observed", "#7f8c8d", ":"),
+        ("arps_dca_open_loop", "Arps DCA", "#2980b9", "--"),
+        ("crmp_koval_open_loop_frozen_inj", "CRMP + Koval (frozen inj", "#16a085", "-"),
+        ("crmp_koval_open_loop_oracle_inj", "CRMP + Koval (actual inj", "#27ae60", "-."),
     ]:
         pc = panels1[cn].groupby("month_start")["oil_vol_sim"].sum().sort_index().cumsum() / 1000.0
-        ax.plot(pc.index, pc.values, color=col, ls=ls, lw=1.8, label=f"{cn} ({pc.iloc[-1]:.1f})")
-    # Add OPM Case 1/2/3 final endpoint markers clearly
+        lbl = f"{lbl_base}, {pc.iloc[-1]:,.1f})" if "(" in lbl_base else f"{lbl_base} ({pc.iloc[-1]:,.1f})"
+        ax.plot(pc.index, pc.values, color=col, ls=ls, lw=1.8, label=lbl)
     opm_pts = [
-        ("opm_blind_bhp_frozen_inj", "#e74c3c", "o"),
-        ("opm_blind_lrat_frozen_inj", "#e67e22", "s"),
-        ("opm_oracle_inj_bhp", "#8e44ad", "^"),
+        ("opm_blind_bhp_frozen_inj", "OPM Flow (frozen inj", "#e74c3c", "o"),
+        ("opm_blind_lrat_frozen_inj", "OPM Flow LRAT (frozen inj", "#e67e22", "s"),
+        ("opm_oracle_inj_bhp", "OPM Flow (actual inj", "#8e44ad", "^"),
     ]
-    for cn, col, mk in opm_pts:
+    for cn, lbl_base, col, mk in opm_pts:
         r = sb1.loc[sb1["case_name"] == cn]
         if not r.empty:
             val = float(r["field_cum_oil_pred_ksm3"].iloc[0])
-            ax.scatter([obs_cum.index[-1]], [val], color=col, marker=mk, s=75, zorder=5, label=f"{cn} end ({val:.1f})")
-    ax.set_title("(a) 15-Month Blind Field Cumulative Oil (kSm3)")
-    ax.set_ylabel("Cumulative Oil (kSm3)")
-    ax.legend(fontsize=7.3, loc="upper left")
+            ax.scatter([obs_cum.index[-1]], [val], color=col, marker=mk, s=78, zorder=5, label=f"{lbl_base}, {val:,.1f})")
+    ax.set_title("(a) 15-Month Field Cumulative Oil (kSm³)", fontweight="bold", fontsize=10.5)
+    ax.set_ylabel("Cumulative oil (kSm³)")
+    ax.legend(fontsize=7.6, loc="upper left")
     ax.grid(alpha=0.3)
 
     # (b) Mode 1 Cont (6) & Vol-Weighted (10) Oil WAPE (%)
     ax = axes[0, 1]
     m1_elig = sb1.loc[sb1["blind_oil_eligible"] == True].copy()
     labels_short = {
-        "opm_blind_bhp_frozen_inj": "OPM\nBHP Froz",
-        "opm_blind_lrat_frozen_inj": "OPM\nLRAT Froz",
-        "opm_oracle_inj_bhp": "OPM\nOracle Inj",
-        "naive_frozen_tcut": "Naive\nFrozen",
+        "opm_blind_bhp_frozen_inj": "OPM\n(frozen inj)",
+        "opm_blind_lrat_frozen_inj": "OPM LRAT\n(frozen inj)",
+        "opm_oracle_inj_bhp": "OPM\n(actual inj)",
+        "naive_frozen_tcut": "Last\nobserved",
         "arps_dca_open_loop": "Arps\nDCA",
-        "crmp_koval_open_loop_frozen_inj": "CRMP+Kov\nFrozen",
-        "crmp_koval_open_loop_oracle_inj": "CRMP+Kov\nOracle Inj",
+        "crmp_koval_open_loop_frozen_inj": "CRMP+Koval\n(frozen inj)",
+        "crmp_koval_open_loop_oracle_inj": "CRMP+Koval\n(actual inj)",
     }
     x = np.arange(len(m1_elig))
     w_bar = 0.36
     ax.bar(x - w_bar / 2, m1_elig["oil_wape_continuous_pct"], w_bar, label="Continuous (6 wells)", color="#1f77b4")
-    ax.bar(x + w_bar / 2, m1_elig["oil_wape_vol_weighted_pct"], w_bar, label="Vol-Weighted (10 wells)", color="#ff7f0e")
+    ax.bar(x + w_bar / 2, m1_elig["oil_wape_vol_weighted_pct"], w_bar, label="Volume-weighted (10 wells)", color="#ff7f0e")
     ax.set_xticks(x)
-    ax.set_xticklabels([labels_short.get(c, c) for c in m1_elig["case_name"]], fontsize=7.5)
+    ax.set_xticklabels([labels_short.get(c, c) for c in m1_elig["case_name"]], fontsize=7.6)
     ax.set_ylabel("Oil WAPE (%)")
-    ax.set_title("(b) Mode 1 Open-Loop Oil WAPE (%)")
+    ax.set_title("(b) Open-Loop Oil WAPE (%)", fontweight="bold", fontsize=10.5)
     ax.legend(fontsize=8)
     ax.grid(axis="y", alpha=0.3)
 
-    # (c) D-1CH Water Cut Recovery (OPM vs CRMP+Koval vs Mode 2 Blend H=1m)
+    # (c) D-1CH Water Cut Recovery (OPM vs CRMP+Koval, optional Mode 2 Blend H=1m)
     ax = axes[1, 0]
     d1_obs = obs.loc[(obs["well"] == "D-1CH") & (obs["month_start"] >= "2005-03-01")].sort_values("month_start")
     ax.plot(d1_obs["month_start"], d1_obs["wc_obs"] * 100.0, color="black", lw=2.3, label="Observed D-1CH")
-    opm_d1_mask = d1_obs["month_start"] >= t_cut_ts
     if not pw1.empty:
         r_opm = pw1.loc[(pw1["case_name"] == "opm_blind_bhp_frozen_inj") & (pw1["well"] == "D-1CH")]
         if not r_opm.empty:
             opm_mae = float(r_opm["wc_mae_pts"].iloc[0])
             opm_mean_wc = float(r_opm["pred_mean_wc_pct"].iloc[0])
-            ax.axhline(opm_mean_wc, xmin=0.25, color="#e74c3c", ls="--", lw=1.8, label=f"OPM BHP mean ({opm_mean_wc:.1f}%, MAE {opm_mae:.1f} pts)")
+            ax.axhline(
+                opm_mean_wc,
+                xmin=0.25,
+                color="#e74c3c",
+                ls="--",
+                lw=1.8,
+                label=f"OPM Flow mean ({opm_mean_wc:.1f}%, MAE {opm_mae:.1f} pts)",
+            )
     d1_cf = panels1["crmp_koval_open_loop_frozen_inj"].loc[lambda d: d["well"] == "D-1CH"].sort_values("month_start")
-    ax.plot(d1_cf["month_start"], d1_cf["wc_sim"] * 100.0, color="#16a085", lw=1.9, label="CRMP+Koval Frozen (Mode 1)")
-    d1_bl = mode2_res["blind_preds_by_h"].get(1, {}).get("Blend (50/25/25)")
-    if d1_bl is not None:
-        d1_b = d1_bl.loc[d1_bl["well"] == "D-1CH"].sort_values("target_date")
-        ax.plot(d1_b["target_date"], d1_b["wc_P50_mid"] * 100.0, color="#9b59b6", lw=2.0, label="Blend 50/25/25 (Mode 2 H=1m)")
-    ax.axvline(t_cut_ts, color="red", ls=":", lw=1.2, label="T_cut")
-    ax.set_title("(c) D-1CH Water-Cut Recovery Diagnostic (%)")
-    ax.set_ylabel("Water Cut (%)")
-    ax.set_ylim(0, 95)
+    ax.plot(d1_cf["month_start"], d1_cf["wc_sim"] * 100.0, color="#16a085", lw=1.9, label="CRMP + Koval (frozen inj)")
+    if mode2_res is not None and isinstance(mode2_res.get("blind_preds_by_h"), dict):
+        d1_bl = mode2_res["blind_preds_by_h"].get(1, {}).get("Blend (50/25/25)")
+        if d1_bl is not None:
+            d1_b = d1_bl.loc[d1_bl["well"] == "D-1CH"].sort_values("target_date")
+            ax.plot(d1_b["target_date"], d1_b["wc_P50_mid"] * 100.0, color="#9b59b6", lw=2.0, label="Final ensemble (1-month)")
+    ax.axvline(t_cut_ts, ymin=0.0, ymax=0.80, color="red", ls=":", lw=1.4, label="Forecast cutoff", zorder=2)
+    ax.set_title("(c) D-1CH Water Cut Recovery (%)", fontweight="bold", fontsize=10.5)
+    ax.set_ylabel("Water cut (%)")
+    ax.set_ylim(0, 118)
     ax.tick_params(axis="x", rotation=25, labelsize=8)
-    ax.legend(fontsize=7.5, loc="upper left")
+    ax.legend(fontsize=7.6, loc="upper left", ncol=2, frameon=True, framealpha=1.0)
     ax.grid(alpha=0.3)
 
     # (d) Continuous 6-well Oil WAPE breakdown
     ax = axes[1, 1]
-    cont_pw = pw1.loc[
-        (pw1["well"].isin(NORNE_CONTINUOUS_WELLS))
-        & (pw1["case_name"].isin(["opm_blind_bhp_frozen_inj", "crmp_koval_open_loop_frozen_inj", "arps_dca_open_loop"]))
-    ]
+    case_cols = ["opm_blind_bhp_frozen_inj", "crmp_koval_open_loop_frozen_inj", "arps_dca_open_loop"]
+    cont_pw = pw1.loc[(pw1["well"].isin(NORNE_CONTINUOUS_WELLS)) & (pw1["case_name"].isin(case_cols))]
     if not cont_pw.empty:
-        piv = cont_pw.pivot(index="well", columns="case_name", values="oil_wape_pct").reindex(list(NORNE_CONTINUOUS_WELLS))
+        piv = (
+            cont_pw.pivot(index="well", columns="case_name", values="oil_wape_pct")
+            .reindex(list(NORNE_CONTINUOUS_WELLS))[case_cols]
+        )
         piv.rename(
             columns={
-                "opm_blind_bhp_frozen_inj": "OPM BHP Frozen",
-                "crmp_koval_open_loop_frozen_inj": "CRMP+Koval Frozen",
+                "opm_blind_bhp_frozen_inj": "OPM Flow (frozen inj)",
+                "crmp_koval_open_loop_frozen_inj": "CRMP + Koval (frozen inj)",
                 "arps_dca_open_loop": "Arps DCA",
             }
         ).plot(kind="bar", ax=ax, color=["#e74c3c", "#16a085", "#2980b9"])
-    ax.set_title("(d) Continuous 6-Well Open-Loop Oil WAPE (%)")
+    ax.set_title("(d) Continuous 6-Well Open-Loop Oil WAPE (%)", fontweight="bold", fontsize=10.5)
+    ax.set_xlabel("")
     ax.set_ylabel("Oil WAPE (%)")
     ax.tick_params(axis="x", rotation=0)
     ax.legend(fontsize=8)
     ax.grid(axis="y", alpha=0.3)
 
     plt.tight_layout()
-    fig.savefig(out_path, dpi=150)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -2447,11 +2456,12 @@ def _plot_mode2_figure(
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
     sb1 = mode1_res["scoreboard_df"]
     sb2 = mode2_res["scoreboard_df"]
     model_order = ["rolling_naive", "rolling_dca", "rolling_crmp_koval", "Q-HistGBR", "Q-GRU", "Q-TCN", "Blend (50/25/25)"]
-    short_m = ["Naive", "DCA", "CRMP\n+Kov", "Q-\nHistGBR", "Q-\nGRU", "Q-\nTCN", "Blend\n50/25/25"]
+    short_m = ["Last\nobs", "Arps\nDCA", "CRMP\n+Koval", "HistGBR", "GRU", "TCN", "Final\nensemble"]
 
     fig, axes = plt.subplots(2, 2, figsize=(14.5, 9.5))
 
@@ -2461,104 +2471,180 @@ def _plot_mode2_figure(
     w_bar = 0.35
     h1 = sb2.loc[sb2["horizon_months"] == 1].set_index("case_name").reindex(model_order)
     h3 = sb2.loc[sb2["horizon_months"] == 3].set_index("case_name").reindex(model_order)
-    ax.bar(x - w_bar / 2, h1["oil_wape_continuous_pct"], w_bar, label="H=1m Cont (6 wells)", color="#2c7bb6")
-    ax.bar(x + w_bar / 2, h3["oil_wape_continuous_pct"], w_bar, label="H=3m Cont (6 wells)", color="#fdae61")
+    ax.bar(x - w_bar / 2, h1["oil_wape_continuous_pct"], w_bar, label="1-month (6 continuous wells)", color="#2c7bb6")
+    ax.bar(x + w_bar / 2, h3["oil_wape_continuous_pct"], w_bar, label="3-month (6 continuous wells)", color="#fdae61")
     opm_c1 = sb1.loc[sb1["case_name"] == "opm_blind_bhp_frozen_inj", "oil_wape_continuous_pct"]
     if not opm_c1.empty:
-        ax.axhline(float(opm_c1.iloc[0]), color="#d7191c", ls="--", lw=1.6, label=f"OPM BHP 15m open-loop ({float(opm_c1.iloc[0]):.1f}%)")
+        ax.axhline(
+            float(opm_c1.iloc[0]),
+            color="#d7191c",
+            ls="--",
+            lw=1.6,
+            label=f"OPM Flow 15m open-loop ({float(opm_c1.iloc[0]):.1f}%)",
+        )
     ax.set_xticks(x)
-    ax.set_xticklabels(short_m, fontsize=8)
+    ax.set_xticklabels(short_m, fontsize=8.3)
     ax.set_ylabel("Oil WAPE (%)")
-    ax.set_title("(a) Mode 2 Rolling Continuous (6-Well) Oil WAPE (%)")
-    ax.legend(fontsize=7.5)
+    ax.set_ylim(0, 62)
+    ax.set_title("(a) Rolling Monthly Oil WAPE — Continuous 6 Wells (%)", fontweight="bold", fontsize=10.5)
+    ax.legend(fontsize=7.8, loc="upper right")
     ax.grid(axis="y", alpha=0.3)
 
     # (b) Cont (6) WC MAE (pts) H=1m vs H=3m
     ax = axes[0, 1]
-    ax.bar(x - w_bar / 2, h1["wc_mae_continuous_pts"], w_bar, label="H=1m Cont WC MAE", color="#1a9641")
-    ax.bar(x + w_bar / 2, h3["wc_mae_continuous_pts"], w_bar, label="H=3m Cont WC MAE", color="#a6d96a")
+    ax.bar(x - w_bar / 2, h1["wc_mae_continuous_pts"], w_bar, label="1-month water cut MAE", color="#1a9641")
+    ax.bar(x + w_bar / 2, h3["wc_mae_continuous_pts"], w_bar, label="3-month water cut MAE", color="#a6d96a")
     opm_wc = sb1.loc[sb1["case_name"] == "opm_blind_bhp_frozen_inj", "wc_mae_continuous_pts"]
     ora_wc = sb1.loc[sb1["case_name"] == "wconhist_oracle", "wc_mae_continuous_pts"]
     if not opm_wc.empty:
-        ax.axhline(float(opm_wc.iloc[0]), color="#d7191c", ls="--", lw=1.5, label=f"OPM BHP ({float(opm_wc.iloc[0]):.2f} pts)")
+        ax.axhline(float(opm_wc.iloc[0]), color="#d7191c", ls="--", lw=1.5, label=f"OPM Flow ({float(opm_wc.iloc[0]):.2f} pts)")
     if not ora_wc.empty:
-        ax.axhline(float(ora_wc.iloc[0]), color="#7f8c8d", ls=":", lw=1.5, label=f"wconhist_oracle ({float(ora_wc.iloc[0]):.2f} pts)")
+        ax.axhline(float(ora_wc.iloc[0]), color="#7f8c8d", ls=":", lw=1.6, label=f"OPM history-matched ({float(ora_wc.iloc[0]):.2f} pts)")
     ax.set_xticks(x)
-    ax.set_xticklabels(short_m, fontsize=8)
-    ax.set_ylabel("Water Cut MAE (pts)")
-    ax.set_title("(b) Mode 2 Rolling Continuous (6-Well) WC MAE (pts)")
-    ax.set_ylim(0, 15.2)
-    ax.legend(fontsize=7.3, loc="center left", bbox_to_anchor=(0.01, 0.72), ncol=2)
+    ax.set_xticklabels(short_m, fontsize=8.3)
+    ax.set_ylabel("Water cut MAE (pts)")
+    ax.set_title("(b) Rolling Monthly Water Cut MAE — Continuous 6 Wells (pts)", fontweight="bold", fontsize=10.5)
+    ax.set_ylim(0, 15.5)
+    ax.legend(fontsize=7.6, loc="center left", bbox_to_anchor=(0.01, 0.70), ncol=2)
     ax.grid(axis="y", alpha=0.3)
 
-    # (c) Blend Monthly Cumulative Oil + Jensen-Centered Portfolio MC Band
+    # (c) Cumulative Oil Portfolio MC (monthly trajectory if available, else cached endpoint intervals)
     ax = axes[1, 0]
-    for H, col, alpha_f in [(1, "#2c7bb6", 0.22), (3, "#d95f02", 0.16)]:
-        mc = mode2_res["mc_bundles"].get(H)
-        if mc is None:
-            continue
-        dts = mc["dates"]
-        if H == 1:
-            ax.plot(dts, mc["cum_actual"], color="black", lw=2.3, label=f"Observed ({mc['actual_total_ksm3']:.1f} kSm3)")
-        ax.fill_between(dts, mc["cum_p90_mc"], mc["cum_p10_mc"], color=col, alpha=alpha_f, label=f"H={H}m MC P90-P10 ({mc['mc_p90_ksm3']:.0f}-{mc['mc_p10_ksm3']:.0f})")
-        ax.plot(dts, mc["cum_p50_mc"], color=col, lw=1.8, ls=("-" if H == 1 else "--"), label=f"H={H}m MC P50 ({mc['mc_p50_ksm3']:.1f})")
-    b1_row = h1.loc["Blend (50/25/25)"]
-    b3_row = h3.loc["Blend (50/25/25)"]
-    note = (
-        f"CQR+ACI Oil / WC Cov (target 80%):\n"
-        f"  H=1m: {b1_row['oil_cov_cal_pct']:.1f}% / {b1_row['wc_cov_cal_pct']:.1f}%\n"
-        f"  H=3m: {b3_row['oil_cov_cal_pct']:.1f}% / {b3_row['wc_cov_cal_pct']:.1f}%"
-    )
-    ax.text(0.03, 0.94, note, transform=ax.transAxes, va="top", fontsize=7.8, bbox=dict(boxstyle="round", facecolor="white", alpha=0.85))
-    ax.set_title("(c) Blend (50/25/25) Monthly Cumulative Oil + Portfolio MC")
-    ax.set_ylabel("Cumulative Oil (kSm3)")
-    ax.legend(fontsize=7.3, loc="lower right")
-    ax.grid(alpha=0.3)
+    mc_bundles = mode2_res.get("mc_bundles") or {}
+    if mc_bundles:
+        for H, col, alpha_f in [(1, "#2c7bb6", 0.22), (3, "#d95f02", 0.16)]:
+            mc = mc_bundles.get(H)
+            if mc is None:
+                continue
+            dts = mc["dates"]
+            if H == 1:
+                ax.plot(dts, mc["cum_actual"], color="black", lw=2.3, label=f"Observed ({mc['actual_total_ksm3']:,.1f} kSm³)")
+            ax.fill_between(dts, mc["cum_p90_mc"], mc["cum_p10_mc"], color=col, alpha=alpha_f, label=f"{H}-month MC P90–P10 ({mc['mc_p90_ksm3']:,.0f}–{mc['mc_p10_ksm3']:,.0f})")
+            ax.plot(dts, mc["cum_p50_mc"], color=col, lw=1.8, ls=("-" if H == 1 else "--"), label=f"{H}-month MC P50 ({mc['mc_p50_ksm3']:,.1f})")
+        ax.set_title("(c) Final Ensemble Cumulative Oil and Portfolio MC", fontweight="bold", fontsize=10.5)
+        ax.set_ylabel("Cumulative oil (kSm³)")
+        ax.legend(fontsize=7.8, loc="lower right")
+        ax.grid(alpha=0.3)
+    else:
+        obs_tot = float(sb2["field_cum_oil_obs_ksm3"].iloc[0])
+        ml_order = [("Q-HistGBR", "HistGBR"), ("Q-GRU", "GRU"), ("Q-TCN", "TCN"), ("Blend (50/25/25)", "Final ensemble")]
+        y_rows = []
+        y_lbls = []
+        for H, col in [(1, "#2c7bb6"), (3, "#d95f02")]:
+            for cn, nice in ml_order:
+                row = sb2.loc[(sb2["horizon_months"] == H) & (sb2["case_name"] == cn)]
+                if row.empty:
+                    continue
+                r = row.iloc[0]
+                y_rows.append((float(r["mc_p90_ksm3"]), float(r["mc_p50_ksm3"]), float(r["mc_p10_ksm3"]), bool(r["mc_actual_in_band"]), col))
+                y_lbls.append(f"{nice} ({H}m)")
+        yy = np.arange(len(y_rows))
+        for yi, (p90, p50, p10, in_b, col) in zip(yy, y_rows):
+            ax.plot([p90, p10], [yi, yi], color=col, lw=6.5, alpha=0.35, solid_capstyle="butt")
+            ax.plot([p90, p10], [yi, yi], color=col, lw=1.4, marker="|", markersize=10)
+            ax.scatter([p50], [yi], color=col, s=55, zorder=4, edgecolor="white", linewidth=0.7)
+            status = "In band" if in_b else "Outside"
+            ax.text(p10 + 45, yi, status, va="center", ha="left", fontsize=7.6, color=("#1e293b" if in_b else "#b91c1c"))
+        ax.axvline(obs_tot, color="black", lw=2.0, ls="-", label=f"Observed ({obs_tot:,.1f} kSm³)")
+        ax.set_yticks(yy)
+        ax.set_yticklabels(y_lbls, fontsize=8.4)
+        ax.set_ylim(len(y_rows) + 0.35, -0.65)
+        ax.set_xlim(2900, 5650)
+        ax.set_xlabel("15-month cumulative oil (kSm³)")
+        ax.set_title("(c) 15-Month Portfolio MC P90–P10 Ranges (7/8 Contain Observed)", fontweight="bold", fontsize=10.5)
+        ax.legend(
+            handles=[
+                Line2D([0], [0], color="black", lw=2.0, label=f"Observed ({obs_tot:,.1f} kSm³)"),
+                Line2D([0], [0], color="#2c7bb6", lw=5, alpha=0.45, label="1-month MC P90–P10"),
+                Line2D([0], [0], color="#d95f02", lw=5, alpha=0.45, label="3-month MC P90–P10"),
+            ],
+            fontsize=7.6,
+            loc="lower center",
+            ncol=3,
+            frameon=True,
+            framealpha=1.0,
+        )
+        ax.grid(axis="x", alpha=0.3)
 
     # (d) Accuracy vs Wall-Clock Runtime (log-x seconds)
     ax = axes[1, 1]
-    pts = []
+    key_labels = {
+        ("opm_blind_bhp_frozen_inj", 0): ("OPM Flow", (-54, 10)),
+        ("crmp_koval_open_loop_frozen_inj", 0): ("CRMP + Koval", (-14, 10)),
+        ("arps_dca_open_loop", 0): ("Arps DCA", (7, 4)),
+        ("Q-HistGBR", 3): ("HistGBR (3m)", (-26, 10)),
+        ("Q-GRU", 1): ("GRU (1m)", (-26, -15)),
+        ("Blend (50/25/25)", 1): ("Final ensemble (1m)", (8, -4)),
+        ("Blend (50/25/25)", 3): ("Final ensemble (3m)", (8, 1)),
+    }
     for _, r in sb1.loc[sb1["blind_oil_eligible"] == True].iterrows():
+        cn = str(r["case_name"])
         rt = max(float(r["total_runtime_sec"]), 1e-3)
-        pts.append((f"{r['case_name']} (M1)", rt, float(r["oil_wape_continuous_pct"]), "#e74c3c" if "opm" in str(r["case_name"]) else "#16a085", "o"))
+        wape = float(r["oil_wape_continuous_pct"])
+        col = "#e74c3c" if "opm" in cn else "#16a085"
+        ax.scatter([rt], [wape], color=col, marker="o", s=78, alpha=0.9, zorder=3)
+        if (cn, 0) in key_labels:
+            nice, (dx, dy) = key_labels[(cn, 0)]
+            ax.annotate(nice, (rt, wape), fontsize=8.0, xytext=(dx, dy), textcoords="offset points", color="#0f172a")
     for H, col, mk in [(1, "#2c7bb6", "s"), (3, "#d95f02", "^")]:
         sub = sb2.loc[(sb2["horizon_months"] == H) & (sb2["case_name"].isin(["Q-HistGBR", "Q-GRU", "Q-TCN", "Blend (50/25/25)"]))]
         for _, r in sub.iterrows():
+            cn = str(r["case_name"])
             rt = max(float(r["total_runtime_sec"]), 1e-3)
-            pts.append((f"{r['case_name']} H={H}m", rt, float(r["oil_wape_continuous_pct"]), col, mk))
-    # Custom non-overlapping label offsets for panel (d)
-    offsets = {
-        "naive_frozen_tcut (M1)": (5, -2),
-        "arps_dca_open_loop (M1)": (5, 3),
-        "crmp_koval_open_loop_frozen_inj (M1)": (-15, 9),
-        "crmp_koval_open_loop_oracle_inj (M1)": (6, -9),
-        "opm_blind_bhp_frozen_inj (M1)": (-85, 8),
-        "opm_blind_lrat_frozen_inj (M1)": (-92, -3),
-        "opm_oracle_inj_bhp (M1)": (-82, -13),
-        "Q-HistGBR H=1m": (7, -2),
-        "Q-HistGBR H=3m": (-30, 8),
-        "Q-GRU H=1m": (-58, -3),
-        "Q-GRU H=3m": (-22, -14),
-        "Q-TCN H=1m": (6, 6),
-        "Q-TCN H=3m": (-26, 9),
-        "Blend (50/25/25) H=1m": (7, -3),
-        "Blend (50/25/25) H=3m": (-24, -15),
-    }
-    for lbl, rt, wape, col, mk in pts:
-        ax.scatter([rt], [wape], color=col, marker=mk, s=75, alpha=0.9)
-        dx, dy = offsets.get(lbl, (4, 3))
-        short_lbl = lbl.replace("_open_loop", "").replace("_frozen_inj", "_froz").replace("opm_blind_", "OPM_").replace("opm_oracle_inj_bhp", "OPM_ora_inj")
-        ax.annotate(short_lbl, (rt, wape), fontsize=6.5, xytext=(dx, dy), textcoords="offset points")
+            wape = float(r["oil_wape_continuous_pct"])
+            ax.scatter([rt], [wape], color=col, marker=mk, s=78, alpha=0.9, zorder=3)
+            if (cn, H) in key_labels:
+                nice, (dx, dy) = key_labels[(cn, H)]
+                ax.annotate(nice, (rt, wape), fontsize=8.0, xytext=(dx, dy), textcoords="offset points", color="#0f172a")
     ax.set_xscale("log")
     ax.set_xlim(0.012, 650)
-    ax.set_xlabel("Total Wall-Clock Runtime (seconds, log scale)")
-    ax.set_ylabel("Continuous 6-Well Oil WAPE (%)")
-    ax.set_title("(d) Accuracy vs. Compute Tradeoff (OPM vs CRMP vs ML)")
+    ax.set_ylim(23, 106)
+    ax.set_xlabel("Total wall-clock runtime (seconds, log scale)")
+    ax.set_ylabel("Continuous 6-well oil WAPE (%)")
+    ax.set_title("(d) Accuracy vs. Runtime", fontweight="bold", fontsize=10.5)
+    ax.legend(
+        handles=[
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#e74c3c", markersize=8, label="Mode 1: OPM Flow"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#16a085", markersize=8, label="Mode 1: Analytical"),
+            Line2D([0], [0], marker="s", color="w", markerfacecolor="#2c7bb6", markersize=8, label="Mode 2: 1-month"),
+            Line2D([0], [0], marker="^", color="w", markerfacecolor="#d95f02", markersize=8, label="Mode 2: 3-month"),
+        ],
+        fontsize=7.7,
+        loc="upper right",
+    )
     ax.grid(True, which="both", alpha=0.25)
 
     plt.tight_layout()
-    fig.savefig(out_path, dpi=150)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
+
+
+def regenerate_norne_figures_from_cache(
+    norne_dir: Path | str = "outputs/phase3b_norne",
+    t_cut: str = NORNE_TCUT,
+) -> None:
+    """Regenerate both Norne PNG figures strictly from cached CSVs (zero PyTorch, zero OPM, zero CSV writes)."""
+    d = Path(norne_dir)
+    obs, inj = load_norne_panels(norne_dir=d, raw_summary_csv=None)
+    sb1_cached = pd.read_csv(d / "norne_mode1_open_loop_scoreboard.csv")
+    sb2_cached = pd.read_csv(d / "norne_mode2_rolling_scoreboard.csv")
+    pw_all = pd.read_csv(d / "norne_per_well_comparison.csv")
+    pw1_cached = pw_all.loc[pw_all["mode"] == "mode1_open_loop"].copy()
+
+    # Deterministic analytical Mode 1 curves in memory only (~0.4s); CSV metrics come strictly from cache.
+    mode1_mem = run_mode1_open_loop_benchmark(obs, inj, opm_dir=d, t_cut=t_cut)
+    mode1_for_plot = {
+        "scoreboard_df": sb1_cached,
+        "per_well_df": pw1_cached,
+        "pred_panels": mode1_mem["pred_panels"],
+    }
+    mode2_for_plot = {
+        "scoreboard_df": sb2_cached,
+        "mc_bundles": {},
+        "blind_preds_by_h": {},
+    }
+    _plot_mode1_figure(obs, mode1_for_plot, mode2_for_plot, d / "norne_mode1_opm_vs_crmp_field_and_wells.png", pd.Timestamp(t_cut))
+    _plot_mode2_figure(mode1_for_plot, mode2_for_plot, d / "norne_mode2_rolling_cqr_and_runtime.png")
 
 
 def write_phase3b_benchmark_handoff(
