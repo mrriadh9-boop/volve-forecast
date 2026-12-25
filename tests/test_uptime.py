@@ -242,3 +242,39 @@ def test_step6c_stage2_rate_change_updates_booked_oil_and_exact_identity(synthet
     fig_path = tmp_path / "step6c_booked_calendar_oil.png"
     plot_step6c_booked_calendar_oil(tbl_shift, fig_path, show=False)
     assert fig_path.exists() and fig_path.stat().st_size > 10_000
+
+
+def test_zero_hour_positive_oil_quarantine_preserves_step6c_identity(synthetic_bundle):
+    """Adversarial ON_STREAM_HRS == 0 & BORE_OIL_VOL == 120 must warn, quarantine, and pass Step 6C identity."""
+    _, wi, prod = synthetic_bundle
+    prod_bad = prod.copy()
+    target_mask = (prod_bad["NPD_WELL_BORE_NAME"] == "SYN-F-11") & (prod_bad["DATEPRD"] == pd.Timestamp("2015-06-15"))
+    assert int(target_mask.sum()) == 1
+    prod_bad.loc[target_mask, "ON_STREAM_HRS"] = 0.0
+    prod_bad.loc[target_mask, "BORE_OIL_VOL"] = 120.0
+
+    with pytest.warns(UserWarning, match=r"Quarantined 1 row\(s\).*120\.00 Sm3"):
+        uds = build_calendar_uptime_dataset(prod_bad, wi, horizon_days=30, seq_len=30)
+
+    q_rows = uds.meta.loc[
+        (uds.meta["well"] == "SYN-F-11") & (uds.meta["target_date"] == pd.Timestamp("2015-06-15"))
+    ]
+    assert len(q_rows) == 1
+    assert float(q_rows["raw_zero_hr_oil_vol"].iloc[0]) == pytest.approx(120.0)
+    assert float(q_rows["booked_oil_actual"].iloc[0]) == pytest.approx(0.0)
+    assert float(q_rows["oil_24h_eff"].iloc[0]) == pytest.approx(0.0)
+
+    te_meta = uds.meta.loc[uds.meta["target_date"] >= pd.Timestamp("2015-06-01")].copy().reset_index(drop=True)
+    te_meta["regime"] = "Continuous"
+    te_meta["hurdle_uptime_hat"] = np.clip(te_meta["trailing_uptime_30d"], 0.0, 1.0)
+    te_meta["naive_uptime_hat"] = np.clip(te_meta["trailing_uptime_60d"], 0.0, 1.0)
+    te_meta["selected_uptime_hat"] = te_meta["naive_uptime_hat"]
+    te_meta["stage2_oil_24h_hat"] = np.maximum(te_meta["anchor_oil_ff"], 0.0)
+
+    tbl = build_booked_calendar_oil_table(
+        te_meta, selected_uptime_label="naive_trailing_60d", ml_uptime_label="hurdle_cls_cond"
+    )
+    for _, row in tbl.iloc[:4].iterrows():
+        lhs = row["CV-Selected 2-Stage (kSm3)"] - row["Actual Booked (kSm3)"]
+        rhs = row["Shut-In / Uptime Err (kSm3)"] + row["Rate Err (kSm3)"]
+        assert np.isclose(lhs, rhs, atol=1e-9)

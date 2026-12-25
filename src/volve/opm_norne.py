@@ -50,6 +50,11 @@ FORBIDDEN_POST_TCUT_KEYWORDS: Tuple[str, ...] = (
     "WELOPEN",
     "WELSPECS",
     "COMPDAT",
+    "WEFAC",
+    "WELTARG",
+    "WPIMULT",
+    "TSTEP",
+    "INCLUDE",
 )
 
 REQUIRED_SUMMARY_VECTORS: Tuple[str, ...] = (
@@ -282,6 +287,19 @@ def tokenize_record(text: str) -> List[Optional[str]]:
     return out
 
 
+def _is_non_default_conn_token(tok: Optional[str]) -> bool:
+    """Return True if a WELOPEN connection-index token (I, J, K, C1, C2) is explicitly non-defaulted."""
+    if tok is None:
+        return False
+    s = str(tok).strip()
+    if s in ("", "*"):
+        return False
+    try:
+        return float(s) != 0.0
+    except (ValueError, TypeError):
+        return True
+
+
 def parse_eclipse_date(tokens: Sequence[Optional[str]]) -> Optional[dt.date]:
     clean = [t for t in tokens if t is not None]
     if len(clean) < 3:
@@ -385,6 +403,7 @@ def parse_norne_schedule_dates_and_wells(
         "wconinjh_events": [],
         "welopen_events": [],
         "restart_events": [],
+        "seq_order": 0,
         "parsed_files": [],
         "missing_includes": [],
         "includes": [],
@@ -531,6 +550,7 @@ def parse_norne_schedule_dates_and_wells(
                         state["wconhist_events"].append(
                             {
                                 "date": state["current_date"],
+                                "seq_order": state["seq_order"],
                                 "well": well,
                                 "status": status,
                                 "mode": mode,
@@ -541,6 +561,7 @@ def parse_norne_schedule_dates_and_wells(
                                 "bhp": _safe_float(toks[9]) if len(toks) > 9 else None,
                             }
                         )
+                        state["seq_order"] += 1
                 except StopIteration as stop:
                     i = stop.value
                 continue
@@ -558,12 +579,14 @@ def parse_norne_schedule_dates_and_wells(
                         state["wconprod_events"].append(
                             {
                                 "date": state["current_date"],
+                                "seq_order": state["seq_order"],
                                 "well": well,
                                 "status": status,
                                 "mode": mode,
                                 "bhp": _safe_float(toks[8]) if len(toks) > 8 else None,
                             }
                         )
+                        state["seq_order"] += 1
                 except StopIteration as stop:
                     i = stop.value
                 continue
@@ -585,6 +608,7 @@ def parse_norne_schedule_dates_and_wells(
                         state["wconinje_events"].append(
                             {
                                 "date": state["current_date"],
+                                "seq_order": state["seq_order"],
                                 "well": well,
                                 "fluid": fluid,
                                 "status": status,
@@ -603,6 +627,7 @@ def parse_norne_schedule_dates_and_wells(
                                 ),
                             }
                         )
+                        state["seq_order"] += 1
                 except StopIteration as stop:
                     i = stop.value
                 continue
@@ -622,6 +647,7 @@ def parse_norne_schedule_dates_and_wells(
                         state["wconinjh_events"].append(
                             {
                                 "date": state["current_date"],
+                                "seq_order": state["seq_order"],
                                 "well": well,
                                 "fluid": fluid,
                                 "status": status,
@@ -629,6 +655,7 @@ def parse_norne_schedule_dates_and_wells(
                                 "bhp": bhp,
                             }
                         )
+                        state["seq_order"] += 1
                 except StopIteration as stop:
                     i = stop.value
                 continue
@@ -640,15 +667,20 @@ def parse_norne_schedule_dates_and_wells(
                         toks = tokenize_record(next(gen))
                         if not toks or not toks[0]:
                             continue
+                        # Ignore connection-level records where any of (I, J, K, C1, C2) is explicitly non-defaulted
+                        if any(_is_non_default_conn_token(t) for t in toks[2:7]):
+                            continue
                         well = str(toks[0])
                         status = str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "OPEN"
                         state["welopen_events"].append(
                             {
                                 "date": state["current_date"],
+                                "seq_order": state["seq_order"],
                                 "well": well,
                                 "status": status,
                             }
                         )
+                        state["seq_order"] += 1
                 except StopIteration as stop:
                     i = stop.value
                 continue
@@ -680,33 +712,34 @@ def parse_norne_schedule_dates_and_wells(
     )
     dual_role_wells = sorted(set(all_producers) & set(all_injectors))
 
-    # Build chronological pre-T_cut operational state per well (strictly causal: date <= t_cut)
-    role_history: Dict[str, List[Tuple[dt.date, int, str, Dict[str, Any]]]] = collections.defaultdict(list)
-    seq_order = 0
+    # Build chronological pre-T_cut operational state per well (strictly causal: date is None or date < t_cut)
+    # In Eclipse/OPM semantics, keywords placed AFTER DATES T_cut govern post-T_cut Step 1.
+    def _is_pre_tcut(ev_date: Optional[dt.date]) -> bool:
+        return ev_date is None or ev_date < t_cut_d
+
+    role_history: Dict[str, List[Tuple[Optional[dt.date], int, str, Dict[str, Any]]]] = collections.defaultdict(list)
     for ev in state["wconhist_events"]:
-        if ev["date"] is not None and ev["date"] <= t_cut_d:
-            role_history[ev["well"]].append((ev["date"], seq_order, "producer", ev))
-            seq_order += 1
+        if _is_pre_tcut(ev["date"]):
+            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "producer", ev))
     for ev in state["wconprod_events"]:
-        if ev["date"] is not None and ev["date"] <= t_cut_d:
-            role_history[ev["well"]].append((ev["date"], seq_order, "producer", ev))
-            seq_order += 1
+        if _is_pre_tcut(ev["date"]):
+            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "producer", ev))
     for ev in state["wconinje_events"]:
-        if ev["date"] is not None and ev["date"] <= t_cut_d:
-            role_history[ev["well"]].append((ev["date"], seq_order, "injector", ev))
-            seq_order += 1
+        if _is_pre_tcut(ev["date"]):
+            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "injector", ev))
     for ev in state["wconinjh_events"]:
-        if ev["date"] is not None and ev["date"] <= t_cut_d:
-            role_history[ev["well"]].append((ev["date"], seq_order, "injector", ev))
-            seq_order += 1
+        if _is_pre_tcut(ev["date"]):
+            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "injector", ev))
     for ev in state["welopen_events"]:
-        if ev["date"] is not None and ev["date"] <= t_cut_d:
-            role_history[ev["well"]].append((ev["date"], seq_order, "status_only", ev))
-            seq_order += 1
+        if _is_pre_tcut(ev["date"]):
+            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "status_only", ev))
 
     well_roles_at_tcut: Dict[str, Dict[str, Any]] = {}
     for well in sorted(state["welspecs"] | set(all_producers) | set(all_injectors)):
-        events = sorted(role_history.get(well, []), key=lambda x: (x[0], x[1]))
+        events = sorted(
+            role_history.get(well, []),
+            key=lambda x: (x[0] if x[0] is not None else dt.date.min, x[1]),
+        )
         last_role = "inactive"
         last_status = "UNKNOWN"
         last_fluid: Optional[str] = None
@@ -745,8 +778,7 @@ def parse_norne_schedule_dates_and_wells(
         {
             ev["well"]
             for ev in state["wconhist_events"]
-            if ev["date"] is not None
-            and ev["date"] <= t_cut_d
+            if _is_pre_tcut(ev["date"])
             and ev["status"] == "OPEN"
             and (
                 (ev.get("orat") or 0.0) > FLOWING_OIL_RATE_THRESHOLD_SM3D
@@ -759,7 +791,7 @@ def parse_norne_schedule_dates_and_wells(
         {
             ev["well"]
             for ev in state["wconhist_events"]
-            if ev["date"] is not None and ev["date"] > t_cut_d and ev["status"] == "OPEN"
+            if ev["date"] is not None and ev["date"] >= t_cut_d and ev["status"] == "OPEN"
         }
     )
     shared_producers = sorted(set(pre_open_producers) & set(post_open_producers))
@@ -993,7 +1025,7 @@ def extract_pre_tcut_flowing_controls(
 
     for w in injector_wells:
         w_role = roles_map.get(w, {}).get("last_role", "injector")
-        if w_role == "producer" and w in seen_role:
+        if w_role == "producer":
             continue
         if w not in seen_role:
             ordered_injectors.append(w)
@@ -1034,8 +1066,20 @@ def extract_pre_tcut_flowing_controls(
             frozen_wlpr = float(wlpr.loc[sel].median())
             frozen_wopr = float(wopr.loc[sel].median())
             last_flow_date = str(pre_df.index[last_flowing_mask][-1].date())
-            bhp_floor = float(max(min_bhp_floor, bhp_floor_frac * frozen_wbhp))
+            min_floor_eff = (
+                float(max(1.0, min(min_bhp_floor, frozen_wbhp)))
+                if (np.isfinite(frozen_wbhp) and frozen_wbhp > 0.0)
+                else float(min_bhp_floor)
+            )
+            bhp_floor = float(max(min_floor_eff, bhp_floor_frac * frozen_wbhp))
             shutin_guard = bool(last_wopr <= oil_rate_thresh)
+            if (
+                n_flow_60d == 0
+                and source_flag == "fallback_last_flowing"
+                and shutin_guard
+                and last_wopr <= 0.0
+            ):
+                status_at_tcut = "SHUT"
         else:
             frozen_wbhp = np.nan
             frozen_wlpr = 0.0
@@ -1251,84 +1295,6 @@ def _build_pre_tcut_schedule_lines(
         "stopped": False,
     }
 
-    def _walk(fpath: Path, depth: int = 0, skip_section_header: bool = False) -> None:
-        if depth > 10 or not fpath.is_file() or state["stopped"]:
-            return
-        lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-        i = 0
-        n = len(lines)
-        while i < n and not state["stopped"]:
-            raw_line = lines[i]
-            clean = strip_eclipse_comment(raw_line).strip()
-            if not clean:
-                out_lines.append(raw_line)
-                i += 1
-                continue
-            parts = clean.split(None, 1)
-            kw = parts[0].upper().rstrip("/")
-            inline_rest = parts[1] if len(parts) > 1 else ""
-            if skip_section_header and kw == "SCHEDULE":
-                i += 1
-                continue
-            if kw == "END":
-                i += 1
-                continue
-            if kw == "INCLUDE":
-                rec, next_i = read_single_record(lines, i + 1, inline_rest=inline_rest, allow_unquoted_path=True)
-                toks = tokenize_record(rec) if rec else []
-                raw_inc = str(toks[0]).strip() if toks and toks[0] is not None else ""
-                resolved = resolve_include_path(raw_inc, fpath, deck_root, path_aliases)
-                if resolved is not None and resolved.is_file():
-                    _walk(resolved, depth=depth + 1)
-                else:
-                    out_lines.extend(lines[i:next_i])
-                i = next_i
-                continue
-            if kw == "DATES":
-                gen = iter_records(lines, i + 1)
-                date_recs: List[Tuple[str, Optional[dt.date]]] = []
-                try:
-                    while True:
-                        rec = next(gen)
-                        date_recs.append((rec, parse_eclipse_date(tokenize_record(rec))))
-                except StopIteration as stop:
-                    next_i = stop.value
-
-                kept_before: List[str] = []
-                for rec_txt, d in date_recs:
-                    if d is None:
-                        continue
-                    if (
-                        inject_rptrst_from_date is not None
-                        and not state["rptrst_injected"]
-                        and d >= inject_rptrst_from_date
-                    ):
-                        if kept_before:
-                            out_lines.append("DATES")
-                            out_lines.extend([f"  {r} /" for r in kept_before])
-                            out_lines.append("/")
-                            kept_before = []
-                        out_lines.extend(["", "RPTRST", "  BASIC=2 /", ""])
-                        state["rptrst_injected"] = True
-                    if truncate_at_tcut and d > t_cut_d:
-                        if kept_before:
-                            out_lines.append("DATES")
-                            out_lines.extend([f"  {r} /" for r in kept_before])
-                            out_lines.append("/")
-                        state["stopped"] = True
-                        return
-                    kept_before.append(rec_txt)
-                    state["current_date"] = d
-                if kept_before:
-                    out_lines.append("DATES")
-                    out_lines.extend([f"  {r} /" for r in kept_before])
-                    out_lines.append("/")
-                i = next_i
-                continue
-
-            out_lines.append(raw_line)
-            i += 1
-
     # Walk only from SCHEDULE section lines if passing a full .DATA file
     full_lines = source_file.read_text(encoding="utf-8", errors="replace").splitlines()
     tmp_sched_lines: List[str] = []
@@ -1401,7 +1367,10 @@ def _build_pre_tcut_schedule_lines(
                             kept_before = []
                         out_lines.extend(["", "RPTRST", "  BASIC=2 /", ""])
                         state["rptrst_injected"] = True
-                    if truncate_at_tcut and d > t_cut_d:
+                    if truncate_at_tcut and d >= t_cut_d:
+                        if d == t_cut_d:
+                            kept_before.append(rec_txt)
+                            state["current_date"] = d
                         if kept_before:
                             out_lines.append("DATES")
                             out_lines.extend([f"  {r} /" for r in kept_before])
@@ -1500,9 +1469,24 @@ def _build_wconprod_block(
         status = str(row["status_at_tcut"]).upper()
         wbhp = float(row["frozen_wbhp_bara"]) if pd.notna(row["frozen_wbhp_bara"]) else np.nan
         wlpr = float(row["frozen_wlpr_sm3d"]) if pd.notna(row["frozen_wlpr_sm3d"]) else 0.0
-        bhp_floor = float(row["lrat_bhp_floor_bara"]) if pd.notna(row["lrat_bhp_floor_bara"]) else MIN_BHP_FLOOR_BARA
         safe_bhp = wbhp if (np.isfinite(wbhp) and wbhp > 0.0) else MIN_BHP_FLOOR_BARA
-        bhp_floor = max(MIN_BHP_FLOOR_BARA, bhp_floor)
+        min_floor_eff = (
+            max(1.0, min(MIN_BHP_FLOOR_BARA, wbhp))
+            if (np.isfinite(wbhp) and wbhp > 0.0)
+            else MIN_BHP_FLOOR_BARA
+        )
+        if pd.notna(row["lrat_bhp_floor_bara"]):
+            raw_floor = float(row["lrat_bhp_floor_bara"])
+            if np.isfinite(wbhp) and wbhp > 0.0 and wbhp < MIN_BHP_FLOOR_BARA:
+                bhp_floor = min(raw_floor, min_floor_eff) if raw_floor > wbhp else max(min_floor_eff, raw_floor)
+            else:
+                bhp_floor = max(min_floor_eff, raw_floor)
+        else:
+            bhp_floor = (
+                max(min_floor_eff, LRAT_BHP_FLOOR_FRAC * wbhp)
+                if (np.isfinite(wbhp) and wbhp > 0.0)
+                else MIN_BHP_FLOOR_BARA
+            )
 
         if status != "OPEN" or not np.isfinite(wbhp) or wbhp <= 0.0:
             lines.append(f"  '{well}' 'SHUT' 'BHP' 5* {safe_bhp:.2f} 1* 0 /")
@@ -1594,7 +1578,7 @@ def build_norne_restart_deck(
     if case_mode == "oracle_inj_bhp":
         for ev in sched.get("wconinje_events", []):
             ev_d = ev.get("date")
-            if ev_d is not None and t_cut_d < ev_d <= end_d and ev["well"] in frozen_inj_set:
+            if ev_d is not None and t_cut_d <= ev_d <= end_d and ev["well"] in frozen_inj_set:
                 inj_by_date[ev_d].append(ev)
 
     forecast_lines: List[str] = [
@@ -1609,6 +1593,13 @@ def build_norne_restart_deck(
     forecast_lines.append("")
 
     if case_mode == "oracle_inj_bhp":
+        step1_evs = inj_by_date.get(t_cut_d, [])
+        if step1_evs:
+            forecast_lines.append("WCONINJE")
+            for ev in step1_evs:
+                forecast_lines.append(ev["raw_record"])
+            forecast_lines.append("/")
+            forecast_lines.append("")
         for d in post_dates:
             forecast_lines.append("DATES")
             forecast_lines.append(f"  {format_eclipse_date(d)}")
@@ -1663,17 +1654,86 @@ def build_norne_restart_deck(
     out_file.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
     # Fail-fast zero-leakage assertion on every generated deck
-    verify_deck_zero_leakage(out_file, case_mode=case_mode, frozen_controls_df=frozen_controls_df)
+    verify_deck_zero_leakage(out_file, case_mode=case_mode, frozen_controls_df=frozen_controls_df, t_cut=t_cut_d)
     return out_file
+
+
+def _audit_pre_tcut_include(
+    inc_path: Path,
+    t_cut_d: Optional[dt.date],
+    first_post_date: Optional[dt.date],
+) -> None:
+    """Audit a pre-T_cut SCHEDULE INCLUDE file for Eclipse T_cut boundary leakage."""
+    if not inc_path.is_file():
+        raise ValueError(f"Referenced pre-T_cut INCLUDE file not found: {inc_path}")
+
+    trailing_forbidden = set(FORBIDDEN_POST_TCUT_KEYWORDS) | {"WCONPROD", "WCONINJE"}
+    lines = inc_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    i = 0
+    n = len(lines)
+    reached_tcut = False
+    seen_any_date = False
+    trailing_kws_after_last_date: List[str] = []
+
+    while i < n:
+        clean = strip_eclipse_comment(lines[i]).strip()
+        i += 1
+        if not clean:
+            continue
+        parts = clean.split(None, 1)
+        kw = parts[0].upper().rstrip("/")
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", kw):
+            continue
+        if kw == "END":
+            continue
+        if reached_tcut:
+            raise ValueError(
+                f"Post-T_cut keyword '{kw}' found after DATES T_cut ({t_cut_d}) in {inc_path}."
+            )
+        if kw == "DATES":
+            seen_any_date = True
+            trailing_kws_after_last_date = []
+            gen = iter_records(lines, i)
+            try:
+                while True:
+                    rec = next(gen)
+                    d = parse_eclipse_date(tokenize_record(rec))
+                    if d is None:
+                        continue
+                    if t_cut_d is not None:
+                        if d > t_cut_d:
+                            raise ValueError(
+                                f"Post-T_cut date {d} (> {t_cut_d}) found in pre-T_cut include {inc_path}."
+                            )
+                        if d == t_cut_d:
+                            reached_tcut = True
+                    elif first_post_date is not None and d >= first_post_date:
+                        raise ValueError(
+                            f"Post-T_cut date {d} (>= {first_post_date}) found in pre-T_cut include {inc_path}."
+                        )
+            except StopIteration as stop:
+                i = stop.value
+            continue
+        if seen_any_date and kw in trailing_forbidden:
+            trailing_kws_after_last_date.append(kw)
+
+    if t_cut_d is None and seen_any_date and trailing_kws_after_last_date:
+        raise ValueError(
+            f"Control/well keywords {trailing_kws_after_last_date} found after final DATES block "
+            f"in pre-T_cut include {inc_path}."
+        )
 
 
 def verify_deck_zero_leakage(
     deck_path: Path | str,
     case_mode: str,
     frozen_controls_df: pd.DataFrame,
+    t_cut: Optional[str | dt.date] = None,
 ) -> Dict[str, Any]:
-    """Audit a generated restart deck to guarantee zero post-``T_cut`` leakage & role integrity."""
-    text = Path(deck_path).read_text(encoding="utf-8", errors="replace")
+    """Audit a generated restart deck AND its pre-T_cut INCLUDE files for zero leakage & role integrity."""
+    deck_file = Path(deck_path).resolve()
+    t_cut_d = _coerce_date(t_cut) if t_cut is not None else None
+    text = deck_file.read_text(encoding="utf-8", errors="replace")
     if POST_TCUT_FORECAST_MARKER not in text:
         raise ValueError(f"Missing {POST_TCUT_FORECAST_MARKER!r} in {deck_path}.")
 
@@ -1689,6 +1749,7 @@ def verify_deck_zero_leakage(
     post_text = text.split(POST_TCUT_FORECAST_MARKER, 1)[1]
     post_lines = post_text.splitlines()
     seen_dates = False
+    first_post_date: Optional[dt.date] = None
     wconprod_wells: set[str] = set()
     wconinje_wells: set[str] = set()
     post_dates_wconinje_count = 0
@@ -1710,7 +1771,10 @@ def verify_deck_zero_leakage(
             gen = iter_records(post_lines, i)
             try:
                 while True:
-                    next(gen)
+                    rec = next(gen)
+                    d = parse_eclipse_date(tokenize_record(rec))
+                    if d is not None and (first_post_date is None or d < first_post_date):
+                        first_post_date = d
             except StopIteration as stop:
                 i = stop.value
             continue
@@ -1758,6 +1822,30 @@ def verify_deck_zero_leakage(
             f"Role violation in {deck_path}: unexpected WCONPROD={bad_prod}, unexpected WCONINJE={bad_inj}."
         )
 
+    # Audit every INCLUDE referenced in SCHEDULE before POST_TCUT_FORECAST_MARKER
+    pre_sched_text = "\n".join(sections.get("SCHEDULE", []))
+    pre_sched_lines = pre_sched_text.split(POST_TCUT_FORECAST_MARKER, 1)[0].splitlines()
+    audited_includes: List[str] = []
+    pi = 0
+    pn = len(pre_sched_lines)
+    while pi < pn:
+        clean = strip_eclipse_comment(pre_sched_lines[pi]).strip()
+        pi += 1
+        if not clean:
+            continue
+        parts = clean.split(None, 1)
+        kw = parts[0].upper().rstrip("/")
+        if kw == "INCLUDE":
+            inline_rest = parts[1] if len(parts) > 1 else ""
+            rec, pi = read_single_record(pre_sched_lines, pi, inline_rest=inline_rest, allow_unquoted_path=True)
+            toks = tokenize_record(rec) if rec else []
+            raw_inc = str(toks[0]).strip().strip("'") if toks and toks[0] is not None else ""
+            if raw_inc:
+                inc_p = Path(raw_inc)
+                resolved_inc = inc_p if inc_p.is_absolute() else (deck_file.parent / raw_inc)
+                _audit_pre_tcut_include(resolved_inc, t_cut_d=t_cut_d, first_post_date=first_post_date)
+                audited_includes.append(str(resolved_inc))
+
     return {
         "deck_path": str(deck_path),
         "case_mode": case_mode,
@@ -1765,6 +1853,7 @@ def verify_deck_zero_leakage(
         "wconinje_wells": sorted(wconinje_wells),
         "post_dates_wconinje_count": post_dates_wconinje_count,
         "forbidden_hits": forbidden_hits,
+        "audited_pre_tcut_includes": audited_includes,
         "verified": True,
     }
 
@@ -1782,7 +1871,7 @@ def _cumulative_from_vector_or_trapezoid(
 ) -> Tuple[np.ndarray, str]:
     """Return cumulative array aligned to ``t_days`` via exact vector or trapezoidal fallback."""
     if cum_col in df.columns:
-        vals = pd.to_numeric(df[cum_col], errors="coerce").ffill().bfill().fillna(0.0).to_numpy(dtype=np.float64)
+        vals = pd.to_numeric(df[cum_col], errors="coerce").ffill().fillna(0.0).to_numpy(dtype=np.float64)
         return vals, "cumulative_vector"
     if rate_col in df.columns:
         r = pd.to_numeric(df[rate_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
@@ -2031,6 +2120,23 @@ def extract_native_step_panel(
 # ---------------------------------------------------------------------------
 
 
+def _safe_period_weights(frame: pd.DataFrame) -> np.ndarray:
+    """Return clipped positive ``days_in_period`` weights, falling back to uniform 1.0."""
+    n = len(frame)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if "days_in_period" not in frame.columns:
+        return np.ones(n, dtype=np.float64)
+    w = np.clip(
+        pd.to_numeric(frame["days_in_period"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64),
+        0.0,
+        None,
+    )
+    if float(np.sum(w)) <= 0.0:
+        return np.ones(n, dtype=np.float64)
+    return w
+
+
 def compute_norne_opm_scoreboard(
     pred_panel: pd.DataFrame,
     obs_panel: pd.DataFrame,
@@ -2076,7 +2182,11 @@ def compute_norne_opm_scoreboard(
 
     is_oracle = case_name == "wconhist_oracle"
 
-    merged = obs_df[[time_col, "well", "days_in_period", "oil_rate_obs", "water_rate_obs", "liq_rate_obs", "wc_obs", "oil_vol_obs"]].merge(
+    obs_cols = [time_col, "well"]
+    if "days_in_period" in obs_df.columns:
+        obs_cols.append("days_in_period")
+    obs_cols.extend(["oil_rate_obs", "water_rate_obs", "liq_rate_obs", "wc_obs", "oil_vol_obs"])
+    merged = obs_df[obs_cols].merge(
         pred_df[[time_col, "well", "oil_rate_sim", "water_rate_sim", "liq_rate_sim", "wc_sim", "oil_vol_sim"]],
         on=[time_col, "well"],
         how="inner",
@@ -2100,21 +2210,27 @@ def compute_norne_opm_scoreboard(
             continue
         y_obs = g["oil_rate_obs"].to_numpy(dtype=np.float64)
         y_pred = g["oil_rate_sim"].to_numpy(dtype=np.float64)
-        oil_sum = float(np.sum(y_obs))
+        w_days = _safe_period_weights(g)
+        oil_denom = float(np.sum(w_days * y_obs))
         oil_wape = (
-            float(np.sum(np.abs(y_obs - y_pred)) / oil_sum * 100.0)
-            if (not is_oracle and oil_sum > 1e-9)
+            float(np.sum(w_days * np.abs(y_obs - y_pred)) / oil_denom * 100.0)
+            if (not is_oracle and oil_denom > 1e-9)
             else np.nan
         )
 
-        # Active-only oil rate WAPE (strictly steps where obs oil rate > 1.0 Sm3/d)
+        # Active-only oil rate WAPE (strictly steps where obs oil rate > 1.0 Sm3/d, day-weighted)
         act_oil_mask = y_obs > FLOWING_OIL_RATE_THRESHOLD_SM3D
-        if not is_oracle and bool(act_oil_mask.any()) and float(np.sum(y_obs[act_oil_mask])) > 1e-9:
-            act_oil_wape = float(
-                np.sum(np.abs(y_obs[act_oil_mask] - y_pred[act_oil_mask]))
-                / np.sum(y_obs[act_oil_mask])
-                * 100.0
-            )
+        if not is_oracle and bool(act_oil_mask.any()):
+            w_act = _safe_period_weights(g.loc[act_oil_mask])
+            act_denom = float(np.sum(w_act * y_obs[act_oil_mask]))
+            if act_denom > 1e-9:
+                act_oil_wape = float(
+                    np.sum(w_act * np.abs(y_obs[act_oil_mask] - y_pred[act_oil_mask]))
+                    / act_denom
+                    * 100.0
+                )
+            else:
+                act_oil_wape = np.nan
         else:
             act_oil_wape = np.nan
 
@@ -2125,12 +2241,25 @@ def compute_norne_opm_scoreboard(
         g_wc = g_wc_obs.loc[valid_wc_mask]
 
         if not g_wc.empty:
-            wc_mae = float(np.mean(np.abs(g_wc["wc_obs"].to_numpy(float) - g_wc["wc_sim"].to_numpy(float))) * 100.0)
-            pred_mean_wc = float(g_wc["wc_sim"].mean() * 100.0)
+            w_wc = _safe_period_weights(g_wc)
+            w_wc_sum = float(np.sum(w_wc))
+            wc_obs_arr = g_wc["wc_obs"].to_numpy(dtype=np.float64)
+            wc_sim_arr = g_wc["wc_sim"].to_numpy(dtype=np.float64)
+            wc_mae = float(np.sum(w_wc * np.abs(wc_obs_arr - wc_sim_arr)) / w_wc_sum * 100.0)
+            pred_mean_wc = float(np.sum(w_wc * wc_sim_arr) / w_wc_sum * 100.0)
         else:
             wc_mae = np.nan
             pred_mean_wc = np.nan
-        obs_mean_wc = float(g_wc_obs["wc_obs"].dropna().mean() * 100.0) if g_wc_obs["wc_obs"].notna().any() else np.nan
+        g_wc_obs_valid = g_wc_obs.loc[g_wc_obs["wc_obs"].notna()]
+        if not g_wc_obs_valid.empty:
+            w_obs_wc = _safe_period_weights(g_wc_obs_valid)
+            obs_mean_wc = float(
+                np.sum(w_obs_wc * g_wc_obs_valid["wc_obs"].to_numpy(dtype=np.float64))
+                / float(np.sum(w_obs_wc))
+                * 100.0
+            )
+        else:
+            obs_mean_wc = np.nan
 
         cum_obs_k = float(np.sum(g["oil_vol_obs"].to_numpy(dtype=np.float64)) / 1000.0)
         cum_pred_k = float(np.sum(g["oil_vol_sim"].to_numpy(dtype=np.float64)) / 1000.0)
@@ -2168,6 +2297,9 @@ def compute_norne_opm_scoreboard(
             "case_name": case_name,
             "cadence": cadence,
             "n_scored_wells": 0,
+            "n_wc_scored_wells": 0,
+            "n_wc_cont_scored_wells": 0,
+            "n_wc_periods_total": 0,
             "n_excluded_wells": n_excluded,
             "blind_oil_eligible": not is_oracle,
             "oil_mean_error_pct": np.nan,
@@ -2221,6 +2353,9 @@ def compute_norne_opm_scoreboard(
         "case_name": case_name,
         "cadence": cadence,
         "n_scored_wells": int(len(per_well_df)),
+        "n_wc_scored_wells": int(per_well_df["wc_mae_pts"].notna().sum()),
+        "n_wc_cont_scored_wells": int(cont_df["wc_mae_pts"].notna().sum()) if not cont_df.empty else 0,
+        "n_wc_periods_total": int(per_well_df["n_wc_periods"].sum()),
         "n_excluded_wells": n_excluded,
         "blind_oil_eligible": not is_oracle,
         "oil_mean_error_pct": oil_macro,
@@ -2260,7 +2395,7 @@ def verify_scoreboard_obs_conservation(
         if col not in b_df.columns:
             continue
         t_days = (b_df.index - b_df.index[0]).total_seconds().to_numpy(dtype=np.float64) / 86400.0
-        vals = pd.to_numeric(b_df[col], errors="coerce").ffill().bfill().fillna(0.0).to_numpy(dtype=np.float64)
+        vals = pd.to_numeric(b_df[col], errors="coerce").ffill().fillna(0.0).to_numpy(dtype=np.float64)
         d0 = (t_cut_ts - b_df.index[0]).total_seconds() / 86400.0
         d1 = (end_ts - b_df.index[0]).total_seconds() / 86400.0
         expected_ksm3 += (float(np.interp(d1, t_days, vals)) - float(np.interp(d0, t_days, vals))) / 1000.0

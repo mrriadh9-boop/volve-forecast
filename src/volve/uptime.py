@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -176,7 +177,9 @@ def build_calendar_uptime_dataset(
             w_end = pos - horizon_days
             u_t = float(uptime_arr[pos])
             b_t = float(booked_arr[pos])
-            oil_24h_eff = (b_t / u_t) if u_t > 0.0 else 0.0
+            raw_zero_hr_vol = b_t if (u_t <= 0.0 and b_t > 0.0) else 0.0
+            booked_actual = 0.0 if raw_zero_hr_vol > 0.0 else b_t
+            oil_24h_eff = (booked_actual / u_t) if u_t > 0.0 else 0.0
 
             w_feats.append(
                 [
@@ -217,7 +220,8 @@ def build_calendar_uptime_dataset(
                     "uptime_frac": u_t,
                     "on_stream_hrs": float(on_hrs_arr[pos]),
                     "is_active_target": int(is_act_arr[pos]),
-                    "booked_oil_actual": b_t,
+                    "booked_oil_actual": booked_actual,
+                    "raw_zero_hr_oil_vol": raw_zero_hr_vol,
                     "oil_24h_eff": float(oil_24h_eff),
                     "trailing_uptime_30d": float(u_30[w_end]),
                     "trailing_uptime_60d": float(u_60[w_end]),
@@ -234,6 +238,18 @@ def build_calendar_uptime_dataset(
 
     X = pd.DataFrame(feat_rows, columns=UPTIME_FEATURE_COLS)
     meta = pd.DataFrame(meta_rows)
+
+    q_mask = meta["raw_zero_hr_oil_vol"] > 0.0
+    if bool(q_mask.any()):
+        n_q = int(q_mask.sum())
+        vol_q = float(meta.loc[q_mask, "raw_zero_hr_oil_vol"].sum())
+        warnings.warn(
+            f"Quarantined {n_q} row(s) with ON_STREAM_HRS <= 0.0 and BORE_OIL_VOL > 0.0 "
+            f"(total {vol_q:.2f} Sm3 preserved in meta['raw_zero_hr_oil_vol']; "
+            f"booked_oil_actual zeroed to preserve exact Step 6C identity).",
+            UserWarning,
+            stacklevel=2,
+        )
 
     expected_win_end = meta["target_date"] - pd.Timedelta(days=horizon_days)
     assert (meta["win_end_date"] == expected_win_end).all(), "LEAK: uptime win_end_date != target_date - H!"

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pickle
 import shutil
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -1677,8 +1679,12 @@ def run_phase2_cv(
                     if payload.get("sig_hash") == sig_hash:
                         print(f"  [resume] Loaded Phase 2 CV variant '{name}' from {ckpt_path.name}", flush=True)
                         return payload["gru"], payload["tcn"], payload["gbr"]
-                except Exception:
-                    pass
+                except (OSError, ValueError, KeyError, EOFError, pickle.UnpicklingError) as exc:
+                    warnings.warn(
+                        f"Failed to load Phase 2 CV checkpoint {ckpt_path}: {type(exc).__name__}: {exc}. Recomputing.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
         print(
             f"  [Phase2 CV] Running '{name}' (decoupled={decoupled}, pruning={pruning}, "
@@ -2239,8 +2245,12 @@ def run_phase3_cv(
                     if payload.get("sig_hash") == sig_hash:
                         print(f"  [resume] Loaded Phase 3A CV '{horizon_tag}/{name}' from {ckpt_path.name}", flush=True)
                         return payload["gru"], payload["tcn"], payload["gbr"]
-                except Exception:
-                    pass
+                except (OSError, ValueError, KeyError, EOFError, pickle.UnpicklingError) as exc:
+                    warnings.warn(
+                        f"Failed to load Phase 3A CV checkpoint {ckpt_path}: {type(exc).__name__}: {exc}. Recomputing.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
         print(
             f"  [Phase3A CV {horizon_tag}] Running '{name}' (fs={feat_set}, dec={decoupled}, "

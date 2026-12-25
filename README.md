@@ -1,6 +1,6 @@
-# Equinor Volve & Norne Oil & Water Cut Forecasting (`v0.5.0`)
+# Equinor Volve & Norne Oil & Water Cut Forecasting (`v0.5.1`)
 
-Zero-leakage, multi-well probabilistic forecasting (**P90 / P50 / P10**) for the **Equinor Volve field** (North Sea, 2008–2016 — locked **`v0.4.0` baseline**) and a cross-field **Norne + OPM Flow** 3D black-oil reservoir simulation benchmark (**`v0.5.0`, Stop Line 2**), combining **asymmetric decoupled** sequence deep learning (**Quantile GRU** + **Causal Dilated TCN**), tabular gradient boosting (**Pooled Quantile HistGBR**), strictly causal **Capacitance-Resistance Modeling (CRMP)** + **Koval Fractional-Flow** reservoir physics, **Conformalized Quantile Regression with Adaptive Conformal Inference (CQR + ACI)**, a **2-Stage Calendar-Day Production Hurdle Model** (booked oil accounting), and **Correlated Portfolio Cumulative Monte Carlo** (`gaussian_ar1_bias`).
+Zero-leakage, multi-well probabilistic forecasting (**P90 / P50 / P10**) for the **Equinor Volve field** (North Sea, 2008–2016 — locked **`v0.4.0` baseline**) and a cross-field **Norne + OPM Flow** 3D black-oil reservoir simulation benchmark (**`v0.5.1`, Stop Line 2 hardened after Zero-Trust Audits Waves 1–4**), combining **asymmetric decoupled** sequence deep learning (**Quantile GRU** + **Causal Dilated TCN**), tabular gradient boosting (**Pooled Quantile HistGBR**), strictly causal **Capacitance-Resistance Modeling (CRMP)** + **Koval Fractional-Flow** reservoir physics, **Conformalized Quantile Regression with Adaptive Conformal Inference (CQR + ACI)**, a **2-Stage Calendar-Day Production Hurdle Model** (booked oil accounting), and **Clipped-Support Jensen-Centered Correlated Portfolio Cumulative Monte Carlo** (`gaussian_ar1_bias`).
 
 All feature engineering, target formulations, asymmetric decoupled/pruning/monotonic ablations, CRMP/Koval physics parameters, horizon-routing rules (`asym_decoupled_v1` at `H <= 30`, `joint_v3_crm_physics` at `H = 90`), uptime predictors, calibration hyperparameters, and residual correlation/drift parameters were selected strictly via **pre-cutoff cross-validation (`< 2015-06-01`)**. The blind test set (**`>= 2015-06-01`, 1,724 active well-days / 2,226 calendar well-days**) was evaluated only after locking choices.
 
@@ -46,7 +46,7 @@ All feature engineering, target formulations, asymmetric decoupled/pruning/monot
 3. **Asymmetric Decoupled Heads (`asym_decoupled_v1`) & Pre-Cutoff `H=90` Horizon Routing**
    - For `H <= 30`, Oil and Water Cut are trained as decoupled heads: Oil uses `prune_moderate` (dropping noisy WC Dynamics & PDG) + softplus monotonic quantiles (`mono=True`), while WC uses full unpruned features (`none`) + unconstrained quantiles (`mono=False`).
    - For `H = 90`, `evaluate_h90_promotion_gate()` routes Step 7B to `joint_v3_crm_physics` strictly from pre-cutoff `phase3_cv_h90.csv` (all 4 metrics beat `joint_v1_baseline_h90`).
-4. **Strict Zero-Leakage Protocol (Verified by 65 `pytest` Tests)**
+4. **Strict Zero-Leakage Protocol (Verified by 103 `pytest` Tests)**
    - Every sequence and uptime window satisfies `win_end_date == target_date - H` and lag gaps lie strictly in `[H, H + 10]` (with causal forward-fill fallback on `> 10d` shut-ins for calendar-day Stage-2 inference).
    - Scalers, sample weights, well-regime thresholds, CRMP & Koval physics models (re-fit per CV fold `< fold_val_start`), Stage-1 uptime models, and Portfolio MC residual correlation/AR(1)/persistent-bias (`phi`, `R`, `gamma`) fit exclusively pre-cutoff (`< 2015-06-01`).
    - Full non-crossing quantiles enforced (`0 <= P90 <= P50 <= P10`, water cut in `[0, 1]`).
@@ -66,7 +66,7 @@ All feature engineering, target formulations, asymmetric decoupled/pruning/monot
 .
 ├── .github/workflows/ci.yml              # GitHub Actions CI (Ubuntu, Python 3.12, CPU PyTorch + pytest)
 ├── .gitignore
-├── pyproject.toml                        # v0.5.0
+├── pyproject.toml                        # v0.5.1
 ├── requirements.txt
 ├── README.md
 ├── PROJECT_STATE.md                      # Compact living project state ledger (<= 150 lines)
@@ -88,7 +88,7 @@ All feature engineering, target formulations, asymmetric decoupled/pruning/monot
 ├── outputs/
 │   ├── tables/                           # Locked v0.4.0 Volve CSV scoreboards, CV logs, CRMP/Koval, Step 6C, MC, Step 7B
 │   ├── figures/                          # Locked v0.4.0 Volve PNG figures (Agg backend, 160 DPI)
-│   └── phase3b_norne/                    # v0.5.0 Norne OPM + Mode 1/Mode 2 CSVs, PNGs & handoff reports
+│   └── phase3b_norne/                    # v0.5.1 Norne OPM + Mode 1/Mode 2 CSVs, PNGs & handoff reports
 ├── src/volve/
 │   ├── config.py                         # Typed configs, splits, seeds, PRUNING_PRESETS, horizon routing
 │   ├── data.py                           # Excel loader, field WI, gauge audit, 24h normalization
@@ -247,6 +247,8 @@ python -m volve.norne_benchmark
 | **90d** | Continuous | `joint_v3_crm_physics` | `v3_crm_physics` | 29.1 | 36.7 | 36.8 | 26.1 | **26.1** | **+10.1%** | 7.8 | **6.1** | 6.5 | 8.5 |
 | **90d** | All 5 wells | `joint_v3_crm_physics` | `v3_crm_physics` | 31.0 | 40.0 | 38.1 | 28.2 | **28.0** | **+9.6%** | 7.9 | **6.4** | 6.6 | 8.1 |
 
+*Training-budget note (`W2-L9`):* Step 5 (`17.40%` Oil WAPE, `3.25 pts` WC) uses **5 seeds / 60 max epochs** (`patience=12`, `lr_patience=5`); Step 7B `H=30d` (`18.04%` Oil WAPE, `3.34 pts` WC) uses **3 seeds / 45 max epochs** (`patience=10`, `lr_patience=4`) for uniform cross-horizon parity across `7d`/`30d`/`90d`.
+
 ![Step 7B Multi-Horizon Decay](outputs/figures/step7b_horizon_decay.png)
 
 ### Operational Compute Profile (Colab Pro NVIDIA L4, 22 GB VRAM)
@@ -259,66 +261,75 @@ python -m volve.norne_benchmark
 | `SingleTCN_wc` (×5 seeds) | 40,371 | 6.0 – 10.6 s | **9.0 – 10.3 ms** |
 | `PooledQuantileHistGBR` (6 quantile trees) | — | 5.5 s | **62.4 ms** |
 
-*Automated verification & CI (`v0.5.0`):* **`83 passed` locally** (`python -m pytest -v`: 65 Volve + 12 Norne OPM + 6 Norne benchmark tests) and **`81 passed, 2 skipped` in CI mode** (`VOLVE_SKIP_REAL_DATA=1`, only the 2 real-Excel-gated tests skipped).
+*Automated verification & CI (`v0.5.1`):* **`103 passed` locally** (`python -m pytest -v`) and **`101 passed, 2 skipped` in CI mode** (`VOLVE_SKIP_REAL_DATA=1`, only the 2 real-Excel-gated tests in `tests/test_leakage.py` skipped).
 
 ---
 
-## Cross-Field Generalization & 3D Simulator Benchmark — Norne + OPM Flow (`v0.5.0`)
+## Cross-Field Generalization & 3D Simulator Benchmark — Norne + OPM Flow (`v0.5.1`)
 
-To test whether the same zero-leakage analytical physics and probabilistic ML stack generalizes beyond Volve — and to benchmark it directly against a **3D black-oil reservoir simulator (OPM Flow)** — **`v0.5.0` (Stop Line 2)** evaluates the public **Norne** field dataset (`NORNE_ATW2013.DATA`) under strict observed-history parity. Full tables and audit logs live in [`outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md`](outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md).
+To test whether the same zero-leakage analytical physics and probabilistic ML stack generalizes beyond Volve — and to benchmark it directly against a **3D black-oil reservoir simulator (OPM Flow)** — **`v0.5.1` (Stop Line 2, hardened across Sprints A–C)** evaluates the public **Norne** field dataset (`NORNE_ATW2013.DATA`) under strict observed-history parity. Full tables and audit logs live in [`outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md`](outputs/phase3b_norne/PHASE3B_BENCHMARK_HANDOFF.md).
 
 ### Cohort, Zero-Leakage & Conservation Parity
 - **Blind Split:** `T_cut = 2005-09-01`, `15` blind monthly steps (`2005-09-01 .. 2006-11-01`).
-- **Cohort:** `10` scored producers (`6` continuous: `B-2H`, `B-4DH`, `D-1CH`, `D-2H`, `E-1H`, `E-3CH`; `4` intermittent: `B-1H`, `B-3H`, `D-4AH`, `E-2AH`); **`4` excluded post-only/zero-pre-cutoff wells** (`B-1AH`, `B-1BH`, `D-3BH`, `K-3H`).
-- **Exact Ground-Truth Conservation:** **`field_cum_oil_obs_ksm3 = 3,450.44 kSm³`** (`3450.4446`) verified across **every row** of Mode 1 and Mode 2 (`tol = 0.001 kSm³`).
-- **Zero-Leakage Boundary:** Analytical and ML models consume **only** observed monthly producer/injector rates (never OPM-simulated oil rates, water cuts, or WBHP). `wconhist_oracle` is WC-only and excluded from oil rankings.
+- **Cohort:** `10` scored producers (`6` continuous: `B-2H`, `B-4DH`, `D-1CH`, `D-2H`, `E-1H`, `E-3CH`; `4` intermittent: `B-1H`, `B-3H`, `D-4AH`, `E-2AH`); **`4` excluded post-only/zero-pre-cutoff wells** (`B-1AH`, `B-1BH`, `D-3BH`, `K-3H`). `D-1H` is explicitly frozen `SHUT` (`max WOPR = 0.0`); `E-3CH` uses its observed `1.01325 bara` floor (Case 2 Step-1 `WBHP = 29.65 bara`).
+- **Exact Ground-Truth Conservation:** **`field_cum_oil_obs_ksm3 = 3,450.44 kSm³`** (`3450.444592`) verified across **every row** of Mode 1 and Mode 2 (`tol = 0.001 kSm³`).
+- **Zero-Leakage Boundary:** Analytical and ML models consume **only** observed monthly producer/injector rates (never OPM-simulated oil rates, water cuts, or WBHP). `wconhist_oracle` is WC-only and excluded from oil rankings. Case 3 Step-1 (`2005-09-14`) oracle injection matches `HIST` (`F-1H: 9392.15 vs. 9392.15`, `F-4H: 30.19 vs. 30.19`).
 
 ### Mode 1 — 15-Month Open-Loop from `T_cut` (Direct OPM Flow Parity)
 
 | Case | Oil Cont (6w, %) | Oil Vol-Wtd (10w, %) | WC Cont (6w, pts) | WC All-10 (pts) | Field Cum Err (%) | Runtime (s) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `wconhist_oracle` *(WC-only)* | — | — | 13.01 | 12.15 | — | 298.72 |
-| `opm_blind_bhp_frozen_inj` | 45.31% | 54.79% | 13.28 | 11.93 | +12.17% | 327.08 |
-| `opm_blind_lrat_frozen_inj` | 44.97% | 51.60% | 13.06 | 12.20 | -4.26% | 328.06 |
-| `opm_oracle_inj_bhp` | **42.75%** | **51.04%** | 12.80 | **11.67** | **+1.15%** | 329.69 |
-| `naive_frozen_tcut` | 98.80% | 105.05% | 12.14 | 18.87 | +85.46% | 0.02 |
-| `arps_dca_open_loop` | 63.67% | 82.67% | 12.14 | 18.87 | +49.50% | 0.05 |
-| `crmp_koval_open_loop_frozen_inj` | 60.64% | 77.07% | **10.76** | 18.59 | +14.90% | **0.26** |
-| `crmp_koval_open_loop_oracle_inj` | 60.44% | 74.58% | **10.61** | 18.41 | +6.59% | 0.30 |
+| `wconhist_oracle` *(WC-only)* | — | — | 13.01 | 12.14 | — | 215.42 |
+| `opm_blind_bhp_frozen_inj` | 45.51% | 54.79% | 13.28 | 11.92 | +12.17% | 240.25 |
+| `opm_blind_lrat_frozen_inj` | 45.12% | 51.58% | 13.06 | 12.19 | -4.24% | 249.63 |
+| `opm_oracle_inj_bhp` | **42.94%** | **51.06%** | 12.79 | **11.65** | **+1.07%** | 255.27 |
+| `naive_frozen_tcut` | 99.10% | 105.05% | 12.14 | 18.89 | +85.46% | 0.02 |
+| `arps_dca_open_loop` | 63.89% | 82.67% | 12.14 | 18.89 | +49.50% | 0.05 |
+| `crmp_koval_open_loop_frozen_inj` | 64.90% | 78.99% | **10.01** | 18.28 | +13.01% | **0.35** |
+| `crmp_koval_open_loop_oracle_inj` | 65.44% | 79.25% | **9.50** | 17.93 | +6.85% | 0.39 |
 
-*Runtimes pulled verbatim from [`outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv`](outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv): OPM Flow reflects 4-rank CPU High-RAM Colab (`298.72 s` history checkpoint + `28.36–30.97 s` restarts); CRMP+Koval/DCA/Naive reflect local Windows GTX 1650.*
+*Runtimes pulled verbatim from [`outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv`](outputs/phase3b_norne/norne_mode1_open_loop_scoreboard.csv): OPM Flow reflects Sprint B 4-rank CPU High-RAM Colab (`215.42 s` history checkpoint + `24.83–39.85 s` restarts); CRMP+Koval/DCA/Naive reflect local Windows GTX 1650. All 8/8 non-fallback producers converged (`status == 0`, `koval_converged == True`) with differentiated `f_ij` weights after column-scaled SLSQP (`W3-B2`/`W4-04`).*
 
-- **Physics vs. Operational Schedule Split:** Replacing frozen pre-cutoff injection controls with the true post-`T_cut` injection schedule cuts OPM Flow cumulative oil error from **`+12.17%` to `+1.15%`** (and CRMP+Koval from `+14.90%` to `+6.59%`), isolating schedule uncertainty from reservoir physics.
-- **Speed vs. Accuracy Tradeoff:** `CRMP+Koval Frozen` runs in **`0.262 s` vs. `327.08 s`** for OPM Flow (**`~1,246×` faster**), beats OPM on **continuous-well WC (`10.76` vs. `13.28 pts`)**, while OPM Flow leads open-loop oil (`45.31%` vs. `60.64%` Cont) and all-10 WC (`11.93` vs. `18.59 pts`).
+- **Physics vs. Operational Schedule Split:** Replacing frozen pre-cutoff injection controls with the true post-`T_cut` injection schedule cuts OPM Flow cumulative oil error from **`+12.17%` to `+1.07%`** (and CRMP+Koval from `+13.01%` to `+6.85%`), isolating schedule uncertainty from reservoir physics.
+- **Speed vs. Accuracy Tradeoff:** `CRMP+Koval Frozen` runs in **`0.350 s` vs. `240.25 s`** for OPM Flow (**`~686×` faster**), beats OPM on **continuous-well WC (`10.01` vs. `13.28 pts`; oracle inj `9.50` vs. `12.79 pts`)**, while OPM Flow leads open-loop oil (`45.51%` vs. `64.90%` Cont) and all-10 WC (`11.92` vs. `18.28 pts`).
 
 ![Norne Mode 1 Open-Loop OPM vs CRMP+Koval](outputs/phase3b_norne/norne_mode1_opm_vs_crmp_field_and_wells.png)
 
 ### Mode 2 — Rolling Causal Multi-Horizon (`H=1m` & `H=3m`, Blind Test, GTX 1650)
 
-> *Stage-2 Active-Transition Note (Phase 3B-A2.1):* Mode 2 Stage-2 oil models are trained strictly on active-to-active monthly rate transitions (`oil_actual > 1.0` and `anchor_oil > 1.0` Sm³/d, matching Volve Stage-2 parity and eliminating all `+6..+8` zero-anchor target spikes), while blind evaluation scores all `15` months × `10` wells (conserving `field_cum_oil_obs_ksm3 = 3,450.44 kSm³`) and reports both active-month and full-calendar CQR+ACI coverage.
+> *Sprint C Hardening (`v0.5.1`):* Mode 2 Stage-2 oil models train strictly on active-to-active monthly transitions (`oil_actual > 1.0` & `anchor_oil > 1.0`, target clipped `[-8.5, 2.0]`, `val_start`-fit neural CRMP features); CQR+ACI scores resolved active-to-active transitions causally with `max_oil_cap = 2.5 × max_train_oil_rate` (`17,584 Sm³/d`; max observed `oil_P10_cal = 10,383 Sm³/d`); monthly Portfolio MC uses pre-cutoff calibrated OOF, excludes shut-ins from `_z`, and applies clipped-support Jensen centering (`max |drift| = 2.21%`); **all 7 models score identical `n_wc_scored_wells = 10` (`117` periods at `H=1m`, `115` at `H=3m`)**.
 
-| Horizon | Model | Oil Cont (6w, %) | Active-Only All-10 (%) | WC Cont / All-10 (pts) | Field Cum Err (%) | CQR Oil Act / Cal Cov (%) | CQR WC Cov (%) | MC `P90–P10` (kSm³, In?) | Runtime (s) |
+| Horizon | Model | Oil Cont (6w, %) | Active-Only All-10 (%) | WC Cont / All-10 (pts) | Field Cum Err (%) | CQR Oil A2A / Act (%) | CQR WC Cov (%) | MC `P90–P10` (kSm³, Drift, In?) | Runtime (s) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`H=1m`** | `rolling_naive` | 26.72% | 47.53% | 2.75 / 5.65 | +8.77% | — | — | — | 0.01 |
-| **`H=1m`** | `rolling_dca` | **25.84%** | **45.75%** | 2.75 / 5.65 | **+3.18%** | — | — | — | 0.01 |
-| **`H=1m`** | `rolling_crmp_koval` | 27.70% | 61.42% | 3.81 / 6.46 | -3.89% | — | — | — | 0.23 |
-| **`H=1m`** | `Q-HistGBR` | 31.79% | 57.62% | 2.65 / 5.17 | +13.77% | 76.9% / 60.0% | 80.3% | 3,530–4,388 (No) | 1.25 |
-| **`H=1m`** | `Q-GRU` | 29.53% | 58.05% | 2.67 / 5.05 | +5.99% | 84.6% / 66.0% | 85.5% | **3,164–4,120 (Yes)** | 7.04 |
-| **`H=1m`** | `Q-TCN` | 31.19% | 55.83% | 3.11 / **4.76** | +12.11% | 81.2% / 63.3% | 88.9% | **3,299–4,667 (Yes)** | 8.20 |
-| **`H=1m`** | **`Blend (50/25/25)`** | 29.80% | 54.99% | **2.62** / 4.88 | +9.46% | **81.2% / 63.3%** | **86.3%** | **3,301–4,315 (Yes)** | 16.50 |
-| **`H=3m`** | `rolling_naive` | 51.55% | 69.87% | 6.31 / 15.89 | +29.21% | — | — | — | 0.01 |
-| **`H=3m`** | `rolling_dca` | 45.16% | 65.78% | 6.31 / 15.89 | +13.92% | — | — | — | 0.01 |
-| **`H=3m`** | `rolling_crmp_koval` | 44.08% | 63.48% | 7.44 / 17.07 | **-6.59%** | — | — | — | 0.28 |
-| **`H=3m`** | `Q-HistGBR` | **43.77%** | **54.59%** | 6.11 / **7.61** | +22.86% | 85.5% / 66.7% | 87.0% | **3,131–4,433 (Yes)** | 1.38 |
-| **`H=3m`** | `Q-GRU` | 44.71% | 56.53% | **5.14** / 9.30 | +12.41% | 85.5% / 66.7% | 77.4% | **2,515–4,664 (Yes)** | 4.42 |
-| **`H=3m`** | `Q-TCN` | 49.39% | 59.80% | 7.73 / 13.55 | +26.03% | 85.5% / 66.7% | 84.3% | **2,869–5,158 (Yes)** | 9.52 |
-| **`H=3m`** | **`Blend (50/25/25)`** | 44.95% | 56.27% | 5.83 / 9.72 | +18.43% | **84.6% / 66.0%** | **80.0%** | **2,800–4,558 (Yes)** | 15.33 |
+| **`H=1m`** | `rolling_naive` | 26.67% | 47.58% | 2.75 / 5.06 | +8.77% | — | — | — | <0.01 |
+| **`H=1m`** | `rolling_dca` | **25.81%** | **45.84%** | 2.75 / 5.06 | **+3.18%** | — | — | — | <0.01 |
+| **`H=1m`** | `rolling_crmp_koval` | 42.26% | 58.45% | 3.80 / 5.84 | +8.51% | — | — | — | 0.36 |
+| **`H=1m`** | `Q-HistGBR` | 29.00% | 54.05% | **2.60** / 5.18 | +4.22% | 77.1% / 73.5% | 82.1% | **3,325–4,062** (`+2.2%`, Yes) | 1.38 |
+| **`H=1m`** | `Q-GRU` | 30.67% | 49.40% | 2.61 / 5.06 | +4.31% | 83.5% / 79.5% | 82.9% | **3,139–4,056** (`-0.5%`, Yes) | 6.92 |
+| **`H=1m`** | `Q-TCN` | 31.37% | 57.77% | 2.84 / **4.67** | +11.46% | 83.5% / 77.8% | 87.2% | **3,335–4,511** (`+1.2%`, Yes) | 10.31 |
+| **`H=1m`** | **`Blend (50/25/25)`** | 29.63% | 51.74% | 2.63 / 4.93 | +6.08% | **80.7% / 76.9%** | **85.5%** | **3,286–4,086** (`+0.1%`, Yes) | 18.61 |
+| **`H=3m`** | `rolling_naive` | 51.69% | 69.99% | 6.30 / **7.64** | +29.21% | — | — | — | <0.01 |
+| **`H=3m`** | `rolling_dca` | 45.25% | 65.86% | 6.30 / **7.64** | +13.92% | — | — | — | <0.01 |
+| **`H=3m`** | `rolling_crmp_koval` | 53.21% | 69.62% | 7.36 / 8.55 | **+1.06%** | — | — | — | 0.37 |
+| **`H=3m`** | `Q-HistGBR` | **41.98%** | **52.77%** | 6.36 / 7.72 | +19.27% | 82.2% / 77.8% | 87.8% | 3,522–4,640 (`-1.8%`, No) | 1.48 |
+| **`H=3m`** | `Q-GRU` | 43.00% | 54.98% | **5.56** / 9.56 | +11.19% | 84.1% / 78.6% | 73.9% | **3,065–4,914** (`0.0%`, Yes) | 4.66 |
+| **`H=3m`** | `Q-TCN` | 48.67% | 59.14% | 6.15 / 10.53 | +20.67% | 81.3% / 75.2% | 81.7% | **3,439–5,252** (`+1.6%`, Yes) | 6.87 |
+| **`H=3m`** | **`Blend (50/25/25)`** | 43.47% | 54.76% | 5.65 / 9.10 | +15.58% | **80.4% / 75.2%** | **80.9%** | **3,336–4,873** (`+0.3%`, Yes) | 13.01 |
 
-- **Honest Small-Sample Boundary:** With only `94` pre-cutoff monthly steps, **Rolling DCA leads `H=1m` oil (`25.84%` vs. Blend `29.80%`)**, while **ML wins water cut at both horizons (`4.76–5.17` vs. `5.65 pts` All-10 at `H=1m`; `Q-HistGBR/Q-GRU/Blend` `7.61–9.72` vs. `15.89 pts` All-10 at `H=3m`, with `Q-TCN` `13.55 pts`)**, **overtakes Naive/DCA on `H=3m` active oil (`54.6–56.3%` vs. `65.8–69.9%` active-only All-10; `Q-HistGBR` `43.77%` Cont)**, and delivers **calibrated intervals (`7/8` Portfolio MC bands enclosing actual `3,450.44 kSm³`: `4/4` at `H=3m`, `3/4` at `H=1m`)**.
-- **Pre-Cutoff 3-Fold CV (`2004-03 .. 2005-08`, `< T_cut`):** `H=1m` Cont Oil `Q-GRU 27.28%`, `Blend 28.04%` vs. `Naive 22.84%` (WC `Q-HistGBR 4.37` / `Blend 4.49` vs. `Naive 4.78 pts`); `H=3m` Cont Oil `Q-TCN 43.04%`, `Blend 44.09%` vs. `Naive 42.83%` (WC `Q-HistGBR 12.60` / `Blend 13.03` vs. `Naive 13.67 pts`).
-- **`D-1CH` Water-Cut Recovery:** OPM Flow over-predicts `D-1CH` WC (`77.04%` vs. observed `29.49%`, **`47.56 pts`** MAE; `wconhist_oracle` `41.28 pts`), whereas data-driven **`CRMP+Koval Frozen` (`4.98 pts`, `26.81%`)** and Mode 2 ML (**`4.09–4.23 pts` at `H=1m`**, **`5.31–6.54 pts` at `H=3m`**, Blend `4.17` / `5.75 pts`) recover the observed water-cut trajectory directly from history.
+- **Honest Small-Sample Boundary:** With only `94` pre-cutoff monthly steps, **Rolling DCA leads `H=1m` oil (`25.81%` vs. Blend `29.63%`)**, while **ML leads `H=3m` oil (`Q-HistGBR 41.98%`, `Blend 43.47%` Cont vs. `DCA 45.25%` / `Naive 51.69%`; active-only All-10 `52.77–54.76%` vs. `65.86–69.99%`)** and **continuous-well WC at both horizons (`2.60–2.63` vs. `2.75 pts` at `H=1m`; `Q-GRU 5.56` / `Blend 5.65` vs. `6.30 pts` at `H=3m`)**. Once `W3-H2` restores WC parity (`10/10` wells, `115/115` periods), `rolling_naive`/`rolling_dca` `H=3m` All-10 WC drops from the inflated `15.89 pts` to **`7.64 pts`** (matching `Q-HistGBR 7.72 pts`, ahead of `Blend 9.10 pts`). Calibrated intervals enclose **`3,450.44 kSm³` in `7/8` Portfolio MC runs** (`4/4` at `H=1m`, `3/4` at `H=3m`, genuine `73.1–80.7%` width reduction).
+- **Pre-Cutoff 3-Fold CV (`2004-03 .. 2005-08`, CV-window regimes, `9` WC wells / `140` & `136` periods):** `H=1m` Cont Oil `DCA 21.94%`, `Naive 22.55%`, `Blend 26.82%` (`WC Cont`: `Q-HistGBR 2.31`, `Blend 2.49` vs. `Naive 2.55 pts`); `H=3m` Cont Oil `DCA 35.77%`, `CRMP+Koval 36.15%`, `Blend 38.48%` (`WC Cont`: `Q-HistGBR 5.51`, `Blend 5.84` vs. `Naive 6.47 pts`).
+- **`D-1CH` Water-Cut Recovery:** OPM Flow over-predicts `D-1CH` WC (`77.04%` vs. observed `29.48%`, **`47.56 pts`** MAE; `wconhist_oracle` `41.29 pts`), whereas data-driven **`CRMP+Koval Frozen` (`4.91 pts`, `27.12%`)** and Mode 2 ML (**`4.06–4.19 pts` at `H=1m`**, **`5.64–6.60 pts` at `H=3m`**, Blend `4.14` / `5.76 pts`) recover the observed water-cut trajectory directly from history.
 
 ![Norne Mode 2 Rolling CQR+ACI and Compute Tradeoff](outputs/phase3b_norne/norne_mode2_rolling_cqr_and_runtime.png)
+
+---
+
+## Methodological Disclosures & Known Scientific Limitations
+
+1. **Volve `PRUNING_PRESETS` Provenance (`W2-H1`):** Feature pruning presets in `src/volve/config.py` (`prune_moderate` for the decoupled Oil head) were informed by Phase 1 Step 7A blind-test permutation importance before clearing pre-cutoff Phase 3A CV (`18.75%` vs. `18.81%`). Accordingly, **`v0.3.0` (`joint_v1`, zero pruning: `17.82%` Oil / `3.30 pts` WC)** should be cited as the **strictly blind Volve primary baseline**, while **`v0.4.0` (`asym_decoupled_v1`: `17.40%` / `3.25 pts`)** is a Phase-1-informed ablation.
+2. **Step 5 vs. Step 7B `H=30d` Training-Budget Footnote (`W2-L9`):** Step 5 (`17.40%` Oil / `3.25 pts` WC) trains 5 seeds for up to 60 epochs (`patience=12`), whereas Step 7B `H=30d` (`18.04%` / `3.34 pts`) trains 3 seeds for up to 45 epochs (`patience=10`) to match `7d` and `90d` budgets identically.
+3. **0D Physics & Deck Observability Limits:** On Volve, `15/9-F-12` suffered permanent PDG failure post-`2010-10-11` (`J_bhp = 0.0`, `r2_liq_train = -0.079`), young wells saturate Koval `K = 25.0` (`F-11`, `F-15 D`) using produced-liquid throughput `W` rather than allocated injected water, and 3/5 wells hit `tau_bounds`. On Norne, `WWIRH == 0` requires extracting achieved injection from OPM `Case 0` (`WWIT`/`WGIT`, with `C-1H` 600-bara BHP-capped on `78/281` pre-`T_cut` steps); 10-well CRMP mass-balance (`sum_j f_ij <= 1.0`) omits ~10 abandoned older producers; WAG `Bg = 0.004 rm³/Sm³` linearly approximates 3-phase black-oil gas dissolution; and `E-3CH` carries an atmospheric `1.01325 bara` `WCONHIST` artifact in `NORNE_ATW2013.DATA`.
+4. **Portfolio MC & Stage-2 Scope Assumptions:** Both daily and monthly Portfolio MC use a Gaussian copula on **active-rate-only** residuals (omitting shut-in/uptime uncertainty) and estimate persistent bias `gamma` from small block counts (`3` 90-day blocks on Volve, `max_gamma = 0.25`; 3-month blocks on Norne). Volve `step6_portfolio_mc_oof_validation.csv` uses bidirectional leave-window-out splits inside pre-cutoff OOF (`< 2015-06-01`), `val_oof_predictions.csv` carries mild early-stop optimism into CQR warmup, Step 6C invokes the extended shut-in fallback on `186 / 2,226` calendar rows, and Norne Mode 2 handles young-well cold starts (`E-2AH`, `E-3CH`) without a Stage-1 monthly uptime model.
 
 ---
 

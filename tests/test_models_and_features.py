@@ -89,6 +89,7 @@ def test_target_transform_roundtrip(target_mode):
 
 
 def test_torch_models_and_pinball_loss():
+    torch.manual_seed(0)
     x = torch.randn(16, 30, 15)
     s = torch.randn(16, 8)
     y = torch.randn(16, 2)
@@ -362,3 +363,135 @@ def test_rolling_dca_cache_roundtrip_and_invalidation(tmp_path):
     meta_mod["anchor_oil"] = 1200.0
     p3 = dca2.predict_cached(prod, meta_mod, cache_path=cache_path)
     assert np.all(p3 > p1)
+
+
+def test_predict_torch_model_restores_cudnn_deterministic_on_exception(monkeypatch):
+    """CPU-safe monkeypatched test proving cudnn.deterministic toggles False and restores True even on error."""
+    seen_flags = []
+
+    class _ExplodingConv(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv1d(15, 4, kernel_size=1)
+
+        def forward(self, x_seq, x_stat):
+            seen_flags.append(torch.backends.cudnn.deterministic)
+            raise RuntimeError("boom during forward")
+
+    # Monkeypatch device type check via a mock cuda availability + tensor .to() bypass on CPU
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    class _FakeCudaDevice:
+        type = "cuda"
+
+    orig_to = torch.Tensor.to
+    orig_mod_to = torch.nn.Module.to
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr(torch.nn.Module, "to", lambda self, *args, **kwargs: self)
+
+    prev = torch.backends.cudnn.deterministic
+    try:
+        torch.backends.cudnn.deterministic = True
+        x = np.zeros((4, 30, 15), dtype=np.float32)
+        s = np.zeros((4, 8), dtype=np.float32)
+        with pytest.raises(RuntimeError, match="boom during forward"):
+            predict_torch_model(_ExplodingConv(), x, s, _FakeCudaDevice())  # type: ignore[arg-type]
+        assert seen_flags == [False]
+        assert torch.backends.cudnn.deterministic is True
+    finally:
+        torch.backends.cudnn.deterministic = prev
+        monkeypatch.setattr(torch.Tensor, "to", orig_to)
+        monkeypatch.setattr(torch.nn.Module, "to", orig_mod_to)
+
+
+def test_rolling_dca_lag_date_cache_invalidation_t_end_and_prod_df_mutation(tmp_path):
+    """Verify lag_date hashing, t_end consistency (+ NaT fallback), prod_df invalidation, and corrupt-cache warning."""
+    dates = pd.date_range("2014-01-01", periods=180, freq="D")
+    t = np.arange(180, dtype=np.float64)
+    prod = pd.DataFrame(
+        {
+            "NPD_WELL_BORE_NAME": "SYN-F-11",
+            "DATEPRD": dates,
+            "is_active": 1.0,
+            "oil_24h": 1500.0 * (1.0 + 0.5 * 0.01 * t) ** (-1.0 / 0.5),
+        }
+    )
+    td = pd.date_range("2014-03-15", periods=40, freq="D")
+    meta_lag_a = pd.DataFrame(
+        {
+            "well": "SYN-F-11",
+            "target_date": td,
+            "win_end_date": td - pd.Timedelta(days=30),
+            "lag_date": td - pd.Timedelta(days=30),
+            "anchor_oil": 900.0,
+        }
+    )
+    meta_lag_b = meta_lag_a.copy()
+    meta_lag_b["lag_date"] = td - pd.Timedelta(days=38)
+
+    dca = RollingCausalDCABaseline(window_active_days=120, mode="hyperbolic", anchor_mode="lag_date")
+    fp_a = dca._dca_fingerprint(prod, meta_lag_a)
+    fp_b = dca._dca_fingerprint(prod, meta_lag_b)
+    assert fp_a != fp_b, "lag_date shift must change SHA-256 fingerprint!"
+
+    cache_path = tmp_path / "dca_lag_cache.pkl"
+    pa = dca.predict_cached(prod, meta_lag_a, cache_path=cache_path)
+    pb = dca.predict_cached(prod, meta_lag_b, cache_path=cache_path)
+    assert not np.allclose(pa, pb)
+    assert np.all(pb < pa)
+
+    # Check shifted-hyperbolic t_end consistency vs. manual reference on row 0 of meta_lag_b
+    dca.fit(prod)
+    row0 = meta_lag_b.iloc[0]
+    k = int(np.searchsorted(dca.well_history["SYN-F-11"][0], np.datetime64(row0["win_end_date"]), side="right"))
+    s0 = max(0, k - 120)
+    d_sub = dca.well_history["SYN-F-11"][0][s0:k]
+    y_sub = dca.well_history["SYN-F-11"][1][s0:k]
+    t_sub = ((d_sub - d_sub[0]) / np.timedelta64(1, "D")).astype(np.float64)
+    best_b, best_di = dca._fit_window(t_sub, np.log(np.clip(y_sub, 1.0, None)))
+    t_end_lag = float((np.datetime64(row0["lag_date"]) - d_sub[0]) / np.timedelta64(1, "D"))
+    dt_lag = float((row0["target_date"] - row0["lag_date"]).days)
+    if best_b > 0.0:
+        d_end = best_di / (1.0 + best_b * best_di * t_end_lag)
+        exp_q = 900.0 * (1.0 + best_b * d_end * dt_lag) ** (-1.0 / best_b)
+    else:
+        exp_q = 900.0 * np.exp(-best_di * dt_lag)
+    assert pb[0] == pytest.approx(exp_q, abs=1e-9)
+
+    # NaT lag_date falls back cleanly to win_end_date
+    meta_nat = meta_lag_a.iloc[[0]].copy()
+    meta_nat["lag_date"] = pd.NaT
+    p_nat = dca.predict(meta_nat)
+    assert np.isfinite(p_nat[0]) and p_nat[0] == pytest.approx(pa[0], abs=1e-9)
+
+    # Mutating prod_df invalidates BOTH on-disk cache AND in-memory well_history
+    prod_mut = prod.copy()
+    prod_mut["oil_24h"] = 1500.0 * np.exp(-0.012 * t)
+    p_mut = dca.predict_cached(prod_mut, meta_lag_a, cache_path=cache_path)
+    assert not np.allclose(p_mut, pa)
+    # Subsequent direct predict() uses the newly fitted prod_mut history
+    p_mut_direct = dca.predict(meta_lag_a)
+    np.testing.assert_allclose(p_mut_direct, p_mut, atol=1e-12)
+
+    # Corrupted cache file emits UserWarning and recomputes cleanly
+    cache_path.write_bytes(b"not a valid pickle")
+    with pytest.warns(UserWarning, match="Failed to load RollingCausalDCABaseline cache"):
+        p_rec = dca.predict_cached(prod_mut, meta_lag_a, cache_path=cache_path)
+    np.testing.assert_allclose(p_rec, p_mut, atol=1e-12)
+
+
+def test_step7a_feature_group_map_includes_anchor_oil_and_gap():
+    """Confirm anchor_oil/log_anchor_oil and gap_norm/gap_days map to canonical Step 7A groups."""
+    from volve.config import get_feature_groups
+
+    groups = get_feature_groups(
+        seq_names=["on_hrs"],
+        static_names=["log_anchor_oil", "anchor_oil", "gap_norm", "gap_days"],
+        n_wells_oh=2,
+        tab_names=["anchor_oil", "log_anchor_oil", "gap_norm", "gap_days"],
+    )
+    assert groups["Rate & On-Stream"]["stat"] == [2, 3]
+    assert set(groups["Rate & On-Stream"]["tab"]) == {"anchor_oil", "log_anchor_oil"}
+    assert groups["Cyclic Shut-In/Restart"]["stat"] == [4, 5]
+    assert set(groups["Cyclic Shut-In/Restart"]["tab"]) == {"gap_norm", "gap_days"}

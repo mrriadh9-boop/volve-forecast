@@ -17,6 +17,7 @@ from volve.norne_benchmark import (
     calibrate_norne_cqr_aci,
     fit_predict_norne_ml_split,
     run_mode1_open_loop_benchmark,
+    run_mode2_rolling_benchmark,
     simulate_monthly_correlated_cumulative_oil,
 )
 
@@ -348,3 +349,193 @@ def test_active_period_oil_training_mask_excludes_shutin_and_zero_anchor() -> No
             assert float(pdf["oil_vol_obs"].sum()) == pytest.approx(expected_obs_vol, abs=1e-6), mn
             assert (pdf["oil_P90_low"] <= pdf["oil_P50_mid"] + 1e-9).all(), mn
             assert (pdf["oil_P50_mid"] <= pdf["oil_P10_high"] + 1e-9).all(), mn
+
+
+def test_monthly_portfolio_mc_adversarial_wide_band_no_p50_collapse() -> None:
+    """Adversarial 990x wide bands + shut-in OOF rows must not collapse monthly MC P50."""
+    wells = ["W-1", "W-2", "W-3"]
+    oof_months = pd.date_range("2004-09-01", "2005-08-01", freq="MS")
+    pred_months = pd.date_range("2005-09-01", "2006-08-01", freq="MS")
+
+    oof_rows = []
+    for wi, w in enumerate(wells):
+        for ti, m in enumerate(oof_months):
+            is_shutin = (wi == 2 and ti in (2, 3, 4))
+            act = 0.0 if is_shutin else 1000.0 * (1.0 + 0.08 * np.sin(ti + wi))
+            oof_rows.append(
+                {
+                    "well": w,
+                    "target_date": m,
+                    "days_in_period": float(m.days_in_month),
+                    "has_started": True,
+                    "anchor_oil": 1000.0,
+                    "oil_actual": act,
+                    "oil_vol_obs": act * float(m.days_in_month),
+                    "oil_P90_low": 700.0,
+                    "oil_P50_mid": 1000.0,
+                    "oil_P10_high": 1300.0,
+                    "oil_P90_cal": 1.0,
+                    "oil_P10_cal": 990000.0,
+                }
+            )
+    pred_rows = []
+    for w in wells:
+        for m in pred_months:
+            pred_rows.append(
+                {
+                    "well": w,
+                    "target_date": m,
+                    "days_in_period": float(m.days_in_month),
+                    "has_started": True,
+                    "anchor_oil": 1000.0,
+                    "oil_actual": 1000.0,
+                    "oil_vol_obs": 1000.0 * float(m.days_in_month),
+                    "oil_P90_low": 700.0,
+                    "oil_P50_mid": 1000.0,
+                    "oil_P10_high": 1300.0,
+                    "oil_P90_cal": 1.0,
+                    "oil_P10_cal": 990000.0,
+                }
+            )
+    mc = simulate_monthly_correlated_cumulative_oil(
+        pd.DataFrame(pred_rows), pd.DataFrame(oof_rows), n_sims=1500, seed=42
+    )
+    assert mc["mc_p90_ksm3"] <= mc["mc_p50_ksm3"] <= mc["mc_p10_ksm3"]
+    assert abs(mc["mc_p50_drift_pct"]) < 5.0, (
+        f"Monthly MC wide-band P50 collapse detected: {mc['mc_p50_drift_pct']:.2f}%"
+    )
+
+
+def test_monthly_crmp_koval_convergence_and_zero_injection() -> None:
+    """Scaled monthly CRMP+Koval must converge with non-flat weights and warn/zero on zero injection."""
+    months = pd.date_range("2001-01-01", periods=48, freq="MS")
+    days_arr = np.array([float(m.days_in_month) for m in months], dtype=np.float64)
+    rng = np.random.default_rng(123)
+
+    # Realistic O(10^4) Sm3/d injector rates with distinct temporal profiles
+    i1 = 12000.0 + 4000.0 * np.sin(np.arange(48) / 3.0) + 1500.0 * (np.arange(48) >= 18)
+    i2 = 8000.0 + 3500.0 * np.cos(np.arange(48) / 4.5) - 2000.0 * (np.arange(48) >= 24)
+    inj_df = pd.DataFrame(
+        {
+            "month_start": months,
+            "days_in_period": days_arr,
+            "winj_rate::INJ-1": i1,
+            "ginj_rate::INJ-1": 0.0,
+            "tot_inj_rate::INJ-1": i1,
+            "winj_rate::INJ-2": i2,
+            "ginj_rate::INJ-2": 0.0,
+            "tot_inj_rate::INJ-2": i2,
+            "field_winj_rate": i1 + i2,
+            "field_ginj_rate": 0.0,
+            "field_tot_inj_rate": i1 + i2,
+        }
+    )
+
+    from volve.physics import _crm_exp_filter
+
+    tau_true = 3.0
+    a = np.exp(-1.0 / tau_true)
+    q_w1 = 4000.0 * np.exp(-np.arange(48) / tau_true) + 0.55 * _crm_exp_filter(i1, tau_true) + 0.05 * _crm_exp_filter(i2, tau_true)
+    q_w1 = np.clip(q_w1 + rng.normal(0.0, 80.0, size=48), 50.0, None)
+    q_w2 = 2500.0 * np.exp(-np.arange(48) / tau_true) + 0.05 * _crm_exp_filter(i1, tau_true) + 0.50 * _crm_exp_filter(i2, tau_true)
+    q_w2 = np.clip(q_w2 + rng.normal(0.0, 80.0, size=48), 50.0, None)
+    obs_rows = []
+    for w, q_arr in (("P-1", q_w1), ("P-2", q_w2)):
+        for t, m in enumerate(months):
+            wc = float(np.clip(0.10 + 0.012 * t, 0.05, 0.85))
+            obs_rows.append(
+                {
+                    "month_start": m,
+                    "days_in_period": days_arr[t],
+                    "well": w,
+                    "oil_rate_obs": q_arr[t] * (1.0 - wc),
+                    "water_rate_obs": q_arr[t] * wc,
+                    "liq_rate_obs": q_arr[t],
+                    "wc_obs": wc,
+                    "oil_vol_obs": q_arr[t] * (1.0 - wc) * days_arr[t],
+                    "water_vol_obs": q_arr[t] * wc * days_arr[t],
+                }
+            )
+    obs_df = pd.DataFrame(obs_rows)
+    model = MonthlyCRMPKovalModel().fit(obs_df, inj_df, eval_wells=["P-1", "P-2"], fit_cutoff="2005-01-01")
+    for w in ("P-1", "P-2"):
+        p = model.params[w]
+        assert p.converged is True
+        assert p.opt_status == 0
+        assert p.koval_converged is True
+        assert p.r2_liq_train > 0.70
+        fvals = list(p.f_weights.values())
+        assert (max(fvals) - min(fvals)) > 0.15, f"Flat degenerate weights for {w}: {p.f_weights}"
+
+    # Degenerate all-zero injection MUST emit UserWarning and force f_weights == 0.0
+    inj_zero = inj_df.copy()
+    for c in inj_zero.columns:
+        if c not in ("month_start", "days_in_period"):
+            inj_zero[c] = 0.0
+    with pytest.warns(UserWarning, match="zero-variance|zero-injection"):
+        model_z = MonthlyCRMPKovalModel().fit(obs_df, inj_zero, eval_wells=["P-1", "P-2"], fit_cutoff="2005-01-01")
+    for w in ("P-1", "P-2"):
+        assert all(v == 0.0 for v in model_z.params[w].f_weights.values())
+
+
+def test_mode2_wc_scored_wells_parity_baselines_vs_ml() -> None:
+    """All 7 Mode 2 models must score identical n_wc_scored_wells and n_wc_periods_total."""
+    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42, seed=21)
+    # Force an intermittent well to be shut-in at m - H across blind window so baselines would drop it without carry-forward
+    obs_mut = obs_df.copy()
+    months = sorted(obs_mut["month_start"].unique())
+    for ti in (29, 30, 31, 32):
+        m = (obs_mut["well"] == "W-INTERM") & (obs_mut["month_start"] == months[ti])
+        obs_mut.loc[m, ["oil_rate_obs", "water_rate_obs", "liq_rate_obs", "oil_vol_obs", "water_vol_obs"]] = 0.0
+        obs_mut.loc[m, "wc_obs"] = np.nan
+
+    res = run_mode2_rolling_benchmark(
+        obs_mut,
+        inj_df,
+        horizons=(1, 3),
+        eval_wells=wells,
+        excluded_wells=("EX-1",),
+        t_cut="2005-09-01",
+        cv_folds=(("2004-09-01", "2005-02-01"), ("2005-03-01", "2005-08-01")),
+        regime_map=rmap,
+        seeds=(42,),
+        max_epochs=3,
+        mc_n_sims=100,
+    )
+    sb = res["scoreboard_df"]
+    for H in (1, 3):
+        sub = sb.loc[sb["horizon_months"] == H]
+        assert len(sub) == 7
+        assert set(sub["n_wc_scored_wells"].unique()) == {len(wells)}, (
+            f"H={H}: mismatched n_wc_scored_wells={sub[['case_name','n_wc_scored_wells']].to_dict('records')}"
+        )
+        assert sub["n_wc_periods_total"].nunique() == 1, (
+            f"H={H}: mismatched n_wc_periods_total={sub[['case_name','n_wc_periods_total']].to_dict('records')}"
+        )
+
+
+def test_mode2_dynamic_val_start_custom_tcut() -> None:
+    """Custom t_cut != 2005-09-01 must derive val_start_blind & CV folds dynamically (W4-07, W3-M1)."""
+    custom_tcut = "2004-06-01"
+    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42, t_cut=custom_tcut, seed=31)
+    res = run_mode2_rolling_benchmark(
+        obs_df,
+        inj_df,
+        horizons=(1,),
+        eval_wells=wells,
+        excluded_wells=("EX-1",),
+        t_cut=custom_tcut,
+        cv_folds=None,
+        regime_map=rmap,
+        seeds=(42,),
+        max_epochs=3,
+        mc_n_sims=100,
+    )
+    audit = res["mask_audit_by_h"][1]
+    assert audit["val_start_blind"] == "2003-12-01"
+    assert audit["blind"]["n_tr_oil_nn_active"] > 0
+    assert audit["blind"]["n_va_oil_nn_active"] > 0
+    assert set(audit["cv_regime_map"].keys()) == set(wells)
+    sb = res["scoreboard_df"]
+    expected_obs = float(obs_df.loc[obs_df["month_start"] >= pd.Timestamp(custom_tcut), "oil_vol_obs"].sum() / 1000.0)
+    assert np.allclose(sb["field_cum_oil_obs_ksm3"].to_numpy(dtype=float), expected_obs, atol=1e-3)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -730,6 +731,32 @@ class RollingCausalDCABaseline:
         self.d_max = float(d_max)
         self.anchor_mode = anchor_mode
         self.well_history: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        self._prod_fingerprint: Optional[str] = None
+
+    def _prod_df_fingerprint(
+        self,
+        prod_df: pd.DataFrame,
+        max_date: Optional[pd.Timestamp] = None,
+    ) -> str:
+        """SHA-256 fingerprint over active production rows (optionally bounded by ``max_date``)."""
+        h = hashlib.sha256()
+        mask = prod_df["oil_24h"].notna() & (prod_df["oil_24h"] > 0)
+        if "is_active" in prod_df.columns:
+            mask = mask & (prod_df["is_active"] == 1.0)
+        act = prod_df.loc[mask].copy()
+        if len(act) > 0:
+            act["DATEPRD"] = pd.to_datetime(act["DATEPRD"])
+            if max_date is not None:
+                act = act[act["DATEPRD"] <= max_date]
+            if len(act) > 0:
+                act = act.sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"])
+                ad_days = (act["DATEPRD"] - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int64)
+                ao = np.round(act["oil_24h"].to_numpy(dtype=np.float64), 6)
+                h.update(f"p={len(act)}".encode("utf-8"))
+                h.update("|".join(act["NPD_WELL_BORE_NAME"].astype(str).tolist()).encode("utf-8"))
+                h.update(ad_days.tobytes())
+                h.update(ao.tobytes())
+        return h.hexdigest()
 
     def fit(self, prod_df: pd.DataFrame) -> "RollingCausalDCABaseline":
         """Store sorted active-day histories per well (zero fitting across future dates)."""
@@ -745,6 +772,7 @@ class RollingCausalDCABaseline:
                 w["DATEPRD"].to_numpy(),
                 w["oil_24h"].to_numpy(dtype=np.float64),
             )
+        self._prod_fingerprint = self._prod_df_fingerprint(prod_df)
         return self
 
     def _fit_window(self, t_days: np.ndarray, log_y: np.ndarray) -> Tuple[float, float]:
@@ -821,7 +849,8 @@ class RollingCausalDCABaseline:
             best_b, best_di = self._fit_window(t_days, log_y)
 
             if self.anchor_mode == "lag_date" and has_lag_date:
-                ref_ts = pd.Timestamp(row.lag_date)
+                lg_raw = pd.Timestamp(row.lag_date)
+                ref_ts = lg_raw if pd.notna(lg_raw) else we_ts
             else:
                 ref_ts = we_ts
             dt = max(0.0, float((td_ts - ref_ts).days))
@@ -829,13 +858,14 @@ class RollingCausalDCABaseline:
             if best_b <= 0.0:
                 out[i] = max(0.0, q_anchor * float(np.exp(-best_di * dt)))
             else:
-                t_end = max(0.0, float((we_np - d_sub[0]) / np.timedelta64(1, "D")))
+                ref_np = np.datetime64(ref_ts)
+                t_end = max(0.0, float((ref_np - d_sub[0]) / np.timedelta64(1, "D")))
                 d_end = best_di / (1.0 + best_b * best_di * t_end)
                 out[i] = max(0.0, q_anchor * float((1.0 + best_b * d_end * dt) ** (-1.0 / best_b)))
         return out
 
     def _dca_fingerprint(self, prod_df: pd.DataFrame, meta_df: pd.DataFrame) -> str:
-        """SHA-256 fingerprint over DCA params, target rows, and causal active history."""
+        """SHA-256 fingerprint over DCA params, target rows (incl. lag_date), and causal active history."""
         h = hashlib.sha256()
         params_str = (
             f"w={self.window_active_days}|min={self.min_fit_days}|mode={self.mode}|"
@@ -852,25 +882,18 @@ class RollingCausalDCABaseline:
             h.update(wells_str.encode("utf-8"))
             h.update(td_days.tobytes())
             h.update(we_days.tobytes())
+            if "lag_date" in meta_df.columns:
+                lg_ts = pd.to_datetime(meta_df["lag_date"])
+                lg_days = (lg_ts - pd.Timestamp("1970-01-01")).dt.days.fillna(-999999999).to_numpy(dtype=np.int64)
+                h.update(b"|lag|")
+                h.update(lg_days.tobytes())
             h.update(anc.tobytes())
             max_we = we_ts.max()
         else:
             max_we = pd.Timestamp.min
 
-        mask = prod_df["oil_24h"].notna() & (prod_df["oil_24h"] > 0)
-        if "is_active" in prod_df.columns:
-            mask = mask & (prod_df["is_active"] == 1.0)
-        act = prod_df.loc[mask].copy()
-        if len(act) > 0:
-            act["DATEPRD"] = pd.to_datetime(act["DATEPRD"])
-            act = act[act["DATEPRD"] <= max_we].sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"])
-            if len(act) > 0:
-                ad_days = (act["DATEPRD"] - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int64)
-                ao = np.round(act["oil_24h"].to_numpy(dtype=np.float64), 4)
-                h.update(f"p={len(act)}".encode("utf-8"))
-                h.update("|".join(act["NPD_WELL_BORE_NAME"].astype(str).tolist()).encode("utf-8"))
-                h.update(ad_days.tobytes())
-                h.update(ao.tobytes())
+        h.update(b"|prod|")
+        h.update(self._prod_df_fingerprint(prod_df, max_date=max_we).encode("utf-8"))
         return h.hexdigest()
 
     def predict_cached(
@@ -880,6 +903,7 @@ class RollingCausalDCABaseline:
         cache_path: Optional[Path | str] = None,
     ) -> np.ndarray:
         """Predict with atomic joblib caching keyed by SHA-256 fingerprint of params & inputs."""
+        prod_fp = self._prod_df_fingerprint(prod_df)
         fp = self._dca_fingerprint(prod_df, meta_df)
         if cache_path is not None:
             cp = Path(cache_path)
@@ -891,10 +915,18 @@ class RollingCausalDCABaseline:
                         and payload.get("fingerprint") == fp
                         and len(payload.get("preds", ())) == len(meta_df)
                     ):
+                        if self._prod_fingerprint != prod_fp:
+                            self.well_history = {}
+                            self._prod_fingerprint = None
                         return np.asarray(payload["preds"], dtype=np.float64)
-                except Exception:
-                    pass
-        if not self.well_history:
+                except (OSError, ValueError, KeyError, EOFError) as exc:
+                    warnings.warn(
+                        f"Failed to load RollingCausalDCABaseline cache from {cp}: "
+                        f"{type(exc).__name__}: {exc}. Recomputing.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+        if not self.well_history or self._prod_fingerprint != prod_fp:
             self.fit(prod_df)
         preds = self.predict(meta_df)
         if cache_path is not None:

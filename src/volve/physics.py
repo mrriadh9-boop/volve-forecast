@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -109,6 +110,8 @@ class CRMPProducerParams:
     use_bhp: bool
     r2_liq_train: float
     n_active_fit: int
+    converged: bool = True
+    opt_status: int = 0
 
 
 @dataclass
@@ -171,11 +174,21 @@ class CRMPModel:
             if col in inj_pre.columns:
                 I_full[:, ii] = inj_pre[col].reindex(cal_pre, fill_value=0.0).to_numpy(dtype=np.float64, copy=True)
 
+        global_inj_active = [bool(np.max(np.abs(I_full[:, ii])) > 1e-12) for ii in range(n_inj)]
+        if n_inj > 0 and not all(global_inj_active):
+            zero_injs = [inj_wells[ii] for ii, ok in enumerate(global_inj_active) if not ok]
+            warnings.warn(
+                f"CRMPModel.fit detected zero-injection column(s) before {self.fit_cutoff}: "
+                f"{zero_injs}. Forcing connectivity weights f_ij = 0.0 for these injectors.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         tau_lo, tau_hi = float(self.tau_bounds[0]), float(self.tau_bounds[1])
         tau_starts = tuple(float(np.clip(t0, tau_lo, tau_hi)) for t0 in (15.0, 45.0, 120.0, 250.0))
 
         wells = sorted(prod_pre["NPD_WELL_BORE_NAME"].astype(str).unique().tolist())
-        fitted_stage1: Dict[str, Tuple[float, float, np.ndarray, float, bool]] = {}
+        fitted_stage1: Dict[str, Tuple[float, float, np.ndarray, float, bool, bool, int, List[bool]]] = {}
         well_linear: Dict[str, Tuple[np.ndarray, np.ndarray, bool, float, int]] = {}
         fallback_params: Dict[str, CRMPProducerParams] = {}
 
@@ -234,6 +247,7 @@ class CRMPModel:
                 dp_dt = np.zeros(len(idx), dtype=np.float64)
 
             t_arr = np.arange(len(idx), dtype=np.float64)
+            well_inj_active = [bool(np.max(np.abs(I_full[:pos1, ii])) > 1e-12) for ii in range(n_inj)]
 
             def _resid(params: np.ndarray) -> np.ndarray:
                 tau = float(params[0])
@@ -242,31 +256,48 @@ class CRMPModel:
                 J = float(params[-1]) if use_bhp else 0.0
                 qh = q0 * np.exp(-t_arr / tau)
                 for ii in range(n_inj):
-                    if fs[ii] != 0.0:
+                    if well_inj_active[ii] and fs[ii] != 0.0:
                         qh += float(fs[ii]) * _crm_exp_filter(I_full[:, ii], tau)[pos0:pos1]
                 if use_bhp and J != 0.0:
                     qh += J * _crm_exp_filter(-tau * dp_dt, tau)
                 return qh[is_act] - y_obs
 
+            x0_f = [0.15 if well_inj_active[ii] else 0.0 for ii in range(n_inj)]
             best_res = None
             for tau0 in tau_starts:
-                x0 = [tau0, q0_init] + [0.15] * n_inj + ([1.0] if use_bhp else [])
+                x0 = [tau0, q0_init] + x0_f + ([1.0] if use_bhp else [])
                 lb = [tau_lo, 0.0] + [0.0] * n_inj + ([0.0] if use_bhp else [])
                 ub = [tau_hi, max(3.0 * q_max, 100.0)] + [1.0] * n_inj + ([self.j_max] if use_bhp else [])
                 res = least_squares(_resid, x0, bounds=(lb, ub), max_nfev=250)
                 if best_res is None or res.cost < best_res.cost:
                     best_res = res
 
+            stage1_ok = bool(best_res.success)  # type: ignore[union-attr]
+            stage1_status = int(best_res.status)  # type: ignore[union-attr]
+            if not stage1_ok:
+                warnings.warn(
+                    f"CRMPModel Stage-1 least_squares did not converge for well '{w}' "
+                    f"(status={stage1_status}, message={getattr(best_res, 'message', '')!r}).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
             p = best_res.x  # type: ignore[union-attr]
             tau_fit = float(np.clip(p[0], tau_lo, tau_hi))
             q0_fit = float(max(0.0, p[1]))
             f_fit = np.clip(p[2 : 2 + n_inj].astype(np.float64), 0.0, 1.0)
+            for ii in range(n_inj):
+                if not well_inj_active[ii]:
+                    f_fit[ii] = 0.0
             J_fit = float(max(0.0, p[-1])) if use_bhp else 0.0
-            fitted_stage1[w] = (tau_fit, q0_fit, f_fit, J_fit, use_bhp)
+            fitted_stage1[w] = (tau_fit, q0_fit, f_fit, J_fit, use_bhp, stage1_ok, stage1_status, well_inj_active)
 
             cols = [np.exp(-t_arr / tau_fit)[is_act]]
             for ii in range(n_inj):
-                cols.append(_crm_exp_filter(I_full[:, ii], tau_fit)[pos0:pos1][is_act])
+                if well_inj_active[ii]:
+                    cols.append(_crm_exp_filter(I_full[:, ii], tau_fit)[pos0:pos1][is_act])
+                else:
+                    cols.append(np.zeros(n_act, dtype=np.float64))
             cols.append(_crm_exp_filter(-tau_fit * dp_dt, tau_fit)[is_act] if use_bhp else np.zeros(n_act))
             A = np.column_stack(cols)
             well_linear[w] = (A, y_obs, use_bhp, q_max, n_act)
@@ -280,11 +311,15 @@ class CRMPModel:
             x0_all: List[float] = []
             bounds: List[Tuple[float, float]] = []
             for w in opt_wells:
-                _, q0_fit, f_fit, J_fit, use_bhp = fitted_stage1[w]
+                _, q0_fit, f_fit, J_fit, use_bhp, _, _, well_inj_active = fitted_stage1[w]
                 _, _, _, q_max, _ = well_linear[w]
-                x0_all.extend([q0_fit] + [float(v) for v in f_fit] + [J_fit if use_bhp else 0.0])
+                x0_all.extend(
+                    [q0_fit]
+                    + [float(f_fit[ii]) if well_inj_active[ii] else 0.0 for ii in range(n_inj)]
+                    + [J_fit if use_bhp else 0.0]
+                )
                 bounds.append((0.0, max(3.0 * q_max, 100.0)))
-                bounds.extend([(0.0, 1.0)] * n_inj)
+                bounds.extend([(0.0, 1.0) if well_inj_active[ii] else (0.0, 0.0) for ii in range(n_inj)])
                 bounds.append((0.0, self.j_max) if use_bhp else (0.0, 0.0))
 
             if n_inj > 0:
@@ -323,8 +358,19 @@ class CRMPModel:
                     constraints=cons,
                     options={"maxiter": 300, "ftol": 1e-10},
                 )
+                stage2_ok = bool(res_c.success)
+                stage2_status = int(res_c.status)
+                if not stage2_ok:
+                    warnings.warn(
+                        f"CRMPModel Stage-2 SLSQP did not converge "
+                        f"(status={stage2_status}, message={getattr(res_c, 'message', '')!r}).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
                 x_sol = np.asarray(res_c.x, dtype=np.float64)
             else:
+                stage2_ok = True
+                stage2_status = 0
                 x_sol = np.asarray(x0_all, dtype=np.float64)
 
             # Build allocation matrix (n_w, n_inj) and guarantee exact column mass-balance <= 1.0
@@ -332,11 +378,15 @@ class CRMPModel:
             q0_vec = np.zeros(n_w, dtype=np.float64)
             J_vec = np.zeros(n_w, dtype=np.float64)
             for wi_idx, w in enumerate(opt_wells):
+                _, _, _, _, _, _, _, well_inj_active = fitted_stage1[w]
                 s = wi_idx * stride
                 th = x_sol[s : s + stride]
                 q0_vec[wi_idx] = max(0.0, float(th[0]))
                 if n_inj > 0:
                     f_mat[wi_idx] = np.clip(th[1 : 1 + n_inj], 0.0, 1.0)
+                    for ii in range(n_inj):
+                        if not global_inj_active[ii] or not well_inj_active[ii]:
+                            f_mat[wi_idx, ii] = 0.0
                 J_vec[wi_idx] = max(0.0, float(th[-1])) if well_linear[w][2] else 0.0
 
             for ii in range(n_inj):
@@ -346,6 +396,10 @@ class CRMPModel:
             for wi_idx, w in enumerate(opt_wells):
                 tau_fit = fitted_stage1[w][0]
                 use_bhp = fitted_stage1[w][4]
+                stage1_ok = fitted_stage1[w][5]
+                stage1_status = fitted_stage1[w][6]
+                well_conv = bool(stage1_ok and stage2_ok)
+                well_status = 0 if well_conv else (stage2_status if not stage2_ok else stage1_status)
                 A, y_obs, _, _, n_act = well_linear[w]
                 th = np.concatenate([[q0_vec[wi_idx]], f_mat[wi_idx], [J_vec[wi_idx]]])
                 r = A @ th - y_obs
@@ -361,6 +415,8 @@ class CRMPModel:
                     use_bhp=bool(use_bhp),
                     r2_liq_train=float(r2),
                     n_active_fit=int(n_act),
+                    converged=well_conv,
+                    opt_status=well_status,
                 )
 
         # Strict invariant assertions
@@ -417,6 +473,8 @@ class KovalProducerParams:
     W_max_fit: float
     wc_mae_train_pts: float
     n_active_fit: int
+    converged: bool = True
+    opt_status: int = 0
 
 
 @dataclass
@@ -516,6 +574,16 @@ class KovalFractionalFlowModel:
                     if best_res is None or res.cost < best_res.cost:
                         best_res = res
 
+            kov_ok = bool(best_res.success)  # type: ignore[union-attr]
+            kov_status = int(best_res.status)  # type: ignore[union-attr]
+            if not kov_ok:
+                warnings.warn(
+                    f"KovalFractionalFlowModel least_squares did not converge for well '{ws}' "
+                    f"(status={kov_status}, message={getattr(best_res, 'message', '')!r}).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
             K_fit = float(best_res.x[0])  # type: ignore[union-attr]
             Vp_fit = float(best_res.x[1])  # type: ignore[union-attr]
             pred_wc = self.koval_fw(W / max(Vp_fit, 1e-6), K_fit)
@@ -527,6 +595,8 @@ class KovalFractionalFlowModel:
                 W_max_fit=W_max,
                 wc_mae_train_pts=wc_mae,
                 n_active_fit=n_act,
+                converged=kov_ok,
+                opt_status=kov_status,
             )
         return self
 
@@ -635,7 +705,7 @@ def compute_crmp_features(
         kp = koval_model.producer_params.get(ws)
         tau_j = float(cp.tau_days) if cp is not None else 90.0
         K_val = float(kp.K_val) if kp is not None else 2.0
-        V_p = float(max(kp.V_p, 1.0)) if kp is not None else max(float(cum_liq[-1]), 1e5)
+        V_p = float(max(kp.V_p, 1.0)) if kp is not None else 1e5
 
         eff_inj = _well_eff_inj_series(inj_idx_df, cp, idx, smooth_prefix="wi_30d::")
         liq_30_arr = liq_30d.to_numpy(dtype=np.float64, copy=True)

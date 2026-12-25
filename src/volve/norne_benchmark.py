@@ -13,8 +13,11 @@ Two explicitly separated modes share the exact Phase 3B-A1.1 monthly volume-weig
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import re
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -27,11 +30,14 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.preprocessing import StandardScaler
 
 from volve.calibration import (
+    MC_LOG_CLIP_HI,
+    MC_LOG_CLIP_LO,
+    _cap_mc_log_scales,
+    _clipped_split_lognormal_log_shift,
     _enforce_raw_monotonicity,
     _extract_log_scales,
     _project_psd_corr,
     _project_psd_cov,
-    _split_lognormal_log_shift,
     apply_causal_cqr_aci,
 )
 from volve.config import ModelConfig, seed_everything
@@ -112,13 +118,42 @@ NORNE_REGIME_MAP: Dict[str, str] = {
 # Approximate reservoir gas formation volume factor (rm3/Sm3) at ~250 bar for WAG voidage equivalence
 BG_RES_EQUIV: float = 0.004
 
-# Verified Colab CPU High-RAM (4-rank MPI) wall-clock seconds: (history_ckpt_sec, restart_sec, total_sec)
+# Verified Sprint B Colab CPU High-RAM wall-clock seconds: (history_ckpt_sec, restart_sec, total_sec)
 OPM_RUNTIME_SEC: Dict[str, Tuple[float, float, float]] = {
-    "wconhist_oracle": (298.72, 0.0, 298.72),
-    "opm_blind_bhp_frozen_inj": (298.72, 28.36, 327.08),
-    "opm_blind_lrat_frozen_inj": (298.72, 29.34, 328.06),
-    "opm_oracle_inj_bhp": (298.72, 30.97, 329.69),
+    "wconhist_oracle": (215.42, 0.0, 215.42),
+    "opm_blind_bhp_frozen_inj": (215.42, 24.83, 240.25),
+    "opm_blind_lrat_frozen_inj": (215.42, 34.21, 249.63),
+    "opm_oracle_inj_bhp": (215.42, 39.85, 255.27),
 }
+
+# Symmetric target / inverse log1p-delta bounds for Mode 2 Stage-2 oil training (W3-M4)
+OIL_DELTA_CLIP_LO: float = -8.5
+OIL_DELTA_CLIP_HI: float = 2.0
+
+
+def _load_opm_runtime_sec(opm_dir: Optional[Path | str]) -> Dict[str, Tuple[float, float, float]]:
+    """Parse Sprint B OPM case timings from PHASE3B_NORNE_OPM_REPORT.md when available."""
+    timings = dict(OPM_RUNTIME_SEC)
+    if opm_dir is None:
+        return timings
+    report_path = Path(opm_dir) / "PHASE3B_NORNE_OPM_REPORT.md"
+    if not report_path.is_file():
+        return timings
+    try:
+        text = report_path.read_text(encoding="utf-8")
+        m = re.search(r"Case Timings \(s\):\s*`(\{[^}]+\})`", text)
+        if m:
+            parsed = ast.literal_eval(m.group(1))
+            if isinstance(parsed, dict) and "case0_hist_ref" in parsed:
+                h_sec = float(parsed["case0_hist_ref"])
+                timings["wconhist_oracle"] = (h_sec, 0.0, h_sec)
+                for cn in ("opm_blind_bhp_frozen_inj", "opm_blind_lrat_frozen_inj", "opm_oracle_inj_bhp"):
+                    if cn in parsed:
+                        r_sec = float(parsed[cn])
+                        timings[cn] = (h_sec, r_sec, h_sec + r_sec)
+    except (OSError, ValueError, SyntaxError, TypeError):
+        pass
+    return timings
 
 # Pre-cutoff 3-fold expanding CV windows (strictly < 2005-09-01; 6 months each)
 DEFAULT_CV_FOLDS: Tuple[Tuple[str, str], ...] = (
@@ -266,12 +301,14 @@ def _make_pred_row(
     oil_rate: float,
     liq_rate: float,
     wc: float,
+    allow_zero_liq_wc: bool = False,
 ) -> Dict[str, Any]:
     """Construct a standardized prediction row compatible with ``compute_norne_opm_scoreboard``."""
     o = max(0.0, float(oil_rate)) if np.isfinite(oil_rate) else 0.0
     l = max(o, float(liq_rate)) if np.isfinite(liq_rate) else o
     w = max(0.0, l - o)
-    wc_out = float(np.clip(wc, 0.0, 1.0)) if (l > 1e-9 and np.isfinite(wc)) else np.nan
+    has_wc = (l > 1e-9 or allow_zero_liq_wc) and np.isfinite(wc)
+    wc_out = float(np.clip(wc, 0.0, 1.0)) if has_wc else np.nan
     return {
         "month_start": month_start,
         "days_in_period": float(days_in_period),
@@ -302,6 +339,10 @@ class MonthlyCRMPKovalParams:
     V_p: float
     koval_fallback: bool
     wc_mae_train_pts: float
+    converged: bool = True
+    opt_status: int = 0
+    koval_converged: bool = True
+    koval_opt_status: int = 0
 
 
 @dataclass
@@ -349,6 +390,19 @@ class MonthlyCRMPKovalModel:
         inj_aligned = inj_pre.set_index("month_start").reindex(months_pre)[inj_cols].fillna(0.0)
         I_mat = inj_aligned.to_numpy(dtype=np.float64)
 
+        global_inj_active = [
+            bool(np.max(np.abs(I_mat[:, j])) > 1e-12 and np.std(I_mat[:, j]) > 1e-12)
+            for j in range(n_inj)
+        ]
+        if n_inj > 0 and not all(global_inj_active):
+            zero_injs = [self.injector_wells[j] for j, ok in enumerate(global_inj_active) if not ok]
+            warnings.warn(
+                f"MonthlyCRMPKovalModel.fit detected zero-variance/zero-injection column(s) "
+                f"before {self.fit_cutoff}: {zero_injs}. Forcing f_weights = 0.0 for these injectors.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         raw_f_matrix = np.zeros((len(eval_wells), n_inj), dtype=np.float64)
         temp_info: Dict[str, Dict[str, Any]] = {}
 
@@ -360,7 +414,7 @@ class MonthlyCRMPKovalModel:
             act_mask = q_liq > FLOWING_OIL_RATE_THRESHOLD_SM3D
             n_act = int(act_mask.sum())
 
-            # ---- CRMP Liquid Fit ----
+            # ---- CRMP Liquid Fit (column-scaled, objective-normalized SLSQP) ----
             if n_act < self.min_crm_active_months or n_inj == 0:
                 last_q = float(q_liq[act_mask][-1]) if n_act > 0 else 0.0
                 temp_info[w] = {
@@ -368,6 +422,8 @@ class MonthlyCRMPKovalModel:
                     "q0": last_q,
                     "f": np.zeros(n_inj, dtype=np.float64),
                     "crm_fb": True,
+                    "crm_ok": True,
+                    "crm_status": 0,
                     "r2": np.nan,
                     "n_act": n_act,
                     "m0": 0,
@@ -382,43 +438,112 @@ class MonthlyCRMPKovalModel:
                 t_idx = np.arange(len(q_sub), dtype=np.float64)
                 y_fit = q_sub[act_sub]
                 y_mean = float(np.mean(y_fit))
+                y_scale = max(y_mean, 1.0)
+                y_norm = y_fit / y_scale
+                n_fit = float(len(y_fit))
                 denom = float(np.sum((y_fit - y_mean) ** 2))
 
+                best_ok = False
                 best_sse = float("inf")
                 best_tau = 3.0
                 best_q0 = float(q_sub[0])
                 best_f = np.zeros(n_inj, dtype=np.float64)
-
-                # Bounded SLSQP enforcing q0 >= 0, f_ij >= 0, sum_i f_ij <= 1.5 per producer
-                bounds = [(0.0, None)] + [(0.0, 1.0)] * n_inj
-                cons = ({"type": "ineq", "fun": lambda x: 1.5 - float(np.sum(x[1:]))},)
+                best_status = 0
 
                 for tau in self.tau_grid:
                     dec = np.exp(-t_idx / float(tau))
                     X_inj = np.column_stack([_crm_exp_filter(I_sub[:, j], float(tau)) for j in range(n_inj)])
-                    A_sub = np.column_stack([dec[act_sub], X_inj[act_sub, :]])
+                    X_act = X_inj[act_sub, :]
+                    active_j = [
+                        j
+                        for j in range(n_inj)
+                        if global_inj_active[j]
+                        and float(np.std(X_act[:, j])) > 1e-9
+                        and float(np.max(np.abs(X_act[:, j]))) > 1e-9
+                    ]
+                    n_a = len(active_j)
+                    s_col = np.array(
+                        [max(float(np.mean(np.abs(X_act[:, j]))), 1.0) for j in active_j],
+                        dtype=np.float64,
+                    )
+                    s_rel = s_col / y_scale
+                    A_sc = (
+                        np.column_stack([dec[act_sub]] + [X_act[:, j] / s_col[k] for k, j in enumerate(active_j)])
+                        if n_a > 0
+                        else dec[act_sub][:, None]
+                    )
+                    # Bounded SLSQP in O(1) coordinates: u = [q0/y_scale, s_rel * f_act]
+                    bounds = [(0.0, None)] + [(0.0, float(s_rel[k])) for k in range(n_a)]
+                    cons = (
+                        (
+                            {
+                                "type": "ineq",
+                                "fun": lambda u, sr=s_rel: 1.5 - float(np.sum(u[1:] / sr)),
+                                "jac": lambda u, sr=s_rel: np.concatenate([[0.0], -1.0 / sr]),
+                            },
+                        )
+                        if n_a > 0
+                        else ()
+                    )
 
-                    def _obj(x: np.ndarray, A: np.ndarray = A_sub, y: np.ndarray = y_fit) -> float:
-                        r = A @ x - y
-                        return float(np.dot(r, r) + 1e-4 * np.dot(x[1:], x[1:]))
+                    def _obj(
+                        u: np.ndarray,
+                        A: np.ndarray = A_sc,
+                        yn: np.ndarray = y_norm,
+                        sr: np.ndarray = s_rel,
+                        nf: float = n_fit,
+                    ) -> float:
+                        r = A @ u - yn
+                        f_raw = u[1:] / sr if len(sr) > 0 else np.empty(0, dtype=np.float64)
+                        return float(np.dot(r, r) / nf + 1e-4 * np.dot(f_raw, f_raw))
 
-                    def _jac(x: np.ndarray, A: np.ndarray = A_sub, y: np.ndarray = y_fit) -> np.ndarray:
-                        r = A @ x - y
-                        g = 2.0 * (A.T @ r)
-                        g[1:] += 2e-4 * x[1:]
+                    def _jac(
+                        u: np.ndarray,
+                        A: np.ndarray = A_sc,
+                        yn: np.ndarray = y_norm,
+                        sr: np.ndarray = s_rel,
+                        nf: float = n_fit,
+                    ) -> np.ndarray:
+                        r = A @ u - yn
+                        g = (2.0 / nf) * (A.T @ r)
+                        if len(sr) > 0:
+                            g[1:] += 2e-4 * u[1:] / (sr * sr)
                         return g
 
-                    x0 = np.zeros(1 + n_inj, dtype=np.float64)
-                    x0[0] = max(0.0, float(q_sub[0]))
-                    res = minimize(_obj, x0, jac=_jac, method="SLSQP", bounds=bounds, constraints=cons)
-                    x_opt = np.clip(res.x, 0.0, None)
-                    pred_sub = A_sub @ x_opt
+                    u0 = np.zeros(1 + n_a, dtype=np.float64)
+                    u0[0] = max(0.0, float(q_sub[0]) / y_scale)
+                    res = minimize(
+                        _obj,
+                        u0,
+                        jac=_jac,
+                        method="SLSQP",
+                        bounds=bounds,
+                        constraints=cons,
+                        options={"maxiter": 200, "ftol": 1e-10},
+                    )
+                    u_opt = np.clip(res.x, 0.0, None)
+                    f_full = np.zeros(n_inj, dtype=np.float64)
+                    for k, j in enumerate(active_j):
+                        f_full[j] = float(np.clip(u_opt[1 + k] / s_rel[k], 0.0, 1.0))
+                    pred_sub = (A_sc @ u_opt) * y_scale
                     sse = float(np.sum((pred_sub - y_fit) ** 2))
-                    if sse < best_sse:
+                    cur_ok = bool(res.success)
+                    cur_status = int(res.status)
+                    if (cur_ok and not best_ok) or (cur_ok == best_ok and sse < best_sse):
+                        best_ok = cur_ok
                         best_sse = sse
                         best_tau = float(tau)
-                        best_q0 = float(x_opt[0])
-                        best_f = x_opt[1:].copy()
+                        best_q0 = float(u_opt[0] * y_scale)
+                        best_f = f_full
+                        best_status = cur_status
+
+                if not best_ok:
+                    warnings.warn(
+                        f"MonthlyCRMPKovalModel SLSQP did not converge for well '{w}' "
+                        f"before {self.fit_cutoff} (status={best_status}, tau={best_tau}).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
                 raw_f_matrix[wi, :] = best_f
                 temp_info[w] = {
@@ -426,6 +551,8 @@ class MonthlyCRMPKovalModel:
                     "q0": best_q0,
                     "f": best_f,
                     "crm_fb": False,
+                    "crm_ok": best_ok,
+                    "crm_status": best_status,
                     "r2": float(1.0 - best_sse / denom) if denom > 1e-9 else np.nan,
                     "n_act": n_act,
                     "m0": m0,
@@ -445,6 +572,8 @@ class MonthlyCRMPKovalModel:
                 temp_info[w]["K_val"] = 2.0
                 temp_info[w]["V_p"] = max(W_max * 5.0, 1e6)
                 temp_info[w]["koval_fb"] = True
+                temp_info[w]["kov_ok"] = True
+                temp_info[w]["kov_status"] = 0
                 temp_info[w]["wc_mae"] = np.nan
             else:
                 k_lo, k_hi = self.k_bounds
@@ -462,17 +591,30 @@ class MonthlyCRMPKovalModel:
                     )
                     if best_res is None or r_ls.cost < best_res.cost:
                         best_res = r_ls
-                k_hat = float(np.clip(best_res.x[0], k_lo, k_hi))
-                vp_hat = float(np.exp(best_res.x[1]))
+                kov_ok = bool(best_res.success)  # type: ignore[union-attr]
+                kov_status = int(best_res.status)  # type: ignore[union-attr]
+                if not kov_ok:
+                    warnings.warn(
+                        f"MonthlyCRMPKovalModel Koval least_squares did not converge for well '{w}' "
+                        f"before {self.fit_cutoff} (status={kov_status}, message={getattr(best_res, 'message', '')!r}).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                k_hat = float(np.clip(best_res.x[0], k_lo, k_hi))  # type: ignore[union-attr]
+                vp_hat = float(np.exp(best_res.x[1]))  # type: ignore[union-attr]
                 wc_hat = KovalFractionalFlowModel.koval_fw(W_fit / vp_hat, k_hat)
                 temp_info[w]["K_val"] = k_hat
                 temp_info[w]["V_p"] = vp_hat
                 temp_info[w]["koval_fb"] = False
+                temp_info[w]["kov_ok"] = kov_ok
+                temp_info[w]["kov_status"] = kov_status
                 temp_info[w]["wc_mae"] = float(np.mean(np.abs(wc_hat - wc_fit)) * 100.0)
 
         # Global per-injector column mass-balance projection: sum_j f_ij <= 1.0
         for j in range(n_inj):
-            if float(raw_f_matrix[:, j].sum()) > 1.0:
+            if not global_inj_active[j]:
+                raw_f_matrix[:, j] = 0.0
+            elif float(raw_f_matrix[:, j].sum()) > 1.0:
                 raw_f_matrix[:, j] = _project_capped_simplex(raw_f_matrix[:, j], cap=1.0)
 
         # Refit q0 and train R^2 cleanly after column projection
@@ -513,6 +655,10 @@ class MonthlyCRMPKovalModel:
                 V_p=float(ti["V_p"]),
                 koval_fallback=bool(ti["koval_fb"]),
                 wc_mae_train_pts=float(ti["wc_mae"]) if np.isfinite(ti["wc_mae"]) else np.nan,
+                converged=bool(ti["crm_ok"] and ti["kov_ok"]),
+                opt_status=int(ti["crm_status"]),
+                koval_converged=bool(ti["kov_ok"]),
+                koval_opt_status=int(ti["kov_status"]),
             )
         return self
 
@@ -620,14 +766,19 @@ class MonthlyCRMPKovalModel:
                 if wi_end < 0:
                     raise ValueError(f"Insufficient history for target {tm} at H={horizon_months}m.")
                 days_t = float(days_map[tm])
-                if cum_oil[wi_end] <= 1.0 or liq_arr[wi_end] <= FLOWING_OIL_RATE_THRESHOLD_SM3D:
+                if cum_oil[wi_end] <= 1.0:
                     rows.append(_make_pred_row(tm, days_t, w, 0.0, 0.0, np.nan))
                     continue
 
-                q_liq = float(liq_arr[wi_end])
                 wc_hist = wc_arr[: wi_end + 1]
                 fin_wc = wc_hist[np.isfinite(wc_hist)]
                 wc_cur = float(np.clip(fin_wc[-1], 0.0, 1.0)) if len(fin_wc) > 0 else 0.0
+                if liq_arr[wi_end] <= FLOWING_OIL_RATE_THRESHOLD_SM3D:
+                    # Carry forward last valid observed WC on started wells for Mode 2 WC parity (W3-H2)
+                    rows.append(_make_pred_row(tm, days_t, w, 0.0, 0.0, wc_cur, allow_zero_liq_wc=True))
+                    continue
+
+                q_liq = float(liq_arr[wi_end])
                 td_cur = KovalFractionalFlowModel.koval_invert_td(wc_cur, p.K_val)
                 i_frozen = inj_mat[wi_end, :]
 
@@ -639,7 +790,7 @@ class MonthlyCRMPKovalModel:
 
                 wc_step = wc_cur if p.koval_fallback else float(np.clip(KovalFractionalFlowModel.koval_fw(td_cur, p.K_val), 0.0, 1.0))
                 oil_step = q_liq * (1.0 - wc_step)
-                rows.append(_make_pred_row(tm, days_t, w, oil_step, q_liq, wc_step))
+                rows.append(_make_pred_row(tm, days_t, w, oil_step, q_liq, wc_step, allow_zero_liq_wc=True))
 
         return pd.DataFrame(rows)
 
@@ -726,12 +877,13 @@ def run_mode1_open_loop_benchmark(
     pred_panels: Dict[str, pd.DataFrame] = {}
 
     # Load verified Phase 3B-A1.1 OPM Flow monthly rows when available
+    opm_timings = _load_opm_runtime_sec(opm_dir)
     if opm_dir is not None and (Path(opm_dir) / "norne_opm_scoreboard.csv").is_file():
         opm_sb = pd.read_csv(Path(opm_dir) / "norne_opm_scoreboard.csv")
         opm_sb_m = opm_sb.loc[opm_sb["cadence"] == "monthly"].copy()
         for _, r in opm_sb_m.iterrows():
             cn = str(r["case_name"])
-            h_sec, r_sec, tot_sec = OPM_RUNTIME_SEC.get(cn, (np.nan, np.nan, np.nan))
+            h_sec, r_sec, tot_sec = opm_timings.get(cn, (np.nan, np.nan, np.nan))
             d = r.to_dict()
             d["mode"] = "mode1_open_loop"
             d["history_ckpt_sec"] = h_sec
@@ -1120,7 +1272,7 @@ def _deltas_to_orig_quantiles(
     anc_w = meta_sub["anchor_wc"].to_numpy(dtype=np.float64)[:, None]
     has_st = meta_sub["has_started"].to_numpy(dtype=bool)
 
-    d_oil = np.clip(np.asarray(oil_q_delta, dtype=np.float64), -8.5, 2.0)
+    d_oil = np.clip(np.asarray(oil_q_delta, dtype=np.float64), OIL_DELTA_CLIP_LO, OIL_DELTA_CLIP_HI)
     log_cap = float(np.log1p(max(float(max_oil_rate), 1000.0)))
     oil_orig = np.expm1(np.clip(anc_o_log + d_oil, 0.0, log_cap))
     oil_orig = np.sort(np.clip(oil_orig, 0.0, None), axis=-1)
@@ -1149,19 +1301,28 @@ def _build_ml_pred_df(meta_sub: pd.DataFrame, q_orig: np.ndarray, model_name: st
 def _ml_pred_df_to_scoreboard_panel(pred_df: pd.DataFrame) -> pd.DataFrame:
     """Convert Mode 2 ML prediction DataFrame into ``compute_norne_opm_scoreboard`` panel format."""
     rows: List[Dict[str, Any]] = []
+    has_started_col = "has_started" in pred_df.columns
     for r in pred_df.itertuples(index=False):
         o = max(0.0, float(r.oil_P50_mid))
         wc_raw = float(r.wc_P50_mid) if pd.notna(r.wc_P50_mid) else np.nan
-        if o <= 1e-6:
+        started = bool(r.has_started) if has_started_col else np.isfinite(wc_raw)
+        if not started:
             liq = 0.0
             wc_out = np.nan
+            allow_z = False
+        elif o <= 1e-6:
+            liq = 0.0
+            wc_out = float(np.clip(wc_raw, 0.0, 1.0)) if np.isfinite(wc_raw) else np.nan
+            allow_z = np.isfinite(wc_out)
         elif np.isfinite(wc_raw):
             wc_out = float(np.clip(wc_raw, 0.0, 1.0))
             liq = o / max(1.0 - wc_out, 1e-2)
+            allow_z = True
         else:
             liq = o
             wc_out = np.nan
-        rows.append(_make_pred_row(pd.Timestamp(r.target_date), float(r.days_in_period), str(r.well), o, liq, wc_out))
+            allow_z = False
+        rows.append(_make_pred_row(pd.Timestamp(r.target_date), float(r.days_in_period), str(r.well), o, liq, wc_out, allow_zero_liq_wc=allow_z))
     return pd.DataFrame(rows)
 
 
@@ -1231,9 +1392,17 @@ def fit_predict_norne_ml_split(
     seeds: Sequence[int] = (42, 43, 44),
     max_epochs: int = 60,
     device: Optional[torch.device] = None,
+    ds_nn: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Fit Q-HistGBR, 3-seed Q-GRU, 3-seed Q-TCN & Blend strictly before ``test_start``."""
+    """Fit Q-HistGBR, 3-seed Q-GRU, 3-seed Q-TCN & Blend strictly before ``test_start``.
+
+    When ``ds_nn`` is provided (built from a ``MonthlyCRMPKovalModel`` fit strictly before
+    ``val_start``), neural models use ``ds_nn`` so early-stopping ``va_nn`` never sees
+    in-sample physics features (W3-M5). Active oil training targets are clipped to
+    ``[OIL_DELTA_CLIP_LO, OIL_DELTA_CLIP_HI]`` matching the inverse transform (W3-M4).
+    """
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ds_nn_eff = ds_nn if ds_nn is not None else ds
     meta = ds["meta_df"]
     masks = _build_norne_ml_split_masks(meta, train_end_excl, val_start, test_start, test_end_incl)
     tr_nn = masks["tr_nn"]
@@ -1254,7 +1423,9 @@ def fit_predict_norne_ml_split(
 
     # Fit scalers strictly on active-to-active started pre-cutoff training rows
     scaler_mask = tr_oil_nn if bool(tr_oil_nn.any()) else tr_nn
-    X_seq_sc, X_stat_sc, _, _ = _scale_seq_stat_pre_split(ds["X_seq"], ds["X_stat"], scaler_mask, ds["n_cont_stat"], clip_z=4.0)
+    X_seq_sc, X_stat_sc, _, _ = _scale_seq_stat_pre_split(
+        ds_nn_eff["X_seq"], ds_nn_eff["X_stat"], scaler_mask, ds_nn_eff["n_cont_stat"], clip_z=4.0
+    )
 
     # Physical pre-cutoff ceiling derived strictly from training observed rates (< val_start)
     max_oil_rate = max(1000.0, float(meta.loc[scaler_mask, "oil_actual"].max()) * 1.5)
@@ -1263,6 +1434,7 @@ def fit_predict_norne_ml_split(
     X_tab = ds["X_tab"]
     X_tab_te = X_tab.loc[te_mask]
     y_oil = ds["y_oil"]
+    y_oil_fit = np.clip(y_oil, OIL_DELTA_CLIP_LO, OIL_DELTA_CLIP_HI).astype(np.float32)
     y_wc = ds["y_wc"]
 
     # Audit before/after active-to-active oil training mask counts and target ranges
@@ -1273,6 +1445,7 @@ def fit_predict_norne_ml_split(
         "n_test": int(te_mask.sum()),
         "n_spikes_gt5p5_before": int((masks["tr_oil_started_gbr"] & (y_oil > 5.5)).sum()),
         "n_spikes_gt5p5_after": int((tr_oil_gbr & (y_oil > 5.5)).sum()),
+        "n_clipped_gt2p0_gbr": int((tr_oil_gbr & (y_oil > OIL_DELTA_CLIP_HI)).sum()),
     }
     for key, m_started, m_active in (
         ("tr_oil_nn", masks["tr_oil_started_nn"], tr_oil_nn),
@@ -1316,7 +1489,7 @@ def fit_predict_norne_ml_split(
         HistGradientBoostingRegressor(
             loss="quantile", quantile=q, max_depth=3, learning_rate=0.05,
             max_iter=150, min_samples_leaf=10, categorical_features=cat_cols, random_state=42,
-        ).fit(X_tab.loc[tr_oil_gbr], y_oil[tr_oil_gbr])
+        ).fit(X_tab.loc[tr_oil_gbr], y_oil_fit[tr_oil_gbr])
         for q in quantiles
     ]
     gbr_wc = [
@@ -1347,8 +1520,8 @@ def fit_predict_norne_ml_split(
         )
         t0 = time.perf_counter()
         mo, _ = train_torch_model(
-            mo, X_seq_sc[tr_oil_nn], X_stat_sc[tr_oil_nn], y_oil[tr_oil_nn], w_tr_o,
-            X_seq_sc[va_oil_nn], X_stat_sc[va_oil_nn], y_oil[va_oil_nn],
+            mo, X_seq_sc[tr_oil_nn], X_stat_sc[tr_oil_nn], y_oil_fit[tr_oil_nn], w_tr_o,
+            X_seq_sc[va_oil_nn], X_stat_sc[va_oil_nn], y_oil_fit[va_oil_nn],
             cfg=cfg, device=dev, is_quantile=True, seed=s, max_epochs=max_epochs, target_kind="oil",
         )
         gru_fit_s += time.perf_counter() - t0
@@ -1385,8 +1558,8 @@ def fit_predict_norne_ml_split(
         )
         t0 = time.perf_counter()
         mo, _ = train_torch_model(
-            mo, X_seq_sc[tr_oil_nn], X_stat_sc[tr_oil_nn], y_oil[tr_oil_nn], w_tr_o,
-            X_seq_sc[va_oil_nn], X_stat_sc[va_oil_nn], y_oil[va_oil_nn],
+            mo, X_seq_sc[tr_oil_nn], X_stat_sc[tr_oil_nn], y_oil_fit[tr_oil_nn], w_tr_o,
+            X_seq_sc[va_oil_nn], X_stat_sc[va_oil_nn], y_oil_fit[va_oil_nn],
             cfg=cfg, device=dev, is_quantile=True, seed=s, max_epochs=max_epochs, target_kind="oil",
         )
         tcn_fit_s += time.perf_counter() - t0
@@ -1439,6 +1612,16 @@ def fit_predict_norne_ml_split(
     return {"preds": preds, "runtimes": runtimes, "mask_audit": mask_audit}
 
 
+def _active_to_active_oil_mask(frame: pd.DataFrame) -> np.ndarray:
+    """Return boolean mask for started active-to-active well-months (matching Stage-2 oil)."""
+    mask = frame["oil_actual"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+    if "anchor_oil" in frame.columns:
+        mask &= frame["anchor_oil"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+    if "has_started" in frame.columns:
+        mask &= frame["has_started"].fillna(False).to_numpy(dtype=bool)
+    return mask
+
+
 def calibrate_norne_cqr_aci(
     pred_df: pd.DataFrame,
     warmup_df: Optional[pd.DataFrame],
@@ -1447,27 +1630,36 @@ def calibrate_norne_cqr_aci(
     min_hist: int = 12,
     max_hist: int = 60,
     aci_gamma: float = 0.02,
+    max_oil_cap: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, float]]:
     """Apply strictly causal CQR+ACI reusing ``volve.calibration.apply_causal_cqr_aci``.
 
-    Oil is calibrated across all rows (finite ``oil_actual >= 0``); WC is calibrated strictly
-    on active finite-WC rows so shut-in ``NaN`` never pollutes ``conformal_quantile``.
+    Oil CQR scores and ACI updates are scoped strictly to resolved active-to-active
+    well-months (``has_started & oil_actual > 1.0 & anchor_oil > 1.0``) with optional
+    physical ``max_oil_cap`` (W3-B1), matching Stage-2 training and Volve's active-day
+    Step 6A/6B contract without peeking at the current row's outcome. WC is calibrated
+    strictly on active finite-WC rows so shut-in ``NaN`` never pollutes ``conformal_quantile``.
     """
     h_days = CAUSAL_CQR_HORIZON_DAYS.get(int(horizon_months), int(horizon_months) * 28)
 
-    # ---- Oil CQR+ACI (dummy WC strictly discarded after Oil calibration) ----
+    # ---- Oil CQR+ACI (strictly causal active-to-active score mask; dummy WC discarded) ----
     p_oil = pred_df.copy()
+    p_oil["_oil_cqr_valid"] = _active_to_active_oil_mask(p_oil)
     p_oil["wc_actual"] = 0.5
     p_oil["wc_P90_low"] = 0.4
     p_oil["wc_P50_mid"] = 0.5
     p_oil["wc_P10_high"] = 0.6
     w_oil = None
     if warmup_df is not None and not warmup_df.empty:
-        w_oil = warmup_df.copy()
-        w_oil["wc_actual"] = 0.5
-        w_oil["wc_P90_low"] = 0.4
-        w_oil["wc_P50_mid"] = 0.5
-        w_oil["wc_P10_high"] = 0.6
+        w_tmp = warmup_df.copy()
+        w_a2a = _active_to_active_oil_mask(w_tmp)
+        if bool(w_a2a.any()):
+            w_oil = w_tmp.loc[w_a2a].copy()
+            w_oil["_oil_cqr_valid"] = True
+            w_oil["wc_actual"] = 0.5
+            w_oil["wc_P90_low"] = 0.4
+            w_oil["wc_P50_mid"] = 0.5
+            w_oil["wc_P10_high"] = 0.6
     cal_oil = apply_causal_cqr_aci(
         p_oil,
         horizon_days=h_days,
@@ -1478,6 +1670,8 @@ def calibrate_norne_cqr_aci(
         aci_gamma=aci_gamma,
         warmup_df=w_oil,
         asymmetric=False,
+        max_oil_cap=max_oil_cap,
+        oil_score_mask_col="_oil_cqr_valid",
     )
 
     out = pred_df.copy()
@@ -1486,12 +1680,24 @@ def calibrate_norne_cqr_aci(
     out = out.drop(columns=[c for c in ["oil_P90_cal", "oil_P10_cal", "cal_source", "wc_P90_cal", "wc_P10_cal"] if c in out.columns])
     out = out.merge(cal_oil[oil_cols], on=["well", "target_date"], how="left")
 
-    # Zero-out unstarted rows strictly so P90=P50=P10=0
+    # Zero-out unstarted rows strictly so P90=P50=P10=0 (known strictly at m - H)
     unstarted = ~out["has_started"].to_numpy(dtype=bool) if "has_started" in out.columns else np.zeros(len(out), dtype=bool)
     out.loc[unstarted, ["oil_P90_low", "oil_P50_mid", "oil_P10_high", "oil_P90_cal", "oil_P10_cal"]] = 0.0
 
-    # Enforce strict non-crossing Oil ordering
-    o_mat = np.sort(np.clip(out[["oil_P90_cal", "oil_P50_mid", "oil_P10_cal"]].to_numpy(dtype=np.float64), 0.0, None), axis=1)
+    # Zero-anchor started rows (known strictly at m - H) stay at capped raw quantiles
+    if "anchor_oil" in out.columns:
+        zero_anc = (~unstarted) & (out["anchor_oil"].to_numpy(dtype=np.float64) <= FLOWING_OIL_RATE_THRESHOLD_SM3D)
+        if bool(zero_anc.any()):
+            out.loc[zero_anc, "oil_P90_cal"] = out.loc[zero_anc, "oil_P90_low"].to_numpy(dtype=np.float64)
+            out.loc[zero_anc, "oil_P10_cal"] = out.loc[zero_anc, "oil_P10_high"].to_numpy(dtype=np.float64)
+
+    # Enforce physical cap & strict non-crossing Oil ordering
+    o_p50 = np.maximum(0.0, out["oil_P50_mid"].to_numpy(dtype=np.float64))
+    o_lo = np.maximum(0.0, out["oil_P90_cal"].to_numpy(dtype=np.float64))
+    o_hi = np.maximum(0.0, out["oil_P10_cal"].to_numpy(dtype=np.float64))
+    if max_oil_cap is not None:
+        o_hi = np.minimum(o_hi, np.maximum(float(max_oil_cap), o_p50))
+    o_mat = np.sort(np.column_stack([o_lo, o_p50, o_hi]), axis=1)
     out["oil_P90_cal"] = o_mat[:, 0]
     out["oil_P50_mid"] = o_mat[:, 1]
     out["oil_P10_cal"] = o_mat[:, 2]
@@ -1528,21 +1734,34 @@ def calibrate_norne_cqr_aci(
                 out.loc[idx, "wc_P90_cal"] = float(np.clip(min(lo_w, mid_w, hi_w), 0.0, 1.0))
                 out.loc[idx, "wc_P10_cal"] = float(np.clip(max(lo_w, mid_w, hi_w), 0.0, 1.0))
 
-    # Empirical coverage & Winkler scores
+    # Empirical coverage & Winkler scores (scoped cleanly to active-to-active / active well-months)
     act_oil = out["oil_actual"].to_numpy(dtype=np.float64)
+    o_lo_c = out["oil_P90_cal"].to_numpy(dtype=np.float64)
+    o_hi_c = out["oil_P10_cal"].to_numpy(dtype=np.float64)
+    o_lo_r = out["oil_P90_low"].to_numpy(dtype=np.float64)
+    o_hi_r = out["oil_P10_high"].to_numpy(dtype=np.float64)
     act_mask = act_oil > FLOWING_OIL_RATE_THRESHOLD_SM3D
-    oil_cov_raw = float(np.mean((act_oil >= out["oil_P90_low"]) & (act_oil <= out["oil_P10_high"])) * 100.0)
-    oil_cov_cal = float(np.mean((act_oil >= out["oil_P90_cal"]) & (act_oil <= out["oil_P10_cal"])) * 100.0)
+    a2a_mask = _active_to_active_oil_mask(out)
+    eval_mask = a2a_mask if bool(a2a_mask.any()) else act_mask
+
+    if bool(eval_mask.any()):
+        oil_cov_raw = float(np.mean((act_oil[eval_mask] >= o_lo_r[eval_mask]) & (act_oil[eval_mask] <= o_hi_r[eval_mask])) * 100.0)
+        oil_cov_cal = float(np.mean((act_oil[eval_mask] >= o_lo_c[eval_mask]) & (act_oil[eval_mask] <= o_hi_c[eval_mask])) * 100.0)
+        oil_wk_cal = float(
+            winkler_interval_score(
+                np.log1p(act_oil[eval_mask]),
+                np.log1p(o_lo_c[eval_mask]),
+                np.log1p(o_hi_c[eval_mask]),
+                alpha=alpha,
+            )
+        )
+    else:
+        oil_cov_raw, oil_cov_cal, oil_wk_cal = np.nan, np.nan, np.nan
+
     oil_cov_cal_act = (
-        float(np.mean((act_oil[act_mask] >= out["oil_P90_cal"].to_numpy()[act_mask]) & (act_oil[act_mask] <= out["oil_P10_cal"].to_numpy()[act_mask])) * 100.0)
-        if act_mask.any()
+        float(np.mean((act_oil[act_mask] >= o_lo_c[act_mask]) & (act_oil[act_mask] <= o_hi_c[act_mask])) * 100.0)
+        if bool(act_mask.any())
         else np.nan
-    )
-    oil_wk_cal = winkler_interval_score(
-        np.log1p(act_oil),
-        np.log1p(out["oil_P90_cal"].to_numpy(dtype=np.float64)),
-        np.log1p(out["oil_P10_cal"].to_numpy(dtype=np.float64)),
-        alpha=alpha,
     )
 
     if wc_mask.any():
@@ -1567,6 +1786,7 @@ def calibrate_norne_cqr_aci(
         "wc_cov_raw_pct": wc_cov_raw,
         "wc_cov_cal_pct": wc_cov_cal,
         "wc_winkler_cal": float(wc_wk_cal),
+        "max_oil_p10_cal": float(np.max(o_hi_c)) if len(o_hi_c) > 0 else 0.0,
     }
     return out, uq_metrics
 
@@ -1594,17 +1814,28 @@ def simulate_monthly_correlated_cumulative_oil(
         )
 
     # Fit monthly residual AR(1), cross-well correlation R, and 3-month persistent bias gamma
-    mid_o, sl_o, sh_o = _extract_log_scales(oof)
-    y_o = np.log(oof["oil_actual"].clip(lower=1.0).to_numpy(dtype=np.float64))
+    # Exclude shut-in and unstarted rows from _z residual fitting (W3-M3)
+    oof_active_mask = (oof["oil_actual"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D) & (
+        oof["oil_P50_mid"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+    )
+    if "has_started" in oof.columns:
+        oof_active_mask &= oof["has_started"].fillna(False).to_numpy(dtype=bool)
+    if "anchor_oil" in oof.columns:
+        oof_active_mask &= oof["anchor_oil"].to_numpy(dtype=np.float64) > FLOWING_OIL_RATE_THRESHOLD_SM3D
+    oof_fit = oof.loc[oof_active_mask].copy() if bool(oof_active_mask.any()) else oof.copy()
+
+    mid_o, sl_o_raw, sh_o_raw = _extract_log_scales(oof_fit)
+    sl_o, sh_o = _cap_mc_log_scales(sl_o_raw, sh_o_raw)
+    y_o = np.log(oof_fit["oil_actual"].clip(lower=1.0).to_numpy(dtype=np.float64))
     diff = y_o - mid_o
-    oof["_z"] = np.clip(np.where(diff >= 0.0, diff / sh_o, diff / sl_o), -4.0, 4.0)
+    oof_fit["_z"] = np.clip(np.where(diff >= 0.0, diff / sh_o, diff / sl_o), -4.0, 4.0)
 
     wells = sorted(df["well"].astype(str).unique().tolist())
     n_w = len(wells)
     w_to_i = {w: i for i, w in enumerate(wells)}
-    oof_months = sorted(oof["target_date"].unique())
+    oof_months = sorted(oof_fit["target_date"].unique())
     z_mat = (
-        oof.pivot_table(index="target_date", columns="well", values="_z", aggfunc="mean")
+        oof_fit.pivot_table(index="target_date", columns="well", values="_z", aggfunc="mean")
         .reindex(index=oof_months, columns=wells)
         .to_numpy(dtype=np.float64)
     )
@@ -1694,8 +1925,7 @@ def simulate_monthly_correlated_cumulative_oil(
             continue
         ti = t_idx[mask]
         ml = mid_log[mask][None, :]
-        sl_1d = sig_lo[mask]
-        sh_1d = sig_hi[mask]
+        sl_1d, sh_1d = _cap_mc_log_scales(sig_lo[mask], sig_hi[mask])
         d_scale = (days_arr[mask] / 1000.0)[None, :]
         zero_mask = (df.loc[mask, "oil_P50_mid"].to_numpy(dtype=np.float64) <= 1e-6) & (
             df.loc[mask, hi_col].to_numpy(dtype=np.float64) <= 1e-6
@@ -1707,8 +1937,8 @@ def simulate_monthly_correlated_cumulative_oil(
         bw = b_sim[:, wi : wi + 1]
         sig_u = np.where(zw >= 0.0, su * sh_1d[None, :], su * sl_1d[None, :])
         sig_b = np.where(bw >= 0.0, sb * sh_1d[None, :], sb * sl_1d[None, :])
-        shift_u = _split_lognormal_log_shift(su * sl_1d, su * sh_1d)[None, :]
-        log_y = np.clip(ml - shift_u + sig_u * zw + sig_b * bw, ml - 3.5, ml + 2.5)
+        shift_u = _clipped_split_lognormal_log_shift(su * sl_1d, su * sh_1d)[None, :]
+        log_y = np.clip(ml - shift_u + sig_u * zw + sig_b * bw, ml + MC_LOG_CLIP_LO, ml + MC_LOG_CLIP_HI)
         y_ksm3 = np.exp(log_y) * d_scale
         if zero_mask.any():
             y_ksm3[:, zero_mask] = 0.0
@@ -1749,24 +1979,136 @@ def simulate_monthly_correlated_cumulative_oil(
     }
 
 
-def _baseline_rolling_preds_from_meta(meta_sub: pd.DataFrame, target_months: Sequence[pd.Timestamp], obs_monthly: pd.DataFrame, inj_monthly: pd.DataFrame, crmp_model: MonthlyCRMPKovalModel, eval_wells: Sequence[str], horizon_months: int) -> Dict[str, pd.DataFrame]:
-    """Generate rolling_naive, rolling_dca, and rolling_crmp_koval panels aligned to ``target_months``."""
+def _classify_window_regimes(
+    obs_window: pd.DataFrame,
+    eval_wells: Sequence[str],
+    min_active_frac: float = 0.80,
+) -> Dict[str, str]:
+    """Classify wells strictly from observed activity inside ``obs_window`` (W3-M1)."""
+    n_tot = max(1, int(obs_window["month_start"].nunique()))
+    min_active_m = int(np.ceil(float(min_active_frac) * n_tot))
+    regimes: Dict[str, str] = {}
+    for w in eval_wells:
+        g = obs_window.loc[obs_window["well"] == w]
+        active_m = int(
+            (pd.to_numeric(g["liq_rate_obs"], errors="coerce").fillna(0.0) > FLOWING_OIL_RATE_THRESHOLD_SM3D).sum()
+        )
+        regimes[w] = "continuous" if active_m >= min_active_m else "intermittent"
+    return regimes
+
+
+def _baseline_rolling_preds_from_meta(
+    meta_sub: pd.DataFrame,
+    target_months: Sequence[pd.Timestamp],
+    obs_monthly: pd.DataFrame,
+    inj_monthly: pd.DataFrame,
+    crmp_model: MonthlyCRMPKovalModel,
+    eval_wells: Sequence[str],
+    horizon_months: int,
+) -> Tuple[Dict[str, pd.DataFrame], Dict[str, float]]:
+    """Generate rolling_naive, rolling_dca, and rolling_crmp_koval panels with individual timings."""
+    t0 = time.perf_counter()
     naive_rows = []
+    for r in meta_sub.itertuples(index=False):
+        started = bool(r.has_started)
+        wc_n = float(r.anchor_wc) if (started and np.isfinite(r.anchor_wc)) else np.nan
+        liq_n = (
+            float(r.last_oil) / max(1.0 - wc_n, 1e-2)
+            if (r.last_oil > FLOWING_OIL_RATE_THRESHOLD_SM3D and np.isfinite(wc_n))
+            else float(r.last_oil)
+        )
+        naive_rows.append(
+            _make_pred_row(
+                pd.Timestamp(r.target_date),
+                float(r.days_in_period),
+                str(r.well),
+                float(r.last_oil),
+                liq_n,
+                wc_n,
+                allow_zero_liq_wc=started,
+            )
+        )
+    naive_df = pd.DataFrame(naive_rows)
+    t_naive = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
     dca_rows = []
     for r in meta_sub.itertuples(index=False):
-        wc_n = float(r.anchor_wc) if (r.has_started and r.last_oil > FLOWING_OIL_RATE_THRESHOLD_SM3D) else np.nan
-        liq_n = float(r.last_oil) / max(1.0 - wc_n, 1e-2) if (r.last_oil > FLOWING_OIL_RATE_THRESHOLD_SM3D and np.isfinite(wc_n)) else float(r.last_oil)
-        naive_rows.append(_make_pred_row(pd.Timestamp(r.target_date), float(r.days_in_period), str(r.well), float(r.last_oil), liq_n, wc_n))
+        started = bool(r.has_started)
         d_o = float(r.dca_pred_oil)
-        wc_d = float(r.anchor_wc) if (d_o > 1e-6 and r.has_started) else np.nan
+        wc_d = float(r.anchor_wc) if (started and np.isfinite(r.anchor_wc)) else np.nan
         liq_d = d_o / max(1.0 - wc_d, 1e-2) if (d_o > 1e-6 and np.isfinite(wc_d)) else d_o
-        dca_rows.append(_make_pred_row(pd.Timestamp(r.target_date), float(r.days_in_period), str(r.well), d_o, liq_d, wc_d))
-    crmp_df = crmp_model.predict_rolling(obs_monthly, inj_monthly, eval_wells=eval_wells, target_months=target_months, horizon_months=horizon_months)
-    return {
-        "rolling_naive": pd.DataFrame(naive_rows),
-        "rolling_dca": pd.DataFrame(dca_rows),
-        "rolling_crmp_koval": crmp_df,
-    }
+        dca_rows.append(
+            _make_pred_row(
+                pd.Timestamp(r.target_date),
+                float(r.days_in_period),
+                str(r.well),
+                d_o,
+                liq_d,
+                wc_d,
+                allow_zero_liq_wc=started,
+            )
+        )
+    dca_df = pd.DataFrame(dca_rows)
+    t_dca = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    crmp_df = crmp_model.predict_rolling(
+        obs_monthly,
+        inj_monthly,
+        eval_wells=eval_wells,
+        target_months=target_months,
+        horizon_months=horizon_months,
+    )
+    t_crmp = time.perf_counter() - t0
+
+    return (
+        {
+            "rolling_naive": naive_df,
+            "rolling_dca": dca_df,
+            "rolling_crmp_koval": crmp_df,
+        },
+        {
+            "rolling_naive": float(t_naive),
+            "rolling_dca": float(t_dca),
+            "rolling_crmp_koval": float(t_crmp),
+        },
+    )
+
+
+def _resolve_pre_tcut_cv_folds(
+    obs: pd.DataFrame,
+    t_cut_ts: pd.Timestamp,
+    cv_folds: Optional[Sequence[Tuple[str, str]]],
+) -> Tuple[Tuple[str, str], ...]:
+    """Return explicit CV folds, locked defaults for Norne T_cut, or dynamic pre-t_cut folds (W4-07)."""
+    if cv_folds is not None:
+        return tuple(cv_folds)
+    if t_cut_ts == pd.Timestamp(NORNE_TCUT):
+        return DEFAULT_CV_FOLDS
+    pre_months = sorted(obs.loc[obs["month_start"] < t_cut_ts, "month_start"].unique())
+    if len(pre_months) < 12:
+        raise ValueError(f"Insufficient pre-t_cut months ({len(pre_months)}) to derive dynamic CV folds.")
+    fold_len = min(6, max(2, len(pre_months) // 4))
+    folds: List[Tuple[str, str]] = []
+    for k in (3, 2, 1):
+        end_idx = len(pre_months) - (k - 1) * fold_len - 1
+        start_idx = end_idx - fold_len + 1
+        if start_idx >= fold_len:
+            folds.append(
+                (
+                    pd.Timestamp(pre_months[start_idx]).strftime("%Y-%m-%d"),
+                    pd.Timestamp(pre_months[end_idx]).strftime("%Y-%m-%d"),
+                )
+            )
+    if not folds:
+        folds.append(
+            (
+                pd.Timestamp(pre_months[-fold_len]).strftime("%Y-%m-%d"),
+                pd.Timestamp(pre_months[-1]).strftime("%Y-%m-%d"),
+            )
+        )
+    return tuple(folds)
 
 
 def run_mode2_rolling_benchmark(
@@ -1776,21 +2118,28 @@ def run_mode2_rolling_benchmark(
     eval_wells: Sequence[str] = NORNE_SCORED_WELLS,
     excluded_wells: Sequence[str] = NORNE_EXCLUDED_WELLS,
     t_cut: str | dt.date | pd.Timestamp = NORNE_TCUT,
-    cv_folds: Sequence[Tuple[str, str]] = DEFAULT_CV_FOLDS,
+    cv_folds: Optional[Sequence[Tuple[str, str]]] = None,
     regime_map: Optional[Dict[str, str]] = None,
     seeds: Sequence[int] = (42, 43, 44),
     max_epochs: int = 60,
     seq_len: int = 6,
     mc_n_sims: int = 2000,
+    blind_val_months: int = 6,
 ) -> Dict[str, Any]:
     """Run Mode 2 rolling causal benchmark (3-fold pre-cutoff CV + blind CQR+ACI + Portfolio MC)."""
     t_cut_ts = pd.Timestamp(t_cut)
     eff_regimes = regime_map or NORNE_REGIME_MAP
     obs = obs_monthly.copy()
     obs["month_start"] = pd.to_datetime(obs["month_start"], format="mixed")
+    eff_cv_folds = _resolve_pre_tcut_cv_folds(obs, t_cut_ts, cv_folds)
     blind_months = sorted(obs.loc[obs["month_start"] >= t_cut_ts, "month_start"].unique())
     blind_end = blind_months[-1]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Pre-cutoff physical cap strictly from < t_cut_ts observed rates (W3-B1)
+    pre_obs = obs.loc[(obs["month_start"] < t_cut_ts) & (obs["well"].isin(list(eval_wells)))]
+    max_train_oil_rate = max(1000.0, float(pre_obs["oil_rate_obs"].max()) if not pre_obs.empty else 1000.0)
+    max_oil_cap = 2.5 * max_train_oil_rate
 
     cv_rows: List[Dict[str, Any]] = []
     sb_rows: List[Dict[str, Any]] = []
@@ -1800,78 +2149,103 @@ def run_mode2_rolling_benchmark(
     mask_audit_by_h: Dict[int, Dict[str, Any]] = {}
 
     for H in horizons:
-        print(f"\n[Mode 2 | H={H}m] Running 3-fold expanding pre-cutoff CV on {device}...")
+        print(f"\n[Mode 2 | H={H}m] Running {len(eff_cv_folds)}-fold expanding pre-cutoff CV on {device}...")
         oof_by_model: Dict[str, List[pd.DataFrame]] = {m: [] for m in ("Q-HistGBR", "Q-GRU", "Q-TCN", "Blend (50/25/25)")}
         cv_base_panels: Dict[str, List[pd.DataFrame]] = {m: [] for m in ("rolling_naive", "rolling_dca", "rolling_crmp_koval")}
         fold_mask_audits: List[Dict[str, Any]] = []
 
-        # ---- 3-Fold Expanding Pre-Cutoff CV (< T_cut) ----
-        for fi, (vs_str, ve_str) in enumerate(cv_folds, start=1):
+        # ---- Pre-Cutoff Expanding CV (< T_cut) ----
+        for fi, (vs_str, ve_str) in enumerate(eff_cv_folds, start=1):
             vs_ts, ve_ts = pd.Timestamp(vs_str), pd.Timestamp(ve_str)
             assert ve_ts < t_cut_ts, f"CV fold leaks past T_cut: {ve_ts} >= {t_cut_ts}"
             inner_val_start = vs_ts - pd.DateOffset(months=4)
 
             t0 = time.perf_counter()
             crmp_f = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=vs_ts)
+            # Fit separate CRMP+Koval strictly before inner_val_start for early-stopping va_nn (W3-M5)
+            crmp_val_f = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=inner_val_start)
             ds_f = build_norne_monthly_causal_dataset(obs, inj_monthly, eval_wells, H, crmp_f, seq_len=seq_len, regime_map=eff_regimes)
+            ds_nn_f = build_norne_monthly_causal_dataset(obs, inj_monthly, eval_wells, H, crmp_val_f, seq_len=seq_len, regime_map=eff_regimes)
             f_meta = ds_f["meta_df"]
             f_mask = ((f_meta["target_date"] >= vs_ts) & (f_meta["target_date"] <= ve_ts)).to_numpy(dtype=bool)
             f_months = sorted(f_meta.loc[f_mask, "target_date"].unique())
 
-            base_f = _baseline_rolling_preds_from_meta(f_meta.loc[f_mask], f_months, obs, inj_monthly, crmp_f, eval_wells, H)
+            base_f, _ = _baseline_rolling_preds_from_meta(f_meta.loc[f_mask], f_months, obs, inj_monthly, crmp_f, eval_wells, H)
             for bn, bdf in base_f.items():
                 cv_base_panels[bn].append(bdf)
 
             ml_f = fit_predict_norne_ml_split(
                 ds_f, train_end_excl=vs_ts, val_start=inner_val_start,
                 test_start=vs_ts, test_end_incl=ve_ts, horizon_months=H,
-                seeds=seeds, max_epochs=max_epochs, device=device,
+                seeds=seeds, max_epochs=max_epochs, device=device, ds_nn=ds_nn_f,
             )
             fold_mask_audits.append(ml_f["mask_audit"])
             for mn, mdf in ml_f["preds"].items():
                 oof_by_model[mn].append(mdf)
             print(f"  Fold {fi} ({vs_str}..{ve_str}) done in {time.perf_counter() - t0:.1f}s")
 
-        # Score pre-cutoff OOF across all 7 models
+        # Score pre-cutoff OOF across all 7 models using strictly CV-window regime stratification (W3-M1)
         oof_concat: Dict[str, pd.DataFrame] = {mn: pd.concat(lst, ignore_index=True) for mn, lst in oof_by_model.items()}
-        cv_obs_start = pd.Timestamp(cv_folds[0][0])
-        cv_obs_end = pd.Timestamp(cv_folds[-1][1])
+        cv_obs_start = pd.Timestamp(eff_cv_folds[0][0])
+        cv_obs_end = pd.Timestamp(eff_cv_folds[-1][1])
         obs_cv = obs.loc[(obs["month_start"] >= cv_obs_start) & (obs["month_start"] <= cv_obs_end)]
+        cv_regime_map = _classify_window_regimes(obs_cv, eval_wells)
 
         for bn, lst in cv_base_panels.items():
             bdf = pd.concat(lst, ignore_index=True)
-            sm, _ = compute_norne_opm_scoreboard(bdf, obs_cv, eval_wells, cv_obs_start, bn, excluded_wells=excluded_wells, cadence="monthly", regime_map=eff_regimes)
+            sm, _ = compute_norne_opm_scoreboard(bdf, obs_cv, eval_wells, cv_obs_start, bn, excluded_wells=excluded_wells, cadence="monthly", regime_map=cv_regime_map)
             sm["horizon_months"] = int(H)
-            sm["cv_window"] = f"{cv_folds[0][0]}..{cv_folds[-1][1]}"
+            sm["cv_window"] = f"{eff_cv_folds[0][0]}..{eff_cv_folds[-1][1]}"
             cv_rows.append(sm)
         for mn, mdf in oof_concat.items():
             panel_m = _ml_pred_df_to_scoreboard_panel(mdf)
-            sm, _ = compute_norne_opm_scoreboard(panel_m, obs_cv, eval_wells, cv_obs_start, mn, excluded_wells=excluded_wells, cadence="monthly", regime_map=eff_regimes)
+            sm, _ = compute_norne_opm_scoreboard(panel_m, obs_cv, eval_wells, cv_obs_start, mn, excluded_wells=excluded_wells, cadence="monthly", regime_map=cv_regime_map)
             sm["horizon_months"] = int(H)
-            sm["cv_window"] = f"{cv_folds[0][0]}..{cv_folds[-1][1]}"
+            sm["cv_window"] = f"{eff_cv_folds[0][0]}..{eff_cv_folds[-1][1]}"
             cv_rows.append(sm)
 
-        # ---- Blind Test Fit (< T_cut = 2005-09-01) ----
+        # ---- Blind Test Fit (< t_cut_ts) ----
         print(f"[Mode 2 | H={H}m] Training blind models strictly < {t_cut_ts.date()}...")
+        val_start_blind = t_cut_ts - pd.DateOffset(months=int(blind_val_months))
         t0 = time.perf_counter()
         crmp_blind = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=t_cut_ts)
         crmp_fit_s = time.perf_counter() - t0
+        # Fit separate CRMP+Koval strictly before val_start_blind for early-stopping va_nn (W3-M5)
+        crmp_val_blind = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=val_start_blind)
 
         ds_b = build_norne_monthly_causal_dataset(obs, inj_monthly, eval_wells, H, crmp_blind, seq_len=seq_len, regime_map=eff_regimes)
+        ds_nn_b = build_norne_monthly_causal_dataset(obs, inj_monthly, eval_wells, H, crmp_val_blind, seq_len=seq_len, regime_map=eff_regimes)
         b_meta = ds_b["meta_df"]
         b_mask = (b_meta["target_date"] >= t_cut_ts).to_numpy(dtype=bool)
 
-        t0 = time.perf_counter()
-        base_blind = _baseline_rolling_preds_from_meta(b_meta.loc[b_mask], blind_months, obs, inj_monthly, crmp_blind, eval_wells, H)
-        base_inf_s = time.perf_counter() - t0
+        base_blind, base_inf_times = _baseline_rolling_preds_from_meta(
+            b_meta.loc[b_mask], blind_months, obs, inj_monthly, crmp_blind, eval_wells, H
+        )
 
-        val_start_blind = pd.Timestamp("2005-03-01")
         ml_blind = fit_predict_norne_ml_split(
             ds_b, train_end_excl=t_cut_ts, val_start=val_start_blind,
             test_start=t_cut_ts, test_end_incl=blind_end, horizon_months=H,
-            seeds=seeds, max_epochs=max_epochs, device=device,
+            seeds=seeds, max_epochs=max_epochs, device=device, ds_nn=ds_nn_b,
         )
-        mask_audit_by_h[int(H)] = {"blind": ml_blind["mask_audit"], "cv_folds": fold_mask_audits}
+        mask_audit_by_h[int(H)] = {
+            "blind": ml_blind["mask_audit"],
+            "cv_folds": fold_mask_audits,
+            "val_start_blind": val_start_blind.strftime("%Y-%m-%d"),
+            "max_oil_cap": float(max_oil_cap),
+            "cv_regime_map": cv_regime_map,
+            "crmp_blind_params": {
+                w: {
+                    "converged": bool(p.converged),
+                    "opt_status": int(p.opt_status),
+                    "koval_converged": bool(p.koval_converged),
+                    "koval_opt_status": int(p.koval_opt_status),
+                    "r2_liq_train": float(p.r2_liq_train) if np.isfinite(p.r2_liq_train) else np.nan,
+                    "crm_fallback": bool(p.crm_fallback),
+                    "koval_fallback": bool(p.koval_fallback),
+                }
+                for w, p in crmp_blind.params.items()
+            },
+        }
 
         blind_preds_by_h[H] = {}
         for bn, bdf in base_blind.items():
@@ -1880,16 +2254,24 @@ def run_mode2_rolling_benchmark(
             sm["mode"] = f"mode2_rolling_h{H}m"
             sm["horizon_months"] = int(H)
             sm["fit_sec"] = float(crmp_fit_s if bn == "rolling_crmp_koval" else 0.0)
-            sm["infer_sec"] = float(base_inf_s / 3.0)
+            sm["infer_sec"] = float(base_inf_times[bn])
             sm["total_runtime_sec"] = sm["fit_sec"] + sm["infer_sec"]
-            for k in ("oil_cov_raw_pct", "oil_cov_cal_pct", "oil_cov_cal_active_pct", "oil_winkler_cal", "wc_cov_raw_pct", "wc_cov_cal_pct", "wc_winkler_cal", "mc_p90_ksm3", "mc_p50_ksm3", "mc_p10_ksm3", "mc_actual_in_band", "mc_p50_drift_pct", "mc_width_reduction_pct"):
+            for k in ("oil_cov_raw_pct", "oil_cov_cal_pct", "oil_cov_cal_active_pct", "oil_winkler_cal", "wc_cov_raw_pct", "wc_cov_cal_pct", "wc_winkler_cal", "max_oil_p10_cal", "mc_p90_ksm3", "mc_p50_ksm3", "mc_p10_ksm3", "mc_actual_in_band", "mc_p50_drift_pct", "mc_width_reduction_pct"):
                 sm[k] = np.nan
             sb_rows.append(sm)
             pwm["horizon_months"] = int(H)
             pw_parts.append(pwm)
 
         for mn, mdf in ml_blind["preds"].items():
-            cal_df, uq = calibrate_norne_cqr_aci(mdf, warmup_df=oof_concat[mn], horizon_months=H, alpha=0.20, min_hist=12, max_hist=60, aci_gamma=0.02)
+            # Apply strictly pre-cutoff CQR+ACI to OOF so MC residual fitting shares consistent band scaling (W3-M3)
+            oof_cal_df, _ = calibrate_norne_cqr_aci(
+                oof_concat[mn], warmup_df=None, horizon_months=H,
+                alpha=0.20, min_hist=12, max_hist=60, aci_gamma=0.02, max_oil_cap=max_oil_cap,
+            )
+            cal_df, uq = calibrate_norne_cqr_aci(
+                mdf, warmup_df=oof_concat[mn], horizon_months=H,
+                alpha=0.20, min_hist=12, max_hist=60, aci_gamma=0.02, max_oil_cap=max_oil_cap,
+            )
             blind_preds_by_h[H][mn] = cal_df
             panel_m = _ml_pred_df_to_scoreboard_panel(cal_df)
             sm, pwm = compute_norne_opm_scoreboard(panel_m, obs, eval_wells, t_cut_ts, mn, excluded_wells=excluded_wells, cadence="monthly", regime_map=eff_regimes)
@@ -1901,7 +2283,7 @@ def run_mode2_rolling_benchmark(
             sm["total_runtime_sec"] = float(rt["total_sec"])
             sm.update(uq)
 
-            mc = simulate_monthly_correlated_cumulative_oil(cal_df, oof_concat[mn], n_sims=mc_n_sims, seed=42)
+            mc = simulate_monthly_correlated_cumulative_oil(cal_df, oof_cal_df, n_sims=mc_n_sims, seed=42)
             sm["mc_p90_ksm3"] = mc["mc_p90_ksm3"]
             sm["mc_p50_ksm3"] = mc["mc_p50_ksm3"]
             sm["mc_p10_ksm3"] = mc["mc_p10_ksm3"]
@@ -2192,24 +2574,27 @@ def write_phase3b_benchmark_handoff(
     obs_k = mode1_res["exact_obs_ksm3"]
 
     m1_cols = [
-        "case_name", "n_scored_wells", "n_excluded_wells",
+        "case_name", "n_scored_wells", "n_wc_scored_wells", "n_wc_periods_total", "n_excluded_wells",
         "oil_wape_continuous_pct", "oil_wape_vol_weighted_pct",
         "active_only_oil_wape_all10_pct", "oil_mean_error_pct",
         "wc_mae_continuous_pts", "wc_mean_error_pts",
         "field_cum_oil_obs_ksm3", "field_cum_oil_err_pct", "total_runtime_sec",
     ]
     m2_cols = [
-        "horizon_months", "case_name", "oil_wape_continuous_pct",
-        "oil_wape_vol_weighted_pct", "active_only_oil_wape_all10_pct",
-        "wc_mae_continuous_pts", "wc_mean_error_pts", "field_cum_oil_obs_ksm3",
-        "field_cum_oil_err_pct", "oil_cov_cal_pct", "oil_cov_cal_active_pct", "wc_cov_cal_pct",
-        "oil_winkler_cal", "wc_winkler_cal", "mc_p90_ksm3", "mc_p10_ksm3",
+        "horizon_months", "case_name", "n_wc_scored_wells", "n_wc_periods_total",
+        "oil_wape_continuous_pct", "oil_wape_vol_weighted_pct",
+        "active_only_oil_wape_all10_pct", "wc_mae_continuous_pts", "wc_mean_error_pts",
+        "field_cum_oil_obs_ksm3", "field_cum_oil_err_pct",
+        "oil_cov_cal_pct", "oil_cov_cal_active_pct", "wc_cov_cal_pct",
+        "oil_winkler_cal", "wc_winkler_cal", "max_oil_p10_cal",
+        "mc_p90_ksm3", "mc_p10_ksm3", "mc_p50_drift_pct", "mc_width_reduction_pct",
         "mc_actual_in_band", "total_runtime_sec",
     ]
     cv_cols = [
-        "horizon_months", "case_name", "oil_wape_continuous_pct",
-        "oil_wape_vol_weighted_pct", "active_only_oil_wape_all10_pct",
-        "wc_mae_continuous_pts", "wc_mean_error_pts", "field_cum_oil_err_pct",
+        "horizon_months", "case_name", "n_wc_scored_wells", "n_wc_periods_total",
+        "oil_wape_continuous_pct", "oil_wape_vol_weighted_pct",
+        "active_only_oil_wape_all10_pct", "wc_mae_continuous_pts",
+        "wc_mean_error_pts", "field_cum_oil_err_pct",
     ]
     d1_rows = per_well_cmp.loc[per_well_cmp["well"] == "D-1CH"]
 
@@ -2244,9 +2629,13 @@ def write_phase3b_benchmark_handoff(
             )
         audit_lines.append("```text\n" + pd.DataFrame(audit_rows).to_string(index=False) + "\n```")
 
+    opm_t = _load_opm_runtime_sec("outputs/phase3b_norne")
+    h_t = opm_t["wconhist_oracle"][0]
+    r_lo = min(opm_t[c][1] for c in ("opm_blind_bhp_frozen_inj", "opm_blind_lrat_frozen_inj", "opm_oracle_inj_bhp"))
+    r_hi = max(opm_t[c][1] for c in ("opm_blind_bhp_frozen_inj", "opm_blind_lrat_frozen_inj", "opm_oracle_inj_bhp"))
     lines = [
-        "# Phase 3B-A2.1 — Norne Head-to-Head Benchmark Handoff",
-        f"- **Branch:** `phase3b-subsurface-opm` | **T_cut:** `{t_cut}` (`15` blind months `2005-09-01 .. 2006-11-01`)",
+        "# Phase 3B-C (`v0.5.1`) — Norne Head-to-Head Benchmark Handoff",
+        f"- **Branch:** `main` (`v0.5.1`) | **T_cut:** `{t_cut}` (`15` blind months `2005-09-01 .. 2006-11-01`)",
         f"- **Cohort Parity:** `10` scored wells (`6` continuous, `4` intermittent); `4` excluded (`{list(NORNE_EXCLUDED_WELLS)}`)",
         f"- **Exact Ground-Truth Conservation:** `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3` **verified across EVERY row** of Mode 1 & Mode 2 (`tol = 0.001 kSm3`).",
         "- **Zero-Leakage Note:** Analytical & ML models consume ONLY observed producer/injector monthly data (never OPM-simulated rates, WC, or WBHP). `wconhist_oracle` is WC-only and excluded from Oil rankings.",
@@ -2255,10 +2644,11 @@ def write_phase3b_benchmark_handoff(
         "```text\n" + sb1[m1_cols].round(2).to_string(index=False) + "\n```",
         "",
         "## Mode 2 — Pre-Cutoff 3-Fold Expanding CV (`2004-03 .. 2005-08`, Strictly `< T_cut`)",
+        "> *CV Regime Stratification (`W3-M1`):* `cv_regime_map` is computed strictly from CV-window observed activity (`>= 80%` active months), never applying blind-period `NORNE_REGIME_MAP` backward.",
         "```text\n" + cv_df[cv_cols].round(2).to_string(index=False) + "\n```",
         "",
         "## Mode 2 — Blind Test Rolling Causal Multi-Horizon (`H=1m` & `H=3m`)",
-        f"> *Stage-2 Active-Transition Note:* Mode 2 Stage-2 oil models are trained strictly on active-to-active monthly rate transitions (`oil_actual > 1.0` and `anchor_oil > 1.0` Sm3/d, Volve Stage-2 parity), while blind evaluation scores all `15` months x `10` wells (conserving `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3`) and reports both active-month (`oil_cov_cal_active_pct`) and full-calendar (`oil_cov_cal_pct`) coverage.",
+        f"> *Sprint C (`v0.5.1`) Fixes:* Column-scaled SLSQP (`W3-B2`/`W4-04`), strictly causal active-to-active CQR+ACI with `max_oil_cap = 2.5 * max_train_oil_rate` (`W3-B1`), clipped-support Jensen-centered Portfolio MC using pre-cutoff calibrated OOF (`W3-M3`/`W4-02`), carried-forward WC parity across all 7 models (`W3-H2`), dynamic `val_start_blind` (`W4-07`), clipped active oil target `[-8.5, 2.0]` (`W3-M4`), and `val_start`-fit neural physics features (`W3-M5`). Blind evaluation conserves `field_cum_oil_obs_ksm3 = {obs_k:.4f} kSm3`.",
         "```text\n" + sb2[m2_cols].round(2).to_string(index=False) + "\n```",
         "",
         *audit_lines,
@@ -2271,7 +2661,7 @@ def write_phase3b_benchmark_handoff(
         "- **Young-Well & Small-Sample Monthly Panel:** Only `109` monthly steps (`94` pre-cutoff) exist; `E-2AH` (`1` active pre-cutoff month) and `E-3CH` (`4` active pre-cutoff months) require CRMP/Koval/DCA fallbacks and unstarted masking for `E-2AH` at `H=3m` (`2005-09`, `2005-10`).",
         "- **WAG Gas Equivalence Approximation:** `tot_inj_rate = winj_rate + 0.004 * ginj_rate` approximates ~250 bar reservoir gas FVF without full EOS PVT coupling, whereas OPM Flow solves 3-phase black-oil + gas dissolution rigorously.",
         "- **Deck Artifact (`E-3CH`):** `NORNE_ATW2013.DATA` enforces an atmospheric `1.01325 bara` BHP floor on `E-3CH`.",
-        "- **Compute Context:** OPM Flow runtimes reflect 4-rank CPU High-RAM Colab (`298.72s` history checkpoint + `28.36–30.97s` restarts); CRMP+Koval and Mode 2 ML runtimes reflect local Windows GTX 1650.",
+        f"- **Compute Context:** OPM Flow runtimes reflect 4-rank CPU High-RAM Colab Sprint B (`{h_t:.2f}s` history checkpoint + `{r_lo:.2f}–{r_hi:.2f}s` restarts); CRMP+Koval and Mode 2 ML runtimes reflect local Windows GTX 1650.",
     ]
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

@@ -10,6 +10,9 @@ import pandas as pd
 
 SM3_TO_BBL = 6.28981077
 Z_90 = 1.2815515655446004  # norm.ppf(0.90)
+MC_LOG_CLIP_LO: float = -3.5
+MC_LOG_CLIP_HI: float = 2.5
+MC_SIGMA_CLIP_Z: float = 2.75  # max_sig_hi=0.909 (> Volve max 0.836), max_sig_lo=1.273 (> Volve max 0.898)
 
 
 def conformal_quantile(scores: np.ndarray, alpha_eff: float) -> float:
@@ -84,6 +87,8 @@ def apply_causal_cqr_aci(
     aci_gamma: float = 0.02,
     warmup_df: Optional[pd.DataFrame] = None,
     asymmetric: bool = True,
+    max_oil_cap: Optional[float] = None,
+    oil_score_mask_col: Optional[str] = None,
 ) -> pd.DataFrame:
     """Apply strictly causal CQR + ACI band calibration with full non-crossing guarantees.
 
@@ -92,15 +97,36 @@ def apply_causal_cqr_aci(
     with independent ACI effective miscoverage levels targeting `alpha / 2` per side.
     When `asymmetric=False`, uses the single symmetric CQR score (`max(lo - y, y - hi)`).
 
+    Optional `max_oil_cap` physically bounds `oil_P10_cal` (never below `oil_P50_mid` to
+    preserve non-crossing). Optional `oil_score_mask_col` restricts strictly resolved past
+    rows (`target_date <= current_target_date - horizon_days`) and `warmup_df` rows entering
+    oil CQR score history and oil ACI updates without ever peeking at the current row.
+
     When `warmup_df` is supplied, it MUST contain strictly out-of-sample pre-test validation
     predictions with `warmup_df['target_date'].max() < pred_df['target_date'].min()`.
     Only outcomes with `target_date <= current_target_date - horizon_days` are ever accessed.
     """
+    oil_cap_val: Optional[float] = None
+    oil_log_cap = 15.0
+    if max_oil_cap is not None:
+        oil_cap_val = float(max_oil_cap)
+        if not np.isfinite(oil_cap_val) or oil_cap_val <= 0.0:
+            raise ValueError(f"max_oil_cap must be a finite positive number, got {max_oil_cap!r}.")
+        oil_log_cap = min(15.0, float(np.log(max(oil_cap_val, 1.0))))
+
     df = _enforce_raw_monotonicity(pred_df)
     df["target_date"] = pd.to_datetime(df["target_date"])
     if "lag_date" in df.columns:
         df["lag_date"] = pd.to_datetime(df["lag_date"])
     df = df.sort_values(["well", "target_date"]).reset_index(drop=True)
+
+    use_oil_mask = oil_score_mask_col is not None
+    if use_oil_mask:
+        if oil_score_mask_col not in df.columns:
+            raise ValueError(f"oil_score_mask_col={oil_score_mask_col!r} not found in pred_df.")
+        df["_oil_valid"] = df[oil_score_mask_col].fillna(False).to_numpy(dtype=bool)
+    else:
+        df["_oil_valid"] = np.ones(len(df), dtype=bool)
 
     # Prepare optional strictly pre-test out-of-sample warmup buffer
     warm: Optional[pd.DataFrame] = None
@@ -115,6 +141,10 @@ def apply_causal_cqr_aci(
                 f">= pred min target_date ({min_pred}). Warmup must be strictly pre-test OOF."
             )
         warm = warm.sort_values(["well", "target_date"]).reset_index(drop=True)
+        if use_oil_mask and oil_score_mask_col in warm.columns:
+            warm["_oil_valid"] = warm[oil_score_mask_col].fillna(False).to_numpy(dtype=bool)
+        else:
+            warm["_oil_valid"] = np.ones(len(warm), dtype=bool)
 
     cal_o_lo = df["oil_P90_low"].to_numpy(dtype=np.float64).copy()
     cal_o_hi = df["oil_P10_high"].to_numpy(dtype=np.float64).copy()
@@ -135,22 +165,24 @@ def apply_causal_cqr_aci(
             warm["_so"] = so_w
             warm["_sw"] = sw_w
             global_pool_df = pd.concat(
-                [warm[["target_date", "_so", "_sw"]], df[["target_date", "_so", "_sw"]]],
+                [warm[["target_date", "_so", "_sw", "_oil_valid"]], df[["target_date", "_so", "_sw", "_oil_valid"]]],
                 ignore_index=True,
             )
         else:
-            global_pool_df = df[["target_date", "_so", "_sw"]].copy()
+            global_pool_df = df[["target_date", "_so", "_sw", "_oil_valid"]].copy()
 
         g_sort = np.argsort(global_pool_df["target_date"].to_numpy(), kind="mergesort")
         gd_s = global_pool_df["target_date"].to_numpy()[g_sort]
         g_score_o = global_pool_df["_so"].to_numpy()[g_sort]
         g_score_w = global_pool_df["_sw"].to_numpy()[g_sort]
+        g_oval_s = global_pool_df["_oil_valid"].to_numpy()[g_sort]
 
         for well, grp in df.groupby("well", sort=False):
             w_idx = grp.index.to_numpy()
             wd = grp["target_date"].to_numpy()
             w_so = grp["_so"].to_numpy()
             w_sw = grp["_sw"].to_numpy()
+            w_oval = grp["_oil_valid"].to_numpy()
             llo_raw = grp["_llo"].to_numpy()
             lhi_raw = grp["_lhi"].to_numpy()
             o_p50_w = grp["oil_P50_mid"].to_numpy(dtype=np.float64)
@@ -166,9 +198,10 @@ def apply_causal_cqr_aci(
                 all_wd = np.concatenate([wm_dates, wd])
                 all_so = np.concatenate([w_warm["_so"].to_numpy(), w_so])
                 all_sw = np.concatenate([w_warm["_sw"].to_numpy(), w_sw])
+                all_oval = np.concatenate([w_warm["_oil_valid"].to_numpy(), w_oval])
                 n_wm = len(wm_dates)
             else:
-                all_wd, all_so, all_sw, n_wm = wd, w_so, w_sw, 0
+                all_wd, all_so, all_sw, all_oval, n_wm = wd, w_so, w_sw, w_oval, 0
 
             alpha_o_t = float(alpha)
             alpha_w_t = float(alpha)
@@ -181,43 +214,56 @@ def apply_causal_cqr_aci(
                 if use_aci:
                     while resolved_ptr < k_pred:
                         prev_row = w_idx[resolved_ptr]
-                        miss_o = 0.0 if (cal_o_lo[prev_row] <= o_act_w[resolved_ptr] <= cal_o_hi[prev_row]) else 1.0
+                        if (not use_oil_mask) or w_oval[resolved_ptr]:
+                            miss_o = 0.0 if (cal_o_lo[prev_row] <= o_act_w[resolved_ptr] <= cal_o_hi[prev_row]) else 1.0
+                            alpha_o_t = float(np.clip(alpha_o_t + aci_gamma * (alpha - miss_o), 0.02, 0.50))
                         miss_w = 0.0 if (cal_w_lo[prev_row] <= wc_act_w[resolved_ptr] <= cal_w_hi[prev_row]) else 1.0
-                        alpha_o_t = float(np.clip(alpha_o_t + aci_gamma * (alpha - miss_o), 0.02, 0.50))
                         alpha_w_t = float(np.clip(alpha_w_t + aci_gamma * (alpha - miss_w), 0.02, 0.50))
                         resolved_ptr += 1
 
                 k_all = int(np.searchsorted(all_wd, cutoff_dt, side="right"))
+                kg = int(np.searchsorted(gd_s, cutoff_dt, side="right"))
                 if k_all >= min_hist:
                     s0 = max(0, k_all - max_hist)
-                    so_hist = all_so[s0:k_all]
                     sw_hist = all_sw[s0:k_all]
+                    if use_oil_mask:
+                        so_avail = all_so[:k_all][all_oval[:k_all]]
+                        if len(so_avail) >= min_hist:
+                            so_hist: Optional[np.ndarray] = so_avail[-max_hist:]
+                        else:
+                            g_o_avail = g_score_o[:kg][g_oval_s[:kg]]
+                            so_hist = g_o_avail[-(max_hist * 3) :] if len(g_o_avail) >= min_hist else None
+                    else:
+                        so_hist = all_so[s0:k_all]
                     tag = "well_cqr_aci" if use_aci else "well_cqr"
                     if n_wm > 0 and k_pred < min_hist:
                         tag += "_warm"
                     cal_src[row_i] = tag
-                else:
-                    kg = int(np.searchsorted(gd_s, cutoff_dt, side="right"))
-                    if kg >= min_hist:
-                        sg0 = max(0, kg - max_hist * 3)
-                        so_hist = g_score_o[sg0:kg]
-                        sw_hist = g_score_w[sg0:kg]
-                        tag = "field_cqr_aci" if use_aci else "field_cqr"
-                        if n_wm > 0 and k_pred < min_hist:
-                            tag += "_warm"
-                        cal_src[row_i] = tag
+                elif kg >= min_hist:
+                    sg0 = max(0, kg - max_hist * 3)
+                    sw_hist = g_score_w[sg0:kg]
+                    if use_oil_mask:
+                        g_o_avail = g_score_o[:kg][g_oval_s[:kg]]
+                        so_hist = g_o_avail[-(max_hist * 3) :] if len(g_o_avail) >= min_hist else None
                     else:
-                        continue
+                        so_hist = g_score_o[sg0:kg]
+                    tag = "field_cqr_aci" if use_aci else "field_cqr"
+                    if n_wm > 0 and k_pred < min_hist:
+                        tag += "_warm"
+                    cal_src[row_i] = tag
+                else:
+                    continue
 
                 # Conformalized Oil Band (log space) with strict non-crossing guard P90 <= P50 <= P10
-                q_o = conformal_quantile(so_hist, alpha_o_t)
-                raw_log_w = max(0.0, float(lhi_raw[j] - llo_raw[j]))
-                q_o_eff = max(q_o, -0.45 * raw_log_w)
-                new_lo_o = float(np.exp(np.clip(llo_raw[j] - q_o_eff, -5.0, 15.0)))
-                new_hi_o = float(np.exp(np.clip(lhi_raw[j] + q_o_eff, -5.0, 15.0)))
-                p50_o = max(0.0, float(o_p50_w[j]))
-                cal_o_lo[row_i] = max(0.0, min(new_lo_o, new_hi_o, p50_o))
-                cal_o_hi[row_i] = max(new_lo_o, new_hi_o, p50_o)
+                if so_hist is not None and len(so_hist) >= min_hist:
+                    q_o = conformal_quantile(so_hist, alpha_o_t)
+                    raw_log_w = max(0.0, float(lhi_raw[j] - llo_raw[j]))
+                    q_o_eff = max(q_o, -0.45 * raw_log_w)
+                    new_lo_o = float(np.exp(np.clip(llo_raw[j] - q_o_eff, -5.0, oil_log_cap)))
+                    new_hi_o = float(np.exp(np.clip(lhi_raw[j] + q_o_eff, -5.0, oil_log_cap)))
+                    p50_o = max(0.0, float(o_p50_w[j]))
+                    cal_o_lo[row_i] = max(0.0, min(new_lo_o, new_hi_o, p50_o))
+                    cal_o_hi[row_i] = max(new_lo_o, new_hi_o, p50_o)
 
                 # Conformalized Water Cut Band ([0, 1]) with strict non-crossing guard P90 <= P50 <= P10
                 q_w = conformal_quantile(sw_hist, alpha_w_t)
@@ -229,7 +275,7 @@ def apply_causal_cqr_aci(
                 cal_w_lo[row_i] = float(np.clip(min(new_lo_w, new_hi_w, p50_w), 0.0, 1.0))
                 cal_w_hi[row_i] = float(np.clip(max(new_lo_w, new_hi_w, p50_w), 0.0, 1.0))
 
-        df = df.drop(columns=["_so", "_sw", "_llo", "_lhi"])
+        df = df.drop(columns=["_so", "_sw", "_llo", "_lhi", "_oil_valid"])
     else:
         slo_o, shi_o, slo_w, shi_w, llo_pred, lhi_pred = _compute_asymmetric_cqr_scores(df)
         df["_slo_o"] = slo_o
@@ -239,7 +285,7 @@ def apply_causal_cqr_aci(
         df["_llo"] = llo_pred
         df["_lhi"] = lhi_pred
 
-        score_cols = ["_slo_o", "_shi_o", "_slo_w", "_shi_w"]
+        score_cols = ["_slo_o", "_shi_o", "_slo_w", "_shi_w", "_oil_valid"]
         if warm is not None:
             w_slo_o, w_shi_o, w_slo_w, w_shi_w, _, _ = _compute_asymmetric_cqr_scores(warm)
             warm["_slo_o"] = w_slo_o
@@ -259,6 +305,7 @@ def apply_causal_cqr_aci(
         g_shi_o = global_pool_df["_shi_o"].to_numpy()[g_sort]
         g_slo_w = global_pool_df["_slo_w"].to_numpy()[g_sort]
         g_shi_w = global_pool_df["_shi_w"].to_numpy()[g_sort]
+        g_oval_s = global_pool_df["_oil_valid"].to_numpy()[g_sort]
 
         alpha_half = float(alpha) / 2.0
         for well, grp in df.groupby("well", sort=False):
@@ -268,6 +315,7 @@ def apply_causal_cqr_aci(
             w_shi_o = grp["_shi_o"].to_numpy()
             w_slo_w = grp["_slo_w"].to_numpy()
             w_shi_w = grp["_shi_w"].to_numpy()
+            w_oval = grp["_oil_valid"].to_numpy()
             llo_raw = grp["_llo"].to_numpy()
             lhi_raw = grp["_lhi"].to_numpy()
             o_p50_w = grp["oil_P50_mid"].to_numpy(dtype=np.float64)
@@ -285,11 +333,13 @@ def apply_causal_cqr_aci(
                 all_shi_o = np.concatenate([w_warm["_shi_o"].to_numpy(), w_shi_o])
                 all_slo_w = np.concatenate([w_warm["_slo_w"].to_numpy(), w_slo_w])
                 all_shi_w = np.concatenate([w_warm["_shi_w"].to_numpy(), w_shi_w])
+                all_oval = np.concatenate([w_warm["_oil_valid"].to_numpy(), w_oval])
                 n_wm = len(wm_dates)
             else:
                 all_wd = wd
                 all_slo_o, all_shi_o = w_slo_o, w_shi_o
                 all_slo_w, all_shi_w = w_slo_w, w_shi_w
+                all_oval = w_oval
                 n_wm = 0
 
             alpha_o_lo_t = alpha_half
@@ -305,49 +355,74 @@ def apply_causal_cqr_aci(
                 if use_aci:
                     while resolved_ptr < k_pred:
                         prev_row = w_idx[resolved_ptr]
-                        miss_o_lo = 1.0 if o_act_w[resolved_ptr] < cal_o_lo[prev_row] else 0.0
-                        miss_o_hi = 1.0 if o_act_w[resolved_ptr] > cal_o_hi[prev_row] else 0.0
+                        if (not use_oil_mask) or w_oval[resolved_ptr]:
+                            miss_o_lo = 1.0 if o_act_w[resolved_ptr] < cal_o_lo[prev_row] else 0.0
+                            miss_o_hi = 1.0 if o_act_w[resolved_ptr] > cal_o_hi[prev_row] else 0.0
+                            alpha_o_lo_t = float(np.clip(alpha_o_lo_t + aci_gamma * (alpha_half - miss_o_lo), 0.01, 0.25))
+                            alpha_o_hi_t = float(np.clip(alpha_o_hi_t + aci_gamma * (alpha_half - miss_o_hi), 0.01, 0.25))
                         miss_w_lo = 1.0 if wc_act_w[resolved_ptr] < cal_w_lo[prev_row] else 0.0
                         miss_w_hi = 1.0 if wc_act_w[resolved_ptr] > cal_w_hi[prev_row] else 0.0
-                        alpha_o_lo_t = float(np.clip(alpha_o_lo_t + aci_gamma * (alpha_half - miss_o_lo), 0.01, 0.25))
-                        alpha_o_hi_t = float(np.clip(alpha_o_hi_t + aci_gamma * (alpha_half - miss_o_hi), 0.01, 0.25))
                         alpha_w_lo_t = float(np.clip(alpha_w_lo_t + aci_gamma * (alpha_half - miss_w_lo), 0.01, 0.25))
                         alpha_w_hi_t = float(np.clip(alpha_w_hi_t + aci_gamma * (alpha_half - miss_w_hi), 0.01, 0.25))
                         resolved_ptr += 1
 
                 k_all = int(np.searchsorted(all_wd, cutoff_dt, side="right"))
+                kg = int(np.searchsorted(gd_s, cutoff_dt, side="right"))
                 if k_all >= min_hist:
                     s0 = max(0, k_all - max_hist)
-                    slo_o_h, shi_o_h = all_slo_o[s0:k_all], all_shi_o[s0:k_all]
                     slo_w_h, shi_w_h = all_slo_w[s0:k_all], all_shi_w[s0:k_all]
+                    if use_oil_mask:
+                        slo_avail = all_slo_o[:k_all][all_oval[:k_all]]
+                        shi_avail = all_shi_o[:k_all][all_oval[:k_all]]
+                        if len(slo_avail) >= min_hist:
+                            slo_o_h: Optional[np.ndarray] = slo_avail[-max_hist:]
+                            shi_o_h: Optional[np.ndarray] = shi_avail[-max_hist:]
+                        else:
+                            g_slo_avail = g_slo_o[:kg][g_oval_s[:kg]]
+                            g_shi_avail = g_shi_o[:kg][g_oval_s[:kg]]
+                            if len(g_slo_avail) >= min_hist:
+                                slo_o_h = g_slo_avail[-(max_hist * 3) :]
+                                shi_o_h = g_shi_avail[-(max_hist * 3) :]
+                            else:
+                                slo_o_h, shi_o_h = None, None
+                    else:
+                        slo_o_h, shi_o_h = all_slo_o[s0:k_all], all_shi_o[s0:k_all]
                     tag = "well_cqr_aci_asym" if use_aci else "well_cqr_asym"
                     if n_wm > 0 and k_pred < min_hist:
                         tag += "_warm"
                     cal_src[row_i] = tag
-                else:
-                    kg = int(np.searchsorted(gd_s, cutoff_dt, side="right"))
-                    if kg >= min_hist:
-                        sg0 = max(0, kg - max_hist * 3)
-                        slo_o_h, shi_o_h = g_slo_o[sg0:kg], g_shi_o[sg0:kg]
-                        slo_w_h, shi_w_h = g_slo_w[sg0:kg], g_shi_w[sg0:kg]
-                        tag = "field_cqr_aci_asym" if use_aci else "field_cqr_asym"
-                        if n_wm > 0 and k_pred < min_hist:
-                            tag += "_warm"
-                        cal_src[row_i] = tag
+                elif kg >= min_hist:
+                    sg0 = max(0, kg - max_hist * 3)
+                    slo_w_h, shi_w_h = g_slo_w[sg0:kg], g_shi_w[sg0:kg]
+                    if use_oil_mask:
+                        g_slo_avail = g_slo_o[:kg][g_oval_s[:kg]]
+                        g_shi_avail = g_shi_o[:kg][g_oval_s[:kg]]
+                        if len(g_slo_avail) >= min_hist:
+                            slo_o_h = g_slo_avail[-(max_hist * 3) :]
+                            shi_o_h = g_shi_avail[-(max_hist * 3) :]
+                        else:
+                            slo_o_h, shi_o_h = None, None
                     else:
-                        continue
+                        slo_o_h, shi_o_h = g_slo_o[sg0:kg], g_shi_o[sg0:kg]
+                    tag = "field_cqr_aci_asym" if use_aci else "field_cqr_asym"
+                    if n_wm > 0 and k_pred < min_hist:
+                        tag += "_warm"
+                    cal_src[row_i] = tag
+                else:
+                    continue
 
                 # Separate lower/upper oil adjustments (log space) with half-width shrink guard
-                p50_o = max(0.0, float(o_p50_w[j]))
-                lp50_o = float(np.log(max(p50_o, 1.0)))
-                raw_lo_o = max(0.0, float(lp50_o - llo_raw[j]))
-                raw_hi_o = max(0.0, float(lhi_raw[j] - lp50_o))
-                qo_lo = max(conformal_quantile(slo_o_h, alpha_o_lo_t), -0.45 * raw_lo_o)
-                qo_hi = max(conformal_quantile(shi_o_h, alpha_o_hi_t), -0.45 * raw_hi_o)
-                new_lo_o = float(np.exp(np.clip(llo_raw[j] - qo_lo, -5.0, 15.0)))
-                new_hi_o = float(np.exp(np.clip(lhi_raw[j] + qo_hi, -5.0, 15.0)))
-                cal_o_lo[row_i] = max(0.0, min(new_lo_o, new_hi_o, p50_o))
-                cal_o_hi[row_i] = max(new_lo_o, new_hi_o, p50_o)
+                if slo_o_h is not None and shi_o_h is not None and len(slo_o_h) >= min_hist:
+                    p50_o = max(0.0, float(o_p50_w[j]))
+                    lp50_o = float(np.log(max(p50_o, 1.0)))
+                    raw_lo_o = max(0.0, float(lp50_o - llo_raw[j]))
+                    raw_hi_o = max(0.0, float(lhi_raw[j] - lp50_o))
+                    qo_lo = max(conformal_quantile(slo_o_h, alpha_o_lo_t), -0.45 * raw_lo_o)
+                    qo_hi = max(conformal_quantile(shi_o_h, alpha_o_hi_t), -0.45 * raw_hi_o)
+                    new_lo_o = float(np.exp(np.clip(llo_raw[j] - qo_lo, -5.0, oil_log_cap)))
+                    new_hi_o = float(np.exp(np.clip(lhi_raw[j] + qo_hi, -5.0, oil_log_cap)))
+                    cal_o_lo[row_i] = max(0.0, min(new_lo_o, new_hi_o, p50_o))
+                    cal_o_hi[row_i] = max(new_lo_o, new_hi_o, p50_o)
 
                 # Separate lower/upper water cut adjustments ([0, 1]) with half-width shrink guard
                 p50_w = float(np.clip(w_p50_w[j], 0.0, 1.0))
@@ -361,6 +436,12 @@ def apply_causal_cqr_aci(
                 cal_w_hi[row_i] = float(np.clip(max(new_lo_w, new_hi_w, p50_w), 0.0, 1.0))
 
         df = df.drop(columns=[*score_cols, "_llo", "_lhi"])
+
+    if oil_cap_val is not None:
+        p50_arr = np.maximum(0.0, df["oil_P50_mid"].to_numpy(dtype=np.float64))
+        cal_o_hi = np.minimum(cal_o_hi, np.maximum(oil_cap_val, p50_arr))
+        cal_o_lo = np.clip(np.minimum(cal_o_lo, p50_arr), 0.0, None)
+        cal_o_hi = np.maximum(cal_o_hi, p50_arr)
 
     df["oil_P90_cal"] = cal_o_lo
     df["oil_P10_cal"] = cal_o_hi
@@ -466,6 +547,109 @@ def _extract_log_scales(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.nd
     sig_lo = np.maximum((mid_log - lo_log) / Z_90, 0.02)
     sig_hi = np.maximum((hi_log - mid_log) / Z_90, 0.02)
     return mid_log, sig_lo, sig_hi
+
+
+def _cap_mc_log_scales(
+    sig_lo: np.ndarray,
+    sig_hi: np.ndarray,
+    scale_factor: float = 1.0,
+    clip_lo: float = MC_LOG_CLIP_LO,
+    clip_hi: float = MC_LOG_CLIP_HI,
+    sigma_clip_z: float = MC_SIGMA_CLIP_Z,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Bound effective MC log-scales consistently with the draw clip range `[clip_lo, clip_hi]`."""
+    max_sl = abs(float(clip_lo)) / float(sigma_clip_z)
+    max_sh = float(clip_hi) / float(sigma_clip_z)
+    sl_eff = np.clip(float(scale_factor) * np.asarray(sig_lo, dtype=np.float64), 0.02, max_sl)
+    sh_eff = np.clip(float(scale_factor) * np.asarray(sig_hi, dtype=np.float64), 0.02, max_sh)
+    return sl_eff, sh_eff
+
+
+def _clipped_split_lognormal_log_shift(
+    sig_lo: np.ndarray,
+    sig_hi: np.ndarray,
+    clip_lo: float = MC_LOG_CLIP_LO,
+    clip_hi: float = MC_LOG_CLIP_HI,
+    n_iter: int = 40,
+) -> np.ndarray:
+    """Solve for `c` such that `E[exp(clip(-c + X, clip_lo, clip_hi))] == 1.0` for split-normal `X`."""
+    from scipy.stats import norm
+
+    sl = np.maximum(np.asarray(sig_lo, dtype=np.float64), 1e-6)
+    sh = np.maximum(np.asarray(sig_hi, dtype=np.float64), 1e-6)
+    c_lo = float(clip_lo)
+    c_hi = float(clip_hi)
+    exp_lo = float(np.exp(c_lo))
+    exp_hi = float(np.exp(c_hi))
+
+    def _expected_mult(c: np.ndarray) -> np.ndarray:
+        z_lp = np.maximum(0.0, (c_lo + c) / sh)
+        z_up = np.maximum(0.0, (c_hi + c) / sh)
+        p_clip_lo_p = norm.cdf(z_lp) - 0.5
+        p_clip_hi_p = norm.sf(z_up)
+        diff_p = np.where(
+            (z_lp - sh) > 0.0,
+            norm.sf(z_lp - sh) - norm.sf(z_up - sh),
+            norm.cdf(z_up - sh) - norm.cdf(z_lp - sh),
+        )
+        mid_p = np.where(
+            z_up > z_lp,
+            np.exp(np.clip(-c + 0.5 * sh * sh + np.log(np.maximum(diff_p, 1e-300)), -700.0, 50.0)),
+            0.0,
+        )
+
+        z_lm = np.minimum(0.0, (c_lo + c) / sl)
+        z_um = np.minimum(0.0, (c_hi + c) / sl)
+        p_clip_lo_m = norm.cdf(z_lm)
+        p_clip_hi_m = 0.5 - norm.cdf(z_um)
+        diff_m = np.where(
+            (z_lm - sl) > 0.0,
+            norm.sf(z_lm - sl) - norm.sf(z_um - sl),
+            norm.cdf(z_um - sl) - norm.cdf(z_lm - sl),
+        )
+        mid_m = np.where(
+            z_um > z_lm,
+            np.exp(np.clip(-c + 0.5 * sl * sl + np.log(np.maximum(diff_m, 1e-300)), -700.0, 50.0)),
+            0.0,
+        )
+        return exp_lo * (p_clip_lo_p + p_clip_lo_m) + mid_p + mid_m + exp_hi * (p_clip_hi_p + p_clip_hi_m)
+
+    lo = np.full_like(sl, -10.0)
+    hi = np.maximum(0.5 * sh * sh + 2.0, 10.0)
+    for _ in range(5):
+        hi = np.where(_expected_mult(hi) > 1.0, hi * 2.0, hi)
+    for _ in range(n_iter):
+        mid = 0.5 * (lo + hi)
+        em = _expected_mult(mid)
+        lo = np.where(em > 1.0, mid, lo)
+        hi = np.where(em > 1.0, hi, mid)
+    return 0.5 * (lo + hi)
+
+
+def _clipped_empirical_log_shift(
+    z_col: np.ndarray,
+    sig_lo: np.ndarray,
+    sig_hi: np.ndarray,
+    clip_lo: float = MC_LOG_CLIP_LO,
+    clip_hi: float = MC_LOG_CLIP_HI,
+    n_iter: int = 35,
+) -> np.ndarray:
+    """Solve for `c` such that `mean_k exp(clip(-c + sig(z_k)*z_k, clip_lo, clip_hi)) == 1.0`."""
+    zc = np.clip(np.asarray(z_col, dtype=np.float64), -4.0, 4.0)[:, None]
+    sl = np.asarray(sig_lo, dtype=np.float64)[None, :]
+    sh = np.asarray(sig_hi, dtype=np.float64)[None, :]
+    x = np.where(zc >= 0.0, sh, sl) * zc
+    c_lo = float(clip_lo)
+    c_hi = float(clip_hi)
+
+    lo = np.full(x.shape[1], -6.0, dtype=np.float64)
+    hi = np.full(x.shape[1], 10.0, dtype=np.float64)
+    for _ in range(n_iter):
+        mid = 0.5 * (lo + hi)
+        em = np.mean(np.exp(np.clip(x - mid[None, :], c_lo, c_hi)), axis=0)
+        lo = np.where(em > 1.0, mid, lo)
+        hi = np.where(em > 1.0, hi, mid)
+    return 0.5 * (lo + hi)
 
 
 def _split_lognormal_log_shift(sig_lo: np.ndarray, sig_hi: np.ndarray) -> np.ndarray:
@@ -811,34 +995,31 @@ def simulate_correlated_cumulative_oil(
             continue
         ti = t_idx[mask]
         ml = mid_log[mask][None, :]
-        sl_1d = sig_lo[mask]
-        sh_1d = sig_hi[mask]
+        sl_1d, sh_1d = _cap_mc_log_scales(sig_lo[mask], sig_hi[mask], scale_factor=scale_factor)
         sl = sl_1d[None, :]
         sh = sh_1d[None, :]
         zw = z_sim[:, ti, wi]
 
         if method == "gaussian_ar1":
             sigma = np.where(zw >= 0.0, sh, sl)
-            shift = _split_lognormal_log_shift(scale_factor * sl_1d, scale_factor * sh_1d)[None, :]
-            log_y = np.clip(ml - shift + scale_factor * sigma * zw, ml - 3.5, ml + 2.5)
+            shift = _clipped_split_lognormal_log_shift(sl_1d, sh_1d)[None, :]
+            log_y = np.clip(ml - shift + sigma * zw, ml + MC_LOG_CLIP_LO, ml + MC_LOG_CLIP_HI)
         elif method == "gaussian_ar1_bias" and b_sim is not None:
             su = float(np.sqrt(max(1.0 - gam_vec[wi], 0.0)))
             sb = float(np.sqrt(max(gam_vec[wi], 0.0)))
             bw = b_sim[:, wi : wi + 1]
             sig_u = np.where(zw >= 0.0, su * sh, su * sl)
             sig_b = np.where(bw >= 0.0, sb * sh, sb * sl)
-            # Center daily transient multiplier so E[exp(transient)] == 1.0, leaving persistent factor median=1.0
-            shift_u = _split_lognormal_log_shift(scale_factor * su * sl_1d, scale_factor * su * sh_1d)[None, :]
-            log_y = np.clip(ml - shift_u + scale_factor * (sig_u * zw + sig_b * bw), ml - 3.5, ml + 2.5)
+            # Center daily transient multiplier on clipped support so E[exp(transient)] == 1.0
+            shift_u = _clipped_split_lognormal_log_shift(su * sl_1d, su * sh_1d)[None, :]
+            log_y = np.clip(ml - shift_u + (sig_u * zw + sig_b * bw), ml + MC_LOG_CLIP_LO, ml + MC_LOG_CLIP_HI)
         else:
             sigma = np.where(zw >= 0.0, sh, sl)
             if z_panel.shape[0] >= 2:
-                z_col = np.clip(z_panel[:, wi], -4.0, 4.0)
-                sig_emp = np.where(z_col[:, None] >= 0.0, sh, sl)
-                shift_emp = np.log(np.maximum(np.mean(np.exp(scale_factor * sig_emp * z_col[:, None]), axis=0), 1e-12))[None, :]
+                shift_emp = _clipped_empirical_log_shift(z_panel[:, wi], sl_1d, sh_1d)[None, :]
             else:
-                shift_emp = _split_lognormal_log_shift(scale_factor * sl_1d, scale_factor * sh_1d)[None, :]
-            log_y = np.clip(ml - shift_emp + scale_factor * sigma * zw, ml - 3.5, ml + 2.5)
+                shift_emp = _clipped_split_lognormal_log_shift(sl_1d, sh_1d)[None, :]
+            log_y = np.clip(ml - shift_emp + sigma * zw, ml + MC_LOG_CLIP_LO, ml + MC_LOG_CLIP_HI)
 
         y_ksm3 = np.exp(log_y) / 1e3
         well_totals[:, wi] = y_ksm3.sum(axis=1)

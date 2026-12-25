@@ -657,3 +657,369 @@ def test_regime_stratification_vol_weighted_and_active_only_wape() -> None:
     assert sm["oil_wape_vol_weighted_pct"] == pytest.approx(4200.0 / 9000.0 * 100.0, abs=1e-12)
     assert sm["oil_wape_median_well_pct"] == pytest.approx(65.0, abs=1e-12)
     assert sm["active_only_oil_wape_all10_pct"] == pytest.approx(15.0, abs=1e-12)  # (10 + 20) / 2
+
+
+# ---------------------------------------------------------------------------
+# Sprint v0.5.1-A Non-Circular Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_eclipse_tcut_boundary_multidate_tamper_and_case3_step1(tmp_path: Path) -> None:
+    """Eclipse semantics: keywords AFTER DATES T_cut govern post-T_cut Step 1, never pre-T_cut."""
+    (tmp_path / "INCLUDE" / "SCH").mkdir(parents=True, exist_ok=True)
+    # Includes: (1) START-less initial event (date=None), (2) keywords immediately after DATES 1 'SEP' 2005,
+    # (3) multi-date DATES block spanning T_cut (1 'AUG', 1 'SEP', 14 'SEP').
+    (tmp_path / "INCLUDE" / "SCH" / "boundary.sch").write_text(
+        """-- Initial START-less pre-T_cut event (date=None must be preserved)
+WCONHIST
+  'B-1H' 'OPEN' 'ORAT' 500 50 1000 /
+  'B-2H' 'OPEN' 'ORAT' 300 40 500 /
+/
+WCONINJE
+  'F-1H' 'WATER' 'OPEN' 'RATE' 2000 1* 350 /
+/
+DATES
+  1 'AUG' 2005 /
+  1 'SEP' 2005 /
+/
+-- === Placed immediately AFTER DATES T_cut (post-T_cut Step 1 in Eclipse/OPM!) ===
+WELSPECS
+  'POST_NEW' 'OP' 9 9 2500 'OIL' /
+/
+COMPDAT
+  'B-1H' 1 1 1 2 'OPEN' /
+/
+WEFAC
+  'B-1H' 0.50 /
+/
+WELOPEN
+  'B-2H' 'SHUT' /
+/
+WCONHIST
+  'POST_NEW' 'OPEN' 'ORAT' 9999 0 0 /
+  'B-1H' 'OPEN' 'ORAT' 9999 888 7777 /
+/
+WCONINJE
+  'F-1H' 'WATER' 'OPEN' 'RATE' 7777 1* 380 /
+/
+DATES
+  14 'SEP' 2005 /
+  1 'OCT' 2005 /
+/
+""",
+        encoding="utf-8",
+    )
+    deck = tmp_path / "BOUNDARY.DATA"
+    deck.write_text(
+        "RUNSPEC\nTITLE\n  BOUNDARY TEST\nSOLUTION\nEQUIL\n  2500 260 2700 0 2400 0 /\nSUMMARY\nFOPR\nSCHEDULE\nINCLUDE\n  './INCLUDE/SCH/boundary.sch' /\nEND\n",
+        encoding="utf-8",
+    )
+    t_cut = dt.date(2005, 9, 1)
+    info = parse_norne_schedule_dates_and_wells(deck, t_cut=t_cut)
+
+    # Initial date=None events preserved; post-T_cut Step-1 events MUST NOT leak into pre-T_cut state
+    assert "B-1H" in info["pre_tcut_open_producers"]
+    assert "B-2H" in info["pre_tcut_open_producers"]
+    assert "POST_NEW" not in info["pre_tcut_open_producers"]
+    assert "POST_NEW" in info["post_tcut_open_producers"]
+    assert "POST_NEW" in info["post_only_producers"]
+    assert info["well_roles_at_tcut"]["B-2H"]["last_status"] == "OPEN"
+    assert info["well_roles_at_tcut"]["F-1H"]["last_wconinje_rate"] == pytest.approx(2000.0)
+
+    # Build summary matching pre-T_cut flowing wells
+    smry = pd.DataFrame(
+        {
+            "WOPR:B-1H": [500.0, 500.0, 500.0],
+            "WWPR:B-1H": [50.0, 50.0, 50.0],
+            "WBHP:B-1H": [180.0, 180.0, 180.0],
+            "WOPR:B-2H": [300.0, 300.0, 300.0],
+            "WWPR:B-2H": [40.0, 40.0, 40.0],
+            "WBHP:B-2H": [160.0, 160.0, 160.0],
+            "WWIR:F-1H": [2000.0, 2000.0, 2000.0],
+            "WBHP:F-1H": [320.0, 320.0, 320.0],
+        },
+        index=pd.to_datetime(["2005-08-01", "2005-09-01", "2005-10-01"]),
+    )
+    ctrl = extract_pre_tcut_flowing_controls(
+        smry, t_cut=t_cut, producer_wells=["B-1H", "B-2H"], injector_wells=["F-1H"], schedule_info=info
+    )
+
+    # Case 1 restart deck: _pre_tcut.inc ends cleanly right after DATES 1 'SEP' 2005 /
+    c1_dir = tmp_path / "c1"
+    d1 = build_norne_restart_deck(
+        deck, c1_dir / "C1.DATA", "REF", 2, t_cut, ctrl, "bhp_frozen_inj", schedule_info=info
+    )
+    inc1_path = c1_dir / "C1_pre_tcut.inc"
+    inc1 = inc1_path.read_text(encoding="utf-8")
+    assert "1 'AUG' 2005" in inc1
+    assert "1 'SEP' 2005" in inc1
+    for leaked in ("POST_NEW", "COMPDAT", "WEFAC", "9999", "7777", "14 'SEP' 2005", "1 'OCT' 2005"):
+        assert leaked not in inc1, f"Leaked {leaked!r} into _pre_tcut.inc!"
+    audit1 = verify_deck_zero_leakage(d1, "bhp_frozen_inj", ctrl, t_cut=t_cut)
+    assert len(audit1["audited_pre_tcut_includes"]) == 1
+
+    # Tampering _pre_tcut.inc with ANY keyword after DATES T_cut MUST fail verification (both with & without t_cut)
+    for bad_block in (
+        "WELSPECS\n  'POST_NEW' 'OP' 9 9 2500 'OIL' /\n/\n",
+        "WEFAC\n  'B-1H' 0.5 /\n/\n",
+        "WELTARG\n  'B-1H' 'BHP' 100 /\n/\n",
+        "WPIMULT\n  'B-1H' 0.5 /\n/\n",
+        "TSTEP\n  10 /\n",
+        "INCLUDE\n  'evil.inc' /\n",
+        "WCONHIST\n  'B-1H' 'OPEN' 'ORAT' 9999 0 0 /\n/\n",
+    ):
+        inc1_path.write_text(inc1 + "\n" + bad_block, encoding="utf-8")
+        with pytest.raises(ValueError):
+            verify_deck_zero_leakage(d1, "bhp_frozen_inj", ctrl, t_cut=t_cut)
+        with pytest.raises(ValueError):
+            verify_deck_zero_leakage(d1, "bhp_frozen_inj", ctrl)
+    # Restore clean include; tampering post-marker with newly expanded forbidden keywords MUST also fail
+    inc1_path.write_text(inc1, encoding="utf-8")
+    d1_clean = d1.read_text(encoding="utf-8")
+    for kw_block in ("WEFAC\n  'B-1H' 0.5 /\n/", "WELTARG\n  'B-1H' 'BHP' 100 /\n/", "WPIMULT\n  'B-1H' 0.5 /\n/", "TSTEP\n  5 /\n", "INCLUDE\n  'x.inc' /\n"):
+        d1.write_text(d1_clean.replace(POST_TCUT_FORECAST_MARKER, POST_TCUT_FORECAST_MARKER + "\n" + kw_block), encoding="utf-8")
+        with pytest.raises(ValueError, match="Forbidden post-T_cut"):
+            verify_deck_zero_leakage(d1, "bhp_frozen_inj", ctrl, t_cut=t_cut)
+    d1.write_text(d1_clean, encoding="utf-8")
+
+    # Case 3 MUST replay realized 2005-09-01 oracle WCONINJE (7777.00) BEFORE first post-T_cut DATES
+    c3 = build_norne_restart_deck(
+        deck, tmp_path / "c3" / "C3.DATA", "REF", 2, t_cut, ctrl, "oracle_inj_bhp", schedule_info=info
+    )
+    post3 = c3.read_text(encoding="utf-8").split(POST_TCUT_FORECAST_MARKER, 1)[1]
+    assert "7777.00" in post3
+    assert post3.index("7777.00") < post3.index("14 'SEP' 2005")
+
+    # Multi-date DATES block spanning T_cut: _pre_tcut.inc stops strictly after 1 'SEP' 2005 /
+    # while truncate_at_tcut=False preserves RPTRST injection and 14 'SEP' 2005.
+    (tmp_path / "INCLUDE" / "SCH" / "multidate.sch").write_text(
+        "DATES\n  1 'AUG' 2005 /\n  1 'SEP' 2005 /\n  14 'SEP' 2005 /\n/\nWCONHIST\n  'B-1H' 'OPEN' 'ORAT' 8888 0 0 /\n/\n",
+        encoding="utf-8",
+    )
+    mdeck = tmp_path / "MULTI.DATA"
+    mdeck.write_text(
+        "RUNSPEC\nSOLUTION\nEQUIL\n  2500 260 2700 0 2400 0 /\nSUMMARY\nFOPR\nSCHEDULE\nINCLUDE\n  './INCLUDE/SCH/multidate.sch' /\nEND\n",
+        encoding="utf-8",
+    )
+    base_m = build_norne_base_deck_with_rptrst(mdeck, tmp_path / "m0" / "M0.DATA", t_cut)
+    base_m_txt = base_m.read_text(encoding="utf-8")
+    assert "BASIC=2" in base_m_txt and "14 'SEP' 2005" in base_m_txt and "8888" in base_m_txt
+    assert base_m_txt.index("BASIC=2") < base_m_txt.index("1 'SEP' 2005")
+
+    c1_m = build_norne_restart_deck(
+        mdeck, tmp_path / "m1" / "M1.DATA", "M0", 2, t_cut, ctrl, "bhp_frozen_inj",
+        schedule_info=parse_norne_schedule_dates_and_wells(mdeck, t_cut=t_cut),
+    )
+    inc_m = (tmp_path / "m1" / "M1_pre_tcut.inc").read_text(encoding="utf-8")
+    assert "1 'AUG' 2005" in inc_m and "1 'SEP' 2005" in inc_m
+    assert "14 'SEP' 2005" not in inc_m and "8888" not in inc_m
+    assert verify_deck_zero_leakage(c1_m, "bhp_frozen_inj", ctrl, t_cut=t_cut)["verified"] is True
+
+
+def test_parser_seq_order_and_connection_level_welopen(tmp_path: Path) -> None:
+    """Same-date WELOPEN vs WCONHIST follows file order, and connection-level WELOPEN is ignored."""
+    deck = tmp_path / "ORDER.DATA"
+    deck.write_text(
+        """RUNSPEC
+START 1 'JLY' 2005 /
+SCHEDULE
+DATES
+  1 'AUG' 2005 /
+/
+-- P1: WELOPEN SHUT comes BEFORE WCONHIST OPEN -> final status MUST be OPEN
+WELOPEN
+  'P1' 'SHUT' /
+/
+WCONHIST
+  'P1' 'OPEN' 'ORAT' 500 50 100 /
+/
+-- P2: WCONHIST OPEN comes BEFORE WELOPEN SHUT -> final status MUST be SHUT
+WCONHIST
+  'P2' 'OPEN' 'ORAT' 400 40 100 /
+/
+WELOPEN
+  'P2' 'SHUT' /
+/
+-- P3: connection-level WELOPEN records (I,J,K or C1,C2 non-defaulted) MUST NOT shut whole well
+WCONHIST
+  'P3' 'OPEN' 'ORAT' 300 30 100 /
+/
+WELOPEN
+  'P3' 'SHUT' 10 20 5 /
+  'P3' 'SHUT' 3* 1 2 /
+/
+-- P4: explicit all-defaulted well-level WELOPEN MUST shut well
+WCONHIST
+  'P4' 'OPEN' 'ORAT' 300 30 100 /
+/
+WELOPEN
+  'P4' 'SHUT' 5* /
+/
+DATES
+  1 'SEP' 2005 /
+/
+END
+""",
+        encoding="utf-8",
+    )
+    info = parse_norne_schedule_dates_and_wells(deck, t_cut=dt.date(2005, 9, 1))
+    roles = info["well_roles_at_tcut"]
+    assert roles["P1"]["last_status"] == "OPEN"
+    assert roles["P2"]["last_status"] == "SHUT"
+    assert roles["P3"]["last_status"] == "OPEN"
+    assert roles["P4"]["last_status"] == "SHUT"
+
+
+def test_injector_guard_dead_well_shut_and_e3ch_lrat_floor() -> None:
+    """Test W3-M7: producer-role injector skipped, dead fallback well SHUT, active well OPEN, E-3CH floor."""
+    from volve.opm_norne import _build_wconprod_block
+
+    dates = pd.to_datetime(["2005-05-01", "2005-06-01", "2005-08-15", "2005-09-01"])
+    smry = pd.DataFrame(
+        {
+            # D-1H: long-dead (last flowed May 2005, n_flow_60d=0, last_step_wopr=0.0) -> forced SHUT
+            "WOPR:D-1H": [200.0, 0.0, 0.0, 0.0],
+            "WWPR:D-1H": [50.0, 0.0, 0.0, 0.0],
+            "WBHP:D-1H": [239.0, 280.0, 280.0, 280.0],
+            # A-ACT: flowed within trailing 60d (2005-08-15), momentarily 0 on T_cut -> MUST stay OPEN
+            "WOPR:A-ACT": [300.0, 300.0, 280.0, 0.0],
+            "WWPR:A-ACT": [50.0, 50.0, 60.0, 0.0],
+            "WBHP:A-ACT": [150.0, 150.0, 145.0, 260.0],
+            # E-3CH: atmospheric flowing BHP 1.01325 bara
+            "WOPR:E-3CH": [1000.0, 1000.0, 950.0, 900.0],
+            "WWPR:E-3CH": [100.0, 100.0, 120.0, 150.0],
+            "WBHP:E-3CH": [1.01325, 1.01325, 1.01325, 1.01325],
+            # N-LOW: 52 bara -> floor 50.00 bara
+            "WOPR:N-LOW": [500.0, 500.0, 500.0, 500.0],
+            "WWPR:N-LOW": [100.0, 100.0, 100.0, 100.0],
+            "WBHP:N-LOW": [52.0, 52.0, 52.0, 52.0],
+            # N-NORM: 180 bara -> floor 162.00 bara
+            "WOPR:N-NORM": [500.0, 500.0, 500.0, 500.0],
+            "WWPR:N-NORM": [100.0, 100.0, 100.0, 100.0],
+            "WBHP:N-NORM": [180.0, 180.0, 180.0, 180.0],
+            # P-ONLY: producer role passed inside injector_wells (absent from producer_wells) -> MUST be skipped
+            "WWIR:P-ONLY": [1000.0, 1000.0, 1000.0, 1000.0],
+        },
+        index=dates,
+    )
+    sched_info = {
+        "well_roles_at_tcut": {
+            "D-1H": {"last_role": "producer", "last_status": "OPEN"},
+            "A-ACT": {"last_role": "producer", "last_status": "OPEN"},
+            "E-3CH": {"last_role": "producer", "last_status": "OPEN"},
+            "N-LOW": {"last_role": "producer", "last_status": "OPEN"},
+            "N-NORM": {"last_role": "producer", "last_status": "OPEN"},
+            "P-ONLY": {"last_role": "producer", "last_status": "OPEN"},
+        },
+        "dual_role_wells": [],
+    }
+    ctrl = extract_pre_tcut_flowing_controls(
+        smry,
+        t_cut="2005-09-01",
+        producer_wells=["D-1H", "A-ACT", "E-3CH", "N-LOW", "N-NORM"],
+        injector_wells=["P-ONLY"],
+        schedule_info=sched_info,
+    )
+    assert "P-ONLY" not in set(ctrl["well"])
+    assert ctrl.loc[ctrl["well"] == "D-1H", "status_at_tcut"].iloc[0] == "SHUT"
+    assert ctrl.loc[ctrl["well"] == "A-ACT", "status_at_tcut"].iloc[0] == "OPEN"
+    assert ctrl.loc[ctrl["well"] == "E-3CH", "lrat_bhp_floor_bara"].iloc[0] == pytest.approx(1.01325)
+    assert ctrl.loc[ctrl["well"] == "N-LOW", "lrat_bhp_floor_bara"].iloc[0] == pytest.approx(50.0)
+    assert ctrl.loc[ctrl["well"] == "N-NORM", "lrat_bhp_floor_bara"].iloc[0] == pytest.approx(162.0)
+
+    # Also test legacy lrat_bhp_floor_bara=50.0 on E-3CH inside _build_wconprod_block
+    ctrl_legacy = ctrl.copy()
+    ctrl_legacy.loc[ctrl_legacy["well"] == "E-3CH", "lrat_bhp_floor_bara"] = 50.0
+    block = "\n".join(_build_wconprod_block(ctrl_legacy, case_mode="lrat_frozen_inj"))
+    assert "'E-3CH' 'OPEN' 'LRAT'" in block and "1* 1.01 1* 0 /" in block
+    assert "'N-LOW' 'OPEN' 'LRAT'" in block and "1* 50.00 1* 0 /" in block
+    assert "'N-NORM' 'OPEN' 'LRAT'" in block and "1* 162.00 1* 0 /" in block
+    assert "'D-1H' 'SHUT' 'BHP'" in block
+    assert "'A-ACT' 'OPEN' 'LRAT'" in block
+
+
+def test_leading_pre_tcut_nans_fill_zero_no_bfill() -> None:
+    """Leading pre-T_cut NaNs in cumulative vectors must fill to 0.0, never backfill future volume."""
+    from volve.opm_norne import _cumulative_from_vector_or_trapezoid, verify_scoreboard_obs_conservation
+
+    dates = pd.to_datetime(["2005-08-01", "2005-09-01", "2005-10-01"])
+    t_days = (dates - dates[0]).total_seconds().to_numpy() / 86400.0
+    df = pd.DataFrame(
+        {
+            "WOPTH:W1": [np.nan, np.nan, 3000.0],
+            "WOPT:W1": [np.nan, np.nan, 3000.0],
+            "WWPTH:W1": [np.nan, np.nan, 600.0],
+            "WWPT:W1": [np.nan, np.nan, 600.0],
+        },
+        index=dates,
+    )
+    vals, method = _cumulative_from_vector_or_trapezoid(t_days, df, "WOPTH:W1", "WOPRH:W1")
+    assert method == "cumulative_vector"
+    np.testing.assert_array_equal(vals, [0.0, 0.0, 3000.0])
+
+    # Monthly aggregation keeps all 3.0 kSm3 between T_cut (0.0) and 2005-10-01 (3000.0)
+    obs_m = aggregate_summary_to_monthly(df, ["W1"], include_history=True)
+    pred_m = aggregate_summary_to_monthly(df, ["W1"], include_history=False)
+    sm, _ = compute_norne_opm_scoreboard(pred_m, obs_m, ["W1"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="monthly")
+    assert sm["field_cum_oil_obs_ksm3"] == pytest.approx(3.0, abs=1e-6)
+    exact = verify_scoreboard_obs_conservation(pd.DataFrame([sm]), df, ["W1"], t_cut="2005-09-01", end_date="2005-10-01")
+    assert exact == pytest.approx(3.0, abs=1e-6)
+
+
+def test_day_weighted_native_metrics_and_wc_parity_counts() -> None:
+    """Verify day-weighted Oil WAPE / active WAPE / WC MAE, uniform fallback, and WC denominator counts."""
+    dates = pd.to_datetime(["2005-09-02", "2005-10-02"])
+    # Step 0 = 1d, Step 1 = 30d.
+    # Well W1 (continuous):
+    #   step 0 (1d): obs=100, pred=200 (|err|=100), wc_obs=0.20, wc_pred=0.80 (|err|=60 pts)
+    #   step 1 (30d): obs=100, pred=100 (|err|=0),  wc_obs=0.20, wc_pred=0.20 (|err|=0 pts)
+    # Day-weighted W1 oil WAPE = (1*100 + 30*0) / (31*100) * 100 = 100/31 %
+    # Day-weighted W1 wc MAE = (1*60 + 30*0) / 31 = 60/31 pts
+    # Uniform W1 oil WAPE = 100/200 * 100 = 50%, wc MAE = 30 pts
+    obs_df = pd.DataFrame(
+        [
+            {"date": dates[0], "days_in_period": 1.0, "well": "W1", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 100.0},
+            {"date": dates[1], "days_in_period": 30.0, "well": "W1", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 3000.0},
+            {"date": dates[0], "days_in_period": 1.0, "well": "W2", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 100.0},
+            {"date": dates[1], "days_in_period": 30.0, "well": "W2", "oil_rate_obs": 0.0, "water_rate_obs": 0.0, "liq_rate_obs": 0.0, "wc_obs": np.nan, "oil_vol_obs": 0.0},
+        ]
+    )
+    pred_dead_w2 = pd.DataFrame(
+        [
+            {"date": dates[0], "well": "W1", "oil_rate_sim": 200.0, "water_rate_sim": 800.0, "liq_rate_sim": 1000.0, "wc_sim": 0.80, "oil_vol_sim": 200.0},
+            {"date": dates[1], "well": "W1", "oil_rate_sim": 100.0, "water_rate_sim": 25.0, "liq_rate_sim": 125.0, "wc_sim": 0.20, "oil_vol_sim": 3000.0},
+            {"date": dates[0], "well": "W2", "oil_rate_sim": 0.0, "water_rate_sim": 0.0, "liq_rate_sim": 0.0, "wc_sim": np.nan, "oil_vol_sim": 0.0},
+            {"date": dates[1], "well": "W2", "oil_rate_sim": 0.0, "water_rate_sim": 0.0, "liq_rate_sim": 0.0, "wc_sim": np.nan, "oil_vol_sim": 0.0},
+        ]
+    )
+    sm, pw = compute_norne_opm_scoreboard(
+        pred_dead_w2, obs_df, eval_wells=["W1", "W2"], t_cut="2005-09-01",
+        case_name="case_a", cadence="native", regime_map={"W1": "continuous", "W2": "intermittent"},
+    )
+    w1_row = pw.loc[pw["well"] == "W1"].iloc[0]
+    assert w1_row["oil_wape_pct"] == pytest.approx(100.0 / 31.0, abs=1e-9)
+    assert w1_row["active_only_oil_wape_pct"] == pytest.approx(100.0 / 31.0, abs=1e-9)
+    assert w1_row["wc_mae_pts"] == pytest.approx(60.0 / 31.0, abs=1e-9)
+    assert sm["n_scored_wells"] == 2
+    assert sm["n_wc_scored_wells"] == 1
+    assert sm["n_wc_cont_scored_wells"] == 1
+    assert sm["n_wc_periods_total"] == 2
+
+    # Uniform fallback when days_in_period is absent or sums to 0
+    obs_no_days = obs_df.drop(columns=["days_in_period"])
+    sm_u, pw_u = compute_norne_opm_scoreboard(
+        pred_dead_w2, obs_no_days, eval_wells=["W1", "W2"], t_cut="2005-09-01",
+        case_name="case_a", cadence="native", regime_map={"W1": "continuous", "W2": "intermittent"},
+    )
+    w1_u = pw_u.loc[pw_u["well"] == "W1"].iloc[0]
+    assert w1_u["oil_wape_pct"] == pytest.approx(50.0, abs=1e-9)
+    assert w1_u["wc_mae_pts"] == pytest.approx(30.0, abs=1e-9)
+
+    obs_zero_days = obs_df.copy()
+    obs_zero_days["days_in_period"] = 0.0
+    _, pw_z = compute_norne_opm_scoreboard(
+        pred_dead_w2, obs_zero_days, eval_wells=["W1", "W2"], t_cut="2005-09-01",
+        case_name="case_a", cadence="native", regime_map={"W1": "continuous", "W2": "intermittent"},
+    )
+    assert pw_z.loc[pw_z["well"] == "W1", "oil_wape_pct"].iloc[0] == pytest.approx(50.0, abs=1e-9)
+    assert sm_u["n_wc_scored_wells"] == 1

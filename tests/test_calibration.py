@@ -300,7 +300,9 @@ def test_portfolio_mc_zero_post_cutoff_residual_leakage():
     )
     assert len(blind_df) == 6
     assert set(blind_df["Method"].unique()) == {"gaussian_ar1", "gaussian_ar1_bias", "moving_block"}
-    assert blind_df["MC Cov 80 (%)"].between(0.0, 100.0).all()
+    assert (blind_df["MC Cov 80 (%)"] >= 40.0).all()
+    assert (blind_df["MC Cov 80 (%)"] <= 100.0).all()
+    assert (blind_df["Mean P50 Drift (%)"].abs() < 5.0).all()
 
 
 def test_portfolio_mc_rolling_oof_validation():
@@ -317,6 +319,81 @@ def test_portfolio_mc_rolling_oof_validation():
     assert len(val_df) == 6
     assert set(val_df["Window (days)"].unique()) == {30, 90}
     assert set(val_df["Method"].unique()) == {"gaussian_ar1", "gaussian_ar1_bias", "moving_block"}
-    assert val_df["MC Cov 80 (%)"].between(0.0, 100.0).all()
+    assert (val_df["MC Cov 80 (%)"] >= 40.0).all()
+    assert (val_df["MC Cov 80 (%)"] <= 100.0).all()
+    assert (val_df["Mean P50 Drift (%)"].abs() < 5.0).all()
     assert (val_df["MC Mean Width (kSm3)"] > 0.0).all()
     assert "Mean P50 Drift (%)" in val_df.columns
+
+
+@pytest.mark.parametrize("method", ["gaussian_ar1", "gaussian_ar1_bias", "moving_block"])
+def test_portfolio_mc_adversarial_wide_band_no_p50_collapse(method):
+    """Adversarial 990x wide CQR-exploded bands must not collapse P50_mc via clipped-support mismatch."""
+    oof_df, te_df = _make_multiwell_mc_frames(seed=99)
+    te_wide = te_df.copy()
+    te_wide["oil_P50_mid"] = 1000.0
+    te_wide["oil_P90_cal"] = 1.0
+    te_wide["oil_P10_cal"] = 990000.0
+
+    sum_df, _ = simulate_correlated_cumulative_oil(
+        te_wide, oof_df, n_sims=1200, seed=42, method=method, block_days=14
+    )
+    assert (sum_df["P90_mc (kSm3)"] <= sum_df["P50_mc (kSm3)"]).all()
+    assert (sum_df["P50_mc (kSm3)"] <= sum_df["P10_mc (kSm3)"]).all()
+    assert (sum_df["P50_Drift (%)"].abs() < 5.0).all(), (
+        f"Wide-band P50 collapse detected for {method}: {sum_df[['Well', 'P50_Drift (%)']].to_dict('records')}"
+    )
+
+
+@pytest.mark.parametrize("asymmetric", [False, True])
+def test_cqr_aci_max_oil_cap_and_causal_score_mask(asymmetric):
+    """Verify physical max_oil_cap and causal oil_score_mask_col exclusion of shut-ins."""
+    df = _make_synthetic_preds("2015-06-01", 150, seed=23)
+    df["oil_P90_low"] = 900.0
+    df["oil_P50_mid"] = 1000.0
+    df["oil_P10_high"] = 1100.0
+    df["oil_actual"] = 1010.0
+    # Inject 50 shut-in rows (0.0) that would explode symmetric log-space CQR if unmasked
+    shutin_idx = np.arange(0, 100, 2)
+    df.loc[shutin_idx, "oil_actual"] = 0.0
+    df["oil_score_valid"] = df["oil_actual"] > 1.0
+
+    max_cap = 3500.0
+    cal_masked = apply_causal_cqr_aci(
+        df,
+        horizon_days=30,
+        min_hist=15,
+        max_hist=60,
+        use_aci=True,
+        aci_gamma=0.02,
+        asymmetric=asymmetric,
+        max_oil_cap=max_cap,
+        oil_score_mask_col="oil_score_valid",
+    )
+    assert (cal_masked["oil_P10_cal"] <= max_cap + 1e-9).all()
+    assert (cal_masked["oil_P90_cal"] >= 0.0).all()
+    assert (cal_masked["oil_P90_cal"] <= cal_masked["oil_P50_mid"] + 1e-9).all()
+    assert (cal_masked["oil_P50_mid"] <= cal_masked["oil_P10_cal"] + 1e-9).all()
+    # Shut-in exclusion keeps late bands tightly anchored around ~1000 (no explosion)
+    assert float(cal_masked["oil_P10_cal"].iloc[100:].max()) < 1500.0
+
+    # Strict causality: mutating future outcomes & mask values past t0 cannot affect rows < t0 + H
+    t0 = pd.Timestamp("2015-08-20")
+    df_mut = df.copy()
+    fut = df_mut["target_date"] > t0
+    df_mut.loc[fut, "oil_actual"] = 50000.0
+    df_mut.loc[fut, "oil_score_valid"] = False
+    cal_mut = apply_causal_cqr_aci(
+        df_mut,
+        horizon_days=30,
+        min_hist=15,
+        max_hist=60,
+        use_aci=True,
+        aci_gamma=0.02,
+        asymmetric=asymmetric,
+        max_oil_cap=max_cap,
+        oil_score_mask_col="oil_score_valid",
+    )
+    chk = cal_masked["target_date"] < (t0 + pd.Timedelta(days=30))
+    np.testing.assert_array_equal(cal_masked.loc[chk, "oil_P90_cal"].to_numpy(), cal_mut.loc[chk, "oil_P90_cal"].to_numpy())
+    np.testing.assert_array_equal(cal_masked.loc[chk, "oil_P10_cal"].to_numpy(), cal_mut.loc[chk, "oil_P10_cal"].to_numpy())

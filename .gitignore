@@ -74,3 +74,8 @@ phase3b_*artifacts*/
 phase3b_artifacts*.zip
 phase3b_*artifacts*.zip
 outputs_phase3b_smoke/
+
+# Local audit scratch files
+ZERO_TRUST_WAVE*_REPORT.md
+scripts/zero_trust_wave*.py
+volve_repo_snapshot.zip

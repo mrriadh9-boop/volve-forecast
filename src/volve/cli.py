@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import pickle
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -465,8 +467,12 @@ def _train_or_resume_torch(
                 if all(meta_ld.get(k) == v for k, v in expected_meta.items()):
                     print(f"  [resume] Loaded {ckpt_path.name}", flush=True)
                     return m_ld, meta_ld, True
-            except Exception:
-                pass
+            except (OSError, ValueError, KeyError, EOFError, RuntimeError, pickle.UnpicklingError) as exc:
+                warnings.warn(
+                    f"Failed to resume torch checkpoint {ckpt_path}: {type(exc).__name__}: {exc}. Retraining.",
+                    UserWarning,
+                    stacklevel=2,
+                )
     m = model_builder()
     m, info = train_torch_model(
         m, X_tr, stat_tr, y_tr, w_tr, X_va, stat_va, y_va,

@@ -50,7 +50,7 @@ The project has completed a full refactor and upgrade from a flat exploratory sc
 
 ## 3. Parent Repository Architecture
 
-The parent workspace (`c:\Users\60163\Downloads\archive`) is organized as a clean `src/`-layout Python package:
+The parent workspace (`<LOCAL_ARTIFACTS_DIR>`) is organized as a clean `src/`-layout Python package:
 
 ```text
 .

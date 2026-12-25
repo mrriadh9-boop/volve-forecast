@@ -315,8 +315,12 @@ _GROUP_MAP_SEQ: Dict[str, str] = {
 }
 
 _GROUP_MAP_STATIC: Dict[str, str] = {
+    "log_anchor_oil": "Rate & On-Stream",
+    "anchor_oil": "Rate & On-Stream",
     "anchor_wc": "Water Cut Dynamics",
     "cum_wor_log": "Water Cut Dynamics",
+    "gap_norm": "Cyclic Shut-In/Restart",
+    "gap_days": "Cyclic Shut-In/Restart",
     "shut_in_30d": "Cyclic Shut-In/Restart",
     "shut_in_90d": "Cyclic Shut-In/Restart",
     "log_dsr": "Cyclic Shut-In/Restart",
@@ -334,6 +338,8 @@ _GROUP_MAP_STATIC: Dict[str, str] = {
 }
 
 _GROUP_MAP_TAB: Dict[str, str] = {
+    "anchor_oil": "Rate & On-Stream",
+    "log_anchor_oil": "Rate & On-Stream",
     "oil_trend_30d": "Rate & On-Stream",
     "oil_std_30d_rel": "Rate & On-Stream",
     "anchor_wc": "Water Cut Dynamics",
@@ -354,6 +360,8 @@ _GROUP_MAP_TAB: Dict[str, str] = {
     "age_days": "Reservoir Maturity",
     "days_since_peak_log": "Reservoir Maturity",
     "ratio_to_peak_log": "Reservoir Maturity",
+    "gap_norm": "Cyclic Shut-In/Restart",
+    "gap_days": "Cyclic Shut-In/Restart",
     "shut_in_30d": "Cyclic Shut-In/Restart",
     "days_since_restart": "Cyclic Shut-In/Restart",
     "prev_shutin_len": "Cyclic Shut-In/Restart",

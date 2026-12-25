@@ -1,7 +1,7 @@
 # Phase 2.1 Hotfix Report — `volve-forecast` v0.3.0
 
 **Date:** 2026-12-22 | **Version:** `0.3.0-dev` -> `0.3.0` | **Python:** `C:\Python312\python.exe` (PyTorch `2.6.0+cu118`, scikit-learn `1.8.0`, scipy `1.17.0`, pandas `3.0.0`) *(note: no `.venv\Scripts\python.exe` exists in this repo)*  
-**Scope Guardrail:** **Zero model retraining** — all neural (`GRU`/`TCN`), `HistGBR`, `Arps`, and `Stage1Uptime` checkpoints are the exact Colab Pro L4 artifacts staged from `C:\Users\60163\Downloads\phase2_artifacts\`. `step5_scoreboard.csv` verified bit-exact at **`17.817726%`**. Zero blind-test peeking (`>= 2015-06-01`); all correlation, AR(1) `phi`, and persistent bias `gamma` parameters fit strictly on `models/cv_oof_predictions.csv` (`2014-09-01 .. 2015-05-31`, `N=1,100`). Zero Phase 3 files added.
+**Scope Guardrail:** **Zero model retraining** — all neural (`GRU`/`TCN`), `HistGBR`, `Arps`, and `Stage1Uptime` checkpoints are the exact Colab Pro L4 artifacts staged from `<LOCAL_ARTIFACTS_DIR>/phase2_artifacts/`. `step5_scoreboard.csv` verified bit-exact at **`17.817726%`**. Zero blind-test peeking (`>= 2015-06-01`); all correlation, AR(1) `phi`, and persistent bias `gamma` parameters fit strictly on `models/cv_oof_predictions.csv` (`2014-09-01 .. 2015-05-31`, `N=1,100`). Zero Phase 3 files added.
 
 ---
 

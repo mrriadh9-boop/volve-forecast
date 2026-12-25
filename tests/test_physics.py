@@ -539,3 +539,79 @@ def test_horizon_routing_and_h90_pre_cutoff_promotion_gate():
     ]
     assert float(merged.loc[(merged["Horizon (days)"] == 90) & (merged["Scope"] == "All 5 wells"), "Oil Blend (%)"].iloc[0]) == 25.5
     assert float(merged.loc[(merged["Horizon (days)"] == 30) & (merged["Scope"] == "All 5 wells"), "Oil Blend (%)"].iloc[0]) == 18.0
+
+
+def test_crmp_degenerate_zero_injection_and_optimizer_convergence_metadata(monkeypatch):
+    """Zero-injection CRMP warns, zeros f_weights (never 0.15), and records converged/opt_status."""
+    from scipy.optimize import OptimizeResult
+    import volve.physics as phys_mod
+
+    raw, _ = _make_synthetic_crmp_fixture(seed=21)
+    # Zero out all water injection across the entire history
+    raw.loc[raw["FLOW_KIND"] == "injection", "BORE_WI_VOL"] = 0.0
+    inj = build_per_injector_daily(raw)
+    prod = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
+
+    with pytest.warns(UserWarning, match="zero-injection"):
+        crmp = CRMPModel().fit(prod, inj, fit_cutoff="2015-06-01")
+    for w, prm in crmp.producer_params.items():
+        assert isinstance(prm.converged, bool)
+        assert isinstance(prm.opt_status, int)
+        assert all(v == 0.0 for v in prm.f_weights.values()), f"{w}: retained nonzero f_weights {prm.f_weights}"
+
+    # Mocked non-convergence in CRMP Stage-2 SLSQP and Koval least_squares must emit warnings and record flags
+    raw_ok, _ = _make_synthetic_crmp_fixture(seed=22)
+    inj_ok = build_per_injector_daily(raw_ok)
+    prod_ok = prepare_producer_daily(raw_ok, excluded_producers=("15/9-F-5",))
+
+    orig_min = phys_mod.minimize
+
+    def _fake_min(*args, **kwargs):
+        res = orig_min(*args, **kwargs)
+        return OptimizeResult(x=res.x, success=False, status=4, message="mocked slsqp fail")
+
+    monkeypatch.setattr(phys_mod, "minimize", _fake_min)
+    with pytest.warns(UserWarning, match="Stage-2 SLSQP did not converge"):
+        crmp_nc = CRMPModel().fit(prod_ok, inj_ok, fit_cutoff="2015-06-01")
+    for prm in crmp_nc.producer_params.values():
+        assert prm.converged is False
+        assert prm.opt_status == 4
+
+    orig_ls = phys_mod.least_squares
+
+    def _fake_ls(*args, **kwargs):
+        res = orig_ls(*args, **kwargs)
+        return OptimizeResult(x=res.x, cost=res.cost, success=False, status=0, message="mocked max nfev")
+
+    monkeypatch.setattr(phys_mod, "least_squares", _fake_ls)
+    with pytest.warns(UserWarning, match="KovalFractionalFlowModel least_squares did not converge"):
+        kov_nc = KovalFractionalFlowModel().fit(prod_ok, crmp_nc, inj_ok, fit_cutoff="2015-06-01")
+    for prm in kov_nc.producer_params.values():
+        assert prm.converged is False
+        assert prm.opt_status == 0
+
+
+def test_compute_crmp_features_kp_none_future_perturbation_invariance():
+    """When kp is None, compute_crmp_features must use causal default V_p=1e5 (no cum_liq[-1] leak)."""
+    raw, _ = _make_synthetic_crmp_fixture(seed=31)
+    t0 = pd.Timestamp("2015-05-01")
+
+    inj_1 = build_per_injector_daily(raw)
+    prod_1 = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
+    crmp_1 = CRMPModel().fit(prod_1, inj_1, fit_cutoff="2015-05-01")
+    kov_1 = KovalFractionalFlowModel().fit(prod_1, crmp_1, inj_1, fit_cutoff="2015-05-01")
+    # Force kp is None for SYN-P1
+    kov_1.producer_params.pop("SYN-P1", None)
+    feat_1 = compute_crmp_features(prod_1, inj_1, crmp_1, kov_1, horizon_days=30)
+
+    raw_mut = raw.copy()
+    fut = (raw_mut["DATEPRD"] > t0) & (raw_mut["NPD_WELL_BORE_NAME"] == "SYN-P1")
+    raw_mut.loc[fut, "BORE_OIL_VOL"] = raw_mut.loc[fut, "BORE_OIL_VOL"] * 100.0
+    raw_mut.loc[fut, "BORE_WAT_VOL"] = raw_mut.loc[fut, "BORE_WAT_VOL"] * 100.0
+    inj_2 = build_per_injector_daily(raw_mut)
+    prod_2 = prepare_producer_daily(raw_mut, excluded_producers=("15/9-F-5",))
+    feat_2 = compute_crmp_features(prod_2, inj_2, crmp_1, kov_1, horizon_days=30)
+
+    f1_pre = feat_1["SYN-P1"].loc[feat_1["SYN-P1"].index <= t0]
+    f2_pre = feat_2["SYN-P1"].loc[feat_2["SYN-P1"].index <= t0]
+    pd.testing.assert_frame_equal(f1_pre, f2_pre)
