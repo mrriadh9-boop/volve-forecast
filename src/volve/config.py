@@ -131,11 +131,11 @@ class ModelConfig:
 @dataclass
 class CalibrationConfig:
     alpha: float = 0.20
-    min_hist: int = 25
-    max_hist: int = 90
+    min_hist: int = 15
+    max_hist: int = 60
     use_aci: bool = True
-    aci_gamma: float = 0.02
-    causal_val_warmup: bool = False
+    aci_gamma: float = 0.01
+    causal_val_warmup: bool = True
     asymmetric: bool = False
     mc_n_sims: int = 2000
     mc_seed: int = 42

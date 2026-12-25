@@ -69,3 +69,9 @@ data/norne/
 outputs/summary_report.md
 outputs/norne/summary_report.md
 outputs/norne/opm_report.md
+
+# Local audit reports, helper scripts, and intermediate CV checkpoints
+ZERO_TRUST_*
+ANTIGRAVITY_TOOLS.md
+scripts/
+models/phase3_cv_ckpt/

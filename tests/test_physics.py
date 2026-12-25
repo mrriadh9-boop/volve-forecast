@@ -234,7 +234,8 @@ def test_koval_fractional_flow_bounds_monotonicity_and_recovery():
     assert abs(p1.V_p - true_vp) / true_vp < 0.25
 
 
-def test_physics_strict_zero_leakage_future_perturbation():
+@pytest.mark.parametrize("horizon_days", [30, 90])
+def test_physics_strict_zero_leakage_future_perturbation(horizon_days):
     """Mutating ALL raw production & injection rows strictly > t0 leaves params and features bit-for-bit identical."""
     raw, _ = _make_synthetic_crmp_fixture(seed=7)
     t0 = pd.Timestamp("2015-05-01")
@@ -246,15 +247,15 @@ def test_physics_strict_zero_leakage_future_perturbation():
     prod_1 = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
     crmp_1 = CRMPModel().fit(prod_1, inj_1, fit_cutoff=cutoff_str)
     kov_1 = KovalFractionalFlowModel().fit(prod_1, crmp_1, inj_1, fit_cutoff=cutoff_str)
-    feat_1 = compute_crmp_features(prod_1, inj_1, crmp_1, kov_1, horizon_days=30)
+    feat_1 = compute_crmp_features(prod_1, inj_1, crmp_1, kov_1, horizon_days=horizon_days)
     ds_1 = build_horizon_dataset(
-        prod_1, wi_1, horizon_days=30, feature_set="v3_crm_physics",
+        prod_1, wi_1, horizon_days=horizon_days, feature_set="v3_crm_physics",
         inj_df=inj_1, crmp_model=crmp_1, koval_model=kov_1,
     )
 
     # Missing both fitted models and explicit cutoff must raise ValueError
     with pytest.raises(ValueError, match="physics_fit_cutoff"):
-        build_horizon_dataset(prod_1, wi_1, horizon_days=30, feature_set="v3_crm_physics", inj_df=inj_1)
+        build_horizon_dataset(prod_1, wi_1, horizon_days=horizon_days, feature_set="v3_crm_physics", inj_df=inj_1)
 
     # Perturb ALL production & injection rows strictly after t0
     raw_mut = raw.copy()
@@ -270,9 +271,9 @@ def test_physics_strict_zero_leakage_future_perturbation():
     prod_2 = prepare_producer_daily(raw_mut, excluded_producers=("15/9-F-5",))
     crmp_2 = CRMPModel().fit(prod_2, inj_2, fit_cutoff=cutoff_str)
     kov_2 = KovalFractionalFlowModel().fit(prod_2, crmp_2, inj_2, fit_cutoff=cutoff_str)
-    feat_2 = compute_crmp_features(prod_2, inj_2, crmp_2, kov_2, horizon_days=30)
+    feat_2 = compute_crmp_features(prod_2, inj_2, crmp_2, kov_2, horizon_days=horizon_days)
     ds_2 = build_horizon_dataset(
-        prod_2, wi_2, horizon_days=30, feature_set="v3_crm_physics",
+        prod_2, wi_2, horizon_days=horizon_days, feature_set="v3_crm_physics",
         inj_df=inj_2, crmp_model=crmp_2, koval_model=kov_2,
     )
 
