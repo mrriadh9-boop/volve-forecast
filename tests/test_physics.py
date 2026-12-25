@@ -785,6 +785,27 @@ def test_h90_promotion_gate_filters_all4_then_selects_composite_winner():
     assert gate_tie["h90_promoted"] is True
     assert gate_tie["h90_config_label"] == "tie_better_wk"
 
+    # Stale H=90 key cleanup when a subsequent CV run does not promote H=90
+    from volve.evaluation import _H90_STALE_SELECTED_KEYS, _clear_stale_h90_selected_keys
+
+    selected = dict(gate)
+    df_fail = pd.DataFrame(
+        [
+            df.iloc[0].to_dict(),
+            df.iloc[1].to_dict(),
+        ]
+    )
+    gate_fail = evaluate_h90_promotion_gate(df_fail)
+    assert gate_fail["h90_promoted"] is False
+    _clear_stale_h90_selected_keys(selected, gate_fail)
+    selected.update(gate_fail)
+    assert selected["h90_promoted"] is False
+    for stale_key in _H90_STALE_SELECTED_KEYS:
+        assert stale_key not in selected, f"Stale key survived cleanup: {stale_key}"
+    cfg_clean = PipelineConfig()
+    _apply_selected_config(cfg_clean, selected)
+    assert resolve_horizon_config(cfg_clean, 90)["routed"] is False
+
 
 def test_koval_allocated_injection_pre_first_oil_and_missing_day_parity():
     """H2: Pre-first-oil zero rows + missing calendar day must yield exact parity across fit/features/baseline/row helper."""

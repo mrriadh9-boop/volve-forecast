@@ -2131,6 +2131,27 @@ def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
     }
 
 
+_H90_STALE_SELECTED_KEYS = (
+    "h90_config",
+    "h90_config_label",
+    "h90_feature_set",
+    "h90_decoupled_targets",
+    "h90_oil_pruning_preset",
+    "h90_wc_pruning_preset",
+    "h90_oil_monotonic_quantiles",
+    "h90_wc_monotonic_quantiles",
+    "h90_wc_physics_reg_weight",
+    "h90_wc_target_mode",
+)
+
+
+def _clear_stale_h90_selected_keys(selected: Dict[str, Any], h90_gate: Dict[str, Any]) -> None:
+    """Remove stale H=90 routing keys from `selected` whenever `h90_promoted` is False."""
+    if not h90_gate.get("h90_promoted"):
+        for k in _H90_STALE_SELECTED_KEYS:
+            selected.pop(k, None)
+
+
 def merge_step7b_horizons_df(
     existing_df: pd.DataFrame,
     new_df: pd.DataFrame,
@@ -2738,6 +2759,7 @@ def run_phase3_cv(
     if sel_path.exists():
         with open(sel_path, "r", encoding="utf-8") as fh:
             selected = json.load(fh)
+    _clear_stale_h90_selected_keys(selected, h90_gate)
     selected.update(
         {
             "target_mode": target_mode,
