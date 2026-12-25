@@ -1,0 +1,16 @@
+{
+  "protect-raw-data": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../scripts/hooks/block_raw_data_edits.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
