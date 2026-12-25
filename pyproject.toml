@@ -7,6 +7,18 @@ name = "volve-forecast"
 version = "0.6.0"
 description = "Zero-leakage multi-well oil & water cut forecasting on the Equinor Volve field with causal CQR + ACI uncertainty quantification."
 readme = "README.md"
+authors = [{ name = "Muhammad Radhi bin Mohd Riadh" }]
+license = { file = "LICENSE" }
+keywords = [
+    "reservoir-engineering",
+    "oil-forecasting",
+    "volve",
+    "norne",
+    "opm-flow",
+    "conformal-prediction",
+    "uncertainty-quantification",
+    "pytorch",
+]
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.0",
@@ -18,6 +30,10 @@ dependencies = [
     "openpyxl>=3.1",
     "joblib>=1.3",
 ]
+
+[project.urls]
+Repository = "https://github.com/mrriadh9-boop/volve-forecast"
+Issues = "https://github.com/mrriadh9-boop/volve-forecast/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]

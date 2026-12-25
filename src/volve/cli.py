@@ -86,8 +86,8 @@ from volve.physics import (
 from volve.plotting import (
     plot_crmp_connectivity,
     plot_field_history_and_gauges,
-    plot_step5_raw_forecast,
     plot_step6_calibrated,
+    plot_step6_highlight,
     plot_step6_portfolio_cumulative_mc,
     plot_step6c_booked_calendar_oil,
     plot_step7a_importance,
@@ -1457,7 +1457,6 @@ def main(argv: Optional[List[str]] = None) -> None:
         )
         pred_df.to_csv(cfg.paths.tables_dir / "step5_predictions.csv", index=False)
         sb5.to_csv(cfg.paths.tables_dir / "step5_scoreboard.csv", index=False)
-        plot_step5_raw_forecast(pred_df, sb5, cfg.paths.figures_dir / "step5_raw_forecast.png", show=args.show)
 
         print(f"\n=== Step 5 Scoreboard — Blind Test >= {cfg.splits.test_cutoff} ({len(pred_df)} well-days) ===")
         print(sb5.to_string(index=False, float_format=lambda x: f"{x:.1f}"))
@@ -1500,6 +1499,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         boot_df.to_csv(cfg.paths.tables_dir / "bootstrap_cis.csv", index=False)
         cqr_cmp_df.to_csv(cfg.paths.tables_dir / "cqr_blind_comparison.csv", index=False)
         plot_step6_calibrated(cal_df, sb6, cfg.paths.figures_dir / "step6_cqr_calibrated.png", show=args.show)
+        if {"15/9-F-12", "15/9-F-1 C"}.issubset(set(cal_df["well"].astype(str).unique())):
+            plot_step6_highlight(
+                cal_df,
+                sb6,
+                cfg.paths.figures_dir / "step6_cqr_highlight.png",
+                show=args.show,
+            )
 
         print(
             f"\n=== Step 6A — Causal CQR + ACI (gamma={cfg.calibration.aci_gamma}, min_hist={cfg.calibration.min_hist}, "
