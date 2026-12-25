@@ -75,6 +75,10 @@ phase3b_artifacts*.zip
 phase3b_*artifacts*.zip
 outputs_phase3b_smoke/
 
+# v0.6.0-dev Colab CV & production export bundles
+v060_*artifacts*/
+v060_*artifacts*.zip
+
 # Local audit scratch files
 ZERO_TRUST_WAVE*_REPORT.md
 scripts/zero_trust_wave*.py

@@ -951,3 +951,47 @@ def test_cv_derived_pruning_slices_and_physics_config_persistence():
     assert cfg.features.koval_throughput_mode == "allocated_injection"
     assert cfg.features.koval_k_ridge == pytest.approx(0.05)
     assert cfg.model.cv_pruning_spec == good_spec
+
+
+def test_generate_phase3a_handoff_report_dynamic_version_and_cv_importance(tmp_path):
+    """Handoff report uses dynamic volve.__version__ and inserts pre_cutoff_cv_importance before phase3_cv_experiments."""
+    import volve
+    from volve.evaluation import generate_phase3a_handoff_report
+
+    cfg = PipelineConfig()
+    cfg.paths.root = tmp_path
+    cfg.paths.tables_dir = tmp_path / "outputs" / "tables"
+    cfg.paths.tables_dir.mkdir(parents=True, exist_ok=True)
+
+    pd.DataFrame([{"well": "15/9-F-11", "tau_days": 45.0}]).to_csv(
+        cfg.paths.tables_dir / "crmp_parameters.csv", index=False
+    )
+    pd.DataFrame([{"Feature Group": "Rate & On-Stream", "Delta Oil Err (%)": 2.5}]).to_csv(
+        cfg.paths.tables_dir / "pre_cutoff_cv_importance.csv", index=False
+    )
+    pd.DataFrame([{"config": "joint_v1_baseline", "oil_err_pct": 18.7}]).to_csv(
+        cfg.paths.tables_dir / "phase3_cv_experiments.csv", index=False
+    )
+
+    out_with_imp = tmp_path / "HANDOFF.md"
+    generate_phase3a_handoff_report(cfg, out_with_imp)
+    text = out_with_imp.read_text(encoding="utf-8")
+    first_line = text.splitlines()[0]
+
+    assert volve.__version__ in first_line
+    assert "v0.4.0-dev" not in text
+    assert "pre_cutoff_cv_importance.csv" in text
+    assert "phase3_cv_experiments.csv" in text
+    assert text.index("pre_cutoff_cv_importance.csv") < text.index("phase3_cv_experiments.csv")
+    assert "## 2. Workstream 3A-1" in text
+    assert "## 3. Pre-Cutoff CV Feature-Group Importance" in text
+    assert "## 4. Workstream 3A-3" in text
+
+    (cfg.paths.tables_dir / "pre_cutoff_cv_importance.csv").unlink()
+    out_no_imp = tmp_path / "HANDOFF_NO_IMP.md"
+    generate_phase3a_handoff_report(cfg, out_no_imp)
+    text_no_imp = out_no_imp.read_text(encoding="utf-8")
+
+    assert "pre_cutoff_cv_importance.csv" not in text_no_imp
+    assert "phase3_cv_experiments.csv" in text_no_imp
+    assert "## 3. Workstream 3A-3" in text_no_imp

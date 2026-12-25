@@ -3367,9 +3367,27 @@ def compute_pre_cutoff_cv_group_importance(
 
 def generate_phase3a_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path:
     """Auto-generate concise PHASE3A_HANDOFF.md summarizing Phase 3A Colab L4 results."""
+    import subprocess
+
+    import volve
+
+    pkg_ver = str(getattr(volve, "__version__", "unknown"))
+    ver_label = pkg_ver if pkg_ver.startswith("v") else f"v{pkg_ver}"
+    try:
+        branch = subprocess.check_output(
+            ["git", "-C", str(cfg.paths.root), "rev-parse", "--abbrev-ref", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+        if branch and branch not in {"HEAD", "main", "master"} and branch != ver_label:
+            ver_label = f"{ver_label} ({branch})"
+    except Exception:
+        pass
+
     tables = cfg.paths.tables_dir
     lines: List[str] = [
-        "# Phase 3A Handoff Report — `volve-forecast` v0.4.0-dev",
+        f"# Phase 3A Handoff Report — `volve-forecast` {ver_label}",
         "",
         f"**Test Cutoff:** `{cfg.splits.test_cutoff}` | **Tables Dir:** `{tables}`",
         "",
@@ -3387,27 +3405,32 @@ def generate_phase3a_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path
             "",
         ])
 
+    sec_num = 2
+
     def _append_csv(title: str, fname: str, max_rows: int = 30) -> None:
+        nonlocal sec_num
         p = tables / fname
         if not p.exists():
             return
         df = pd.read_csv(p).head(max_rows)
-        lines.extend([f"## {title}", "", f"Source: `{fname}`", "", "```text", df.to_string(index=False), "```", ""])
+        lines.extend([f"## {sec_num}. {title}", "", f"Source: `{fname}`", "", "```text", df.to_string(index=False), "```", ""])
+        sec_num += 1
 
-    _append_csv("2. Workstream 3A-1 — CRMP Connectivity Parameters (< 2015-06-01)", "crmp_parameters.csv")
-    _append_csv("3. Workstream 3A-2 — Koval Fractional-Flow Parameters (< 2015-06-01)", "koval_parameters.csv")
-    _append_csv("4. Workstream 3A-3 — Phase 3A Pre-Cutoff CV Ablation", "phase3_cv_experiments.csv")
-    _append_csv("5. Workstream 3A-3 — Dedicated H=90 Pre-Cutoff CV Check", "phase3_cv_h90.csv")
-    _append_csv("6. Stage-1 Calendar-Day Uptime CV", "uptime_cv.csv")
-    _append_csv("7. Step 5 — Blind-Test Raw P50 Scoreboard (incl. CRMP+Koval)", "step5_scoreboard.csv")
-    _append_csv("8. Step 6A — Causal CQR + ACI Scoreboard", "step6_scoreboard.csv")
-    _append_csv("9. Step 6B — Active-Day Cumulative Oil", "step6_cumulative.csv")
-    _append_csv("10. Step 6C — 2-Stage Calendar-Day Booked Oil & Error Decomposition", "step6c_booked_calendar_oil.csv")
-    _append_csv("11. Pre-Cutoff Rolling OOF MC Calibration", "step6_portfolio_mc_oof_validation.csv")
-    _append_csv("12. Blind-Test Rolling OOF MC Calibration", "step6_portfolio_mc_blind_rolling.csv")
-    _append_csv("13. Correlated Portfolio Cumulative MC (Blind Test)", "step6_portfolio_mc.csv")
-    _append_csv("14. Step 7A — Blend Permutation Importance", "step7a_importance.csv")
-    _append_csv("15. Step 7B — Multi-Horizon Forecast Decay (incl. CRMP+Koval)", "step7b_horizons.csv")
+    _append_csv("Workstream 3A-1 — CRMP Connectivity Parameters (< 2015-06-01)", "crmp_parameters.csv")
+    _append_csv("Workstream 3A-2 — Koval Fractional-Flow Parameters (< 2015-06-01)", "koval_parameters.csv")
+    _append_csv("Pre-Cutoff CV Feature-Group Importance (< 2015-06-01)", "pre_cutoff_cv_importance.csv")
+    _append_csv("Workstream 3A-3 — Phase 3A Pre-Cutoff CV Ablation", "phase3_cv_experiments.csv")
+    _append_csv("Workstream 3A-3 — Dedicated H=90 Pre-Cutoff CV Check", "phase3_cv_h90.csv")
+    _append_csv("Stage-1 Calendar-Day Uptime CV", "uptime_cv.csv")
+    _append_csv("Step 5 — Blind-Test Raw P50 Scoreboard (incl. CRMP+Koval)", "step5_scoreboard.csv")
+    _append_csv("Step 6A — Causal CQR + ACI Scoreboard", "step6_scoreboard.csv")
+    _append_csv("Step 6B — Active-Day Cumulative Oil", "step6_cumulative.csv")
+    _append_csv("Step 6C — 2-Stage Calendar-Day Booked Oil & Error Decomposition", "step6c_booked_calendar_oil.csv")
+    _append_csv("Pre-Cutoff Rolling OOF MC Calibration", "step6_portfolio_mc_oof_validation.csv")
+    _append_csv("Blind-Test Rolling OOF MC Calibration", "step6_portfolio_mc_blind_rolling.csv")
+    _append_csv("Correlated Portfolio Cumulative MC (Blind Test)", "step6_portfolio_mc.csv")
+    _append_csv("Step 7A — Blend Permutation Importance", "step7a_importance.csv")
+    _append_csv("Step 7B — Multi-Horizon Forecast Decay (incl. CRMP+Koval)", "step7b_horizons.csv")
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path
