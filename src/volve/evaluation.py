@@ -3380,16 +3380,20 @@ def generate_phase3a_handoff_report(cfg: PipelineConfig, out_path: Path) -> Path
             text=True,
             timeout=2,
         ).strip()
-        if branch and branch not in {"HEAD", "main", "master"} and branch != ver_label:
+        if branch and branch not in {"HEAD", "main", "master", ver_label, f"{ver_label}-dev"}:
             ver_label = f"{ver_label} ({branch})"
     except Exception:
         pass
 
     tables = cfg.paths.tables_dir
+    try:
+        tables_display = tables.resolve().relative_to(cfg.paths.root.resolve()).as_posix()
+    except ValueError:
+        tables_display = str(tables)
     lines: List[str] = [
         f"# Phase 3A Handoff Report — `volve-forecast` {ver_label}",
         "",
-        f"**Test Cutoff:** `{cfg.splits.test_cutoff}` | **Tables Dir:** `{tables}`",
+        f"**Test Cutoff:** `{cfg.splits.test_cutoff}` | **Tables Dir:** `{tables_display}`",
         "",
     ]
     sel_path = tables / "selected_config.json"

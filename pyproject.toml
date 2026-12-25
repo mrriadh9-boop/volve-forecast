@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volve-forecast"
-version = "0.5.1"
+version = "0.6.0"
 description = "Zero-leakage multi-well oil & water cut forecasting on the Equinor Volve field with causal CQR + ACI uncertainty quantification."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -953,10 +953,13 @@ def test_cv_derived_pruning_slices_and_physics_config_persistence():
     assert cfg.model.cv_pruning_spec == good_spec
 
 
-def test_generate_phase3a_handoff_report_dynamic_version_and_cv_importance(tmp_path):
+def test_generate_phase3a_handoff_report_dynamic_version_and_cv_importance(tmp_path, monkeypatch):
     """Handoff report uses dynamic volve.__version__ and inserts pre_cutoff_cv_importance before phase3_cv_experiments."""
+    import subprocess
     import volve
     from volve.evaluation import generate_phase3a_handoff_report
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: f"v{volve.__version__}-dev\n")
 
     cfg = PipelineConfig()
     cfg.paths.root = tmp_path
@@ -979,7 +982,10 @@ def test_generate_phase3a_handoff_report_dynamic_version_and_cv_importance(tmp_p
     first_line = text.splitlines()[0]
 
     assert volve.__version__ in first_line
+    assert f"(v{volve.__version__}-dev)" not in first_line
     assert "v0.4.0-dev" not in text
+    assert "outputs/tables" in text
+    assert "/content/volve_work" not in text
     assert "pre_cutoff_cv_importance.csv" in text
     assert "phase3_cv_experiments.csv" in text
     assert text.index("pre_cutoff_cv_importance.csv") < text.index("phase3_cv_experiments.csv")
