@@ -164,9 +164,9 @@ def prepare_producer_daily(
     on_hrs = prod["ON_STREAM_HRS"].fillna(0.0).clip(0.0, 24.0)
     is_active = (on_hrs >= min_on_stream_hrs) & (prod["BORE_OIL_VOL"] > 0)
     prod["is_active"] = is_active.astype(float)
-    prod["oil_24h"] = np.where(is_active, (prod["BORE_OIL_VOL"] / on_hrs) * 24.0, np.nan)
+    prod["oil_24h"] = np.where(is_active, (prod["BORE_OIL_VOL"] / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan)
     wat_pos = prod["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
-    prod["wat_24h"] = np.where(is_active, (wat_pos / on_hrs) * 24.0, np.nan)
+    prod["wat_24h"] = np.where(is_active, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan)
     total_liq = prod["oil_24h"] + prod["wat_24h"]
     prod["water_cut"] = np.where(is_active & (total_liq > 0), prod["wat_24h"] / total_liq, np.nan)
     prod.loc[prod["AVG_DOWNHOLE_PRESSURE"] <= 0, "AVG_DOWNHOLE_PRESSURE"] = np.nan

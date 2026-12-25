@@ -83,7 +83,7 @@ VOLVE_SKIP_REAL_DATA=1 python -m pytest -v
 
 The skipped-real-data test command and `python -m volve.norne_benchmark` run on a fresh clone, while `--skip-train` requires prior model checkpoints in `models/`.
 
-With `Volve production data.xlsx` placed in `data/raw/`, run all 121 tests and regenerate cached post-processing tables or evaluations without retraining.
+With `Volve production data.xlsx` placed in `data/raw/`, run all 124 tests and regenerate cached post-processing tables or evaluations without retraining.
 
 ```powershell
 python -m pytest -v

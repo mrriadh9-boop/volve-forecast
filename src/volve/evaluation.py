@@ -210,6 +210,8 @@ def winkler_interval_score(
     y_a = np.asarray(y, dtype=np.float64)
     lo_a = np.asarray(lo, dtype=np.float64)
     hi_a = np.asarray(hi, dtype=np.float64)
+    if y_a.size == 0:
+        return float("nan")
     width = hi_a - lo_a
     below = np.maximum(lo_a - y_a, 0.0)
     above = np.maximum(y_a - hi_a, 0.0)
@@ -521,12 +523,12 @@ def _eval_oof_bundle(
     f1c = full[full["well"] == "15/9-F-1 C"]
     f15d = full[full["well"] == "15/9-F-15 D"]
     f1c_err = (
-        mean_absolute_error(f1c["oil_actual"], f1c["oil_P50_mid"]) / f1c["oil_actual"].mean() * 100.0
+        mean_absolute_error(f1c["oil_actual"], f1c["oil_P50_mid"]) / max(float(f1c["oil_actual"].mean()), 1e-6) * 100.0
         if len(f1c) > 0
         else np.nan
     )
     f15d_err = (
-        mean_absolute_error(f15d["oil_actual"], f15d["oil_P50_mid"]) / f15d["oil_actual"].mean() * 100.0
+        mean_absolute_error(f15d["oil_actual"], f15d["oil_P50_mid"]) / max(float(f15d["oil_actual"].mean()), 1e-6) * 100.0
         if len(f15d) > 0
         else np.nan
     )
@@ -1056,17 +1058,20 @@ def run_pre_cutoff_cqr_and_dca_checks(
     field_wi_df: pd.DataFrame,
     cfg: PipelineConfig,
     val_oof_5seed_df: Optional[pd.DataFrame] = None,
+    inj_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """Run strictly pre-cutoff (< 2015-06-01) Rolling DCA selection & Sym vs. Asym CQR OOF gate."""
     device = resolve_device(cfg.model.device)
     cfg.paths.ensure_dirs()
     tc = pd.Timestamp(cfg.splits.test_cutoff)
 
+    use_v3 = cfg.features.feature_set == "v3_crm_physics"
+    base_fs = "v1_baseline" if use_v3 else cfg.features.feature_set
     ds = build_horizon_dataset(
         prod_all,
         field_wi_df,
         horizon_days=cfg.features.horizon_days,
-        feature_set=cfg.features.feature_set,
+        feature_set=base_fs,
         seq_len=cfg.features.seq_len,
         lag_tolerance_days=cfg.features.lag_tolerance_days,
         min_well_samples=cfg.features.min_well_samples,
@@ -1074,6 +1079,35 @@ def run_pre_cutoff_cqr_and_dca_checks(
         excluded_producers=cfg.features.excluded_producers,
     )
     folds = _build_cv_folds(ds, cfg)
+    fold_ds_v3: Optional[List[HorizonDataset]] = None
+    if use_v3:
+        if inj_df is None:
+            raise ValueError("feature_set='v3_crm_physics' requires `inj_df` from build_per_injector_daily().")
+        fold_phys = _fit_per_fold_physics_models(
+            prod_all,
+            inj_df,
+            folds,
+            refine_tau=bool(cfg.features.crmp_refine_tau),
+            throughput_mode=str(cfg.features.koval_throughput_mode),
+            k_ridge=float(cfg.features.koval_k_ridge),
+        )
+        fold_ds_v3 = [
+            build_horizon_dataset(
+                prod_all,
+                field_wi_df,
+                horizon_days=cfg.features.horizon_days,
+                feature_set="v3_crm_physics",
+                seq_len=cfg.features.seq_len,
+                lag_tolerance_days=cfg.features.lag_tolerance_days,
+                min_well_samples=cfg.features.min_well_samples,
+                min_on_stream_hrs=cfg.features.min_on_stream_hrs,
+                excluded_producers=cfg.features.excluded_producers,
+                inj_df=inj_df,
+                crmp_model=crmp_f,
+                koval_model=koval_f,
+            )
+            for crmp_f, koval_f in fold_phys
+        ]
 
     # ---- (a) Rolling Causal DCA vs Static Arps vs Naive strictly on pre-cutoff CV ----
     cv_mask = (
@@ -1090,8 +1124,10 @@ def run_pre_cutoff_cqr_and_dca_checks(
             w: mean_absolute_error(g["oil_actual"], g["pred"]) / max(float(g["oil_actual"].mean()), 1e-6) * 100.0
             for w, g in tmp.groupby("well")
         }
-        all_m = float(np.mean(list(errs.values())))
-        cont_m = float(np.mean([v for k, v in errs.items() if k != "15/9-F-1 C"]))
+        all_vals = list(errs.values())
+        cont_vals = [v for k, v in errs.items() if k != "15/9-F-1 C"]
+        all_m = float(np.mean(all_vals)) if all_vals else np.nan
+        cont_m = float(np.mean(cont_vals)) if cont_vals else np.nan
         f1c_m = float(errs.get("15/9-F-1 C", np.nan))
         return all_m, cont_m, f1c_m
 
@@ -1127,18 +1163,32 @@ def run_pre_cutoff_cqr_and_dca_checks(
 
     # ---- (b) Symmetric vs. Asymmetric CQR strictly on pre-cutoff Fold 3 OOF ----
     cv_seeds = cfg.model.horizon_seeds
-    gru_cv = _run_cv_model_family(
-        ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gru",
-        seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
-    )
-    tcn_cv = _run_cv_model_family(
-        ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="tcn",
-        seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
-    )
-    gbr_cv = _run_cv_model_family(
-        ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gbr",
-        seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
-    )
+    if use_v3:
+        gru_cv = _run_cv_neural_variant(
+            ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gru",
+            seeds=cv_seeds, fold_datasets=fold_ds_v3, wc_target_mode=cfg.features.wc_target_mode,
+        )
+        tcn_cv = _run_cv_neural_variant(
+            ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="tcn",
+            seeds=cv_seeds, fold_datasets=fold_ds_v3, wc_target_mode=cfg.features.wc_target_mode,
+        )
+        gbr_cv = _run_cv_neural_variant(
+            ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gbr",
+            seeds=cv_seeds, fold_datasets=fold_ds_v3, wc_target_mode=cfg.features.wc_target_mode,
+        )
+    else:
+        gru_cv = _run_cv_model_family(
+            ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gru",
+            seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+        )
+        tcn_cv = _run_cv_model_family(
+            ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="tcn",
+            seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+        )
+        gbr_cv = _run_cv_model_family(
+            ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gbr",
+            seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+        )
 
     oof_folds = []
     for rg, rt, rb in zip(gru_cv, tcn_cv, gbr_cv):
@@ -2368,10 +2418,14 @@ def run_ablation_cv(
                             warmup_df=oof_f12 if use_warm else None,
                             asymmetric=asym,
                         )
-                        oc = float(np.mean([((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0 for _, g in cal_f3.groupby("well")]))
-                        wc = float(np.mean([((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0 for _, g in cal_f3.groupby("well")]))
-                        owk = float(np.mean([winkler_interval_score(np.log(g["oil_actual"].clip(lower=1.0)), np.log(g["oil_P90_cal"].clip(lower=1.0)), np.log(g["oil_P10_cal"].clip(lower=1.0)), alpha=cfg.calibration.alpha) for _, g in cal_f3.groupby("well")]))
-                        wwk = float(np.mean([winkler_interval_score(g["wc_actual"], g["wc_P90_cal"], g["wc_P10_cal"], alpha=cfg.calibration.alpha) for _, g in cal_f3.groupby("well")]))
+                        o_covs_f3 = [((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0 for _, g in cal_f3.groupby("well")]
+                        w_covs_f3 = [((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0 for _, g in cal_f3.groupby("well")]
+                        o_wks_f3 = [winkler_interval_score(np.log(g["oil_actual"].clip(lower=1.0)), np.log(g["oil_P90_cal"].clip(lower=1.0)), np.log(g["oil_P10_cal"].clip(lower=1.0)), alpha=cfg.calibration.alpha) for _, g in cal_f3.groupby("well")]
+                        w_wks_f3 = [winkler_interval_score(g["wc_actual"], g["wc_P90_cal"], g["wc_P10_cal"], alpha=cfg.calibration.alpha) for _, g in cal_f3.groupby("well")]
+                        oc = float(np.mean(o_covs_f3)) if o_covs_f3 else np.nan
+                        wc = float(np.mean(w_covs_f3)) if w_covs_f3 else np.nan
+                        owk = float(np.mean(o_wks_f3)) if o_wks_f3 else np.nan
+                        wwk = float(np.mean(w_wks_f3)) if w_wks_f3 else np.nan
                         obj = abs(oc - 80.0) + abs(wc - 80.0) + 2.5 * owk + 5.0 * wwk
                         if obj < best_cal_obj:
                             best_cal_obj = obj
@@ -2908,7 +2962,10 @@ def compute_pre_cutoff_cv_group_importance(
                 denom = max(float(np.mean(yo)), 1e-6)
                 o_e.append(mean_absolute_error(yo, po[idx_w]) / denom * 100.0)
                 w_e.append(mean_absolute_error(yw, pw[idx_w]) * 100.0)
-            return float(np.mean(o_e)), float(np.mean(w_e))
+            return (
+                float(np.mean(o_e)) if o_e else np.nan,
+                float(np.mean(w_e)) if w_e else np.nan,
+            )
 
         base_oil, base_wc = _eval_tab(X_va)
         for gname, gcols in tab_groups.items():
@@ -3050,9 +3107,9 @@ def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
         lines.extend([f"## {sec_num}. {title}", "", f"Source: `{fname}`", "", "```text", df.to_string(index=False), "```", ""])
         sec_num += 1
 
-    _append_csv("CRMP Connectivity Parameters (< 2015-06-01)", "crmp_parameters.csv")
-    _append_csv("Koval Fractional-Flow Parameters (< 2015-06-01)", "koval_parameters.csv")
-    _append_csv("Pre-Cutoff CV Feature-Group Importance (< 2015-06-01)", "pre_cutoff_cv_importance.csv")
+    _append_csv(f"CRMP Connectivity Parameters (< {cfg.splits.test_cutoff})", "crmp_parameters.csv")
+    _append_csv(f"Koval Fractional-Flow Parameters (< {cfg.splits.test_cutoff})", "koval_parameters.csv")
+    _append_csv(f"Pre-Cutoff CV Feature-Group Importance (< {cfg.splits.test_cutoff})", "pre_cutoff_cv_importance.csv")
     _append_csv("Pre-Cutoff CV Ablation (H=30)", "cv_ablation_h30.csv")
     _append_csv("Pre-Cutoff CV Check (H=90)", "cv_ablation_h90.csv")
     _append_csv("Stage-1 Calendar-Day Uptime CV", "uptime_cv.csv")

@@ -2562,9 +2562,19 @@ def recompute_norne_opm_outputs(
     cont_wells = sorted(w for w, r in regime_map.items() if r == "continuous")
     inter_wells = sorted(w for w, r in regime_map.items() if r == "intermittent")
 
+    blind_months_opm = sorted(
+        pd.to_datetime(obs_monthly.loc[obs_monthly["month_start"] >= t_cut_ts, "month_start"], format="mixed").unique()
+    )
+    n_opm_months = len(blind_months_opm)
+    opm_month_range = (
+        f"{pd.Timestamp(blind_months_opm[0]).strftime('%Y-%m-%d')} .. {pd.Timestamp(blind_months_opm[-1]).strftime('%Y-%m-%d')}"
+        if blind_months_opm
+        else f"{t_cut_d}"
+    )
+
     report_lines = [
         "# Norne OPM Flow Blind-Restart Report",
-        f"- **Branch:** `main` | **T_cut:** `{t_cut_d}` (`15` complete months `2005-09-01 .. 2006-11-01`; `{len(target_dates) - 1}` shared schedule dates)",
+        f"- **Branch:** `main` | **T_cut:** `{t_cut_d}` (`{n_opm_months}` complete months `{opm_month_range}`; `{len(target_dates) - 1}` shared schedule dates)",
         f"- **Scored Producers ({len(eval_wells)}):** `{eval_wells}`",
         f"  - Continuous (`>=12/15` active mo, `{len(cont_wells)}`): `{cont_wells}`",
         f"  - Intermittent / Abandoned (`<12/15` active mo, `{len(inter_wells)}`): `{inter_wells}`",

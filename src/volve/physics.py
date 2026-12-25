@@ -543,7 +543,7 @@ class CRMPModel:
                 th = np.concatenate([[q0_vec[wi_idx]], f_mat[wi_idx], [J_vec[wi_idx]]])
                 r = A @ th - y_obs
                 sst = float(np.sum((y_obs - np.mean(y_obs)) ** 2))
-                r2 = 1.0 - float(np.dot(r, r)) / max(sst, 1e-9)
+                r2 = float(1.0 - float(np.dot(r, r)) / sst) if sst > 1e-9 else float("nan")
                 f_dict = {inj_wells[ii]: float(f_mat[wi_idx, ii]) for ii in range(n_inj)}
                 self.producer_params[w] = CRMPProducerParams(
                     producer=w,

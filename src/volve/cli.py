@@ -863,7 +863,6 @@ def main(argv: Optional[List[str]] = None) -> None:
     cfg = PipelineConfig()
     cfg.model.use_amp = bool(args.amp)
     cfg.model.device = str(args.device)
-    _apply_cli_physics_overrides(cfg, args)
     if args.data_path:
         cfg.paths.raw_excel = Path(args.data_path)
 
@@ -896,16 +895,18 @@ def main(argv: Optional[List[str]] = None) -> None:
     sync_dir = Path(args.sync_dir) if args.sync_dir else None
     cfg.paths.ensure_dirs()
 
+    requested = list(ALL_STEPS) if "all" in args.steps else args.steps
     # Pre-load saved pre-cutoff selection before running `physics` (or downstream steps)
     # so `volve --steps physics` honors promoted physics settings while still allowing
     # explicit CLI flags (`--crmp-refine-tau`, `--koval-throughput-mode`, `--koval-k-ridge`)
-    # to override `selected_config.json`.
-    preloaded_sel = _load_saved_selection(cfg)
-    if preloaded_sel is not None:
-        _apply_selected_config(cfg, preloaded_sel)
+    # to override `selected_config.json`. Skip pre-loading for `cv_baseline` so baseline
+    # CV always starts from clean PipelineConfig defaults.
+    if not ("cv_baseline" in requested and not args.skip_train):
+        preloaded_sel = _load_saved_selection(cfg)
+        if preloaded_sel is not None:
+            _apply_selected_config(cfg, preloaded_sel)
     _apply_cli_physics_overrides(cfg, args)
 
-    requested = list(ALL_STEPS) if "all" in args.steps else args.steps
     device = resolve_device(cfg.model.device)
     t_total = time.perf_counter()
 
@@ -1068,10 +1069,17 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if "cqr_oof" in requested:
         val_oof_ref = artifacts["val_oof_df"] if artifacts is not None else None
-        run_pre_cutoff_cqr_and_dca_checks(prod_all, field_wi_df, cfg, val_oof_5seed_df=val_oof_ref)
+        run_pre_cutoff_cqr_and_dca_checks(
+            prod_all,
+            field_wi_df,
+            cfg,
+            val_oof_5seed_df=val_oof_ref,
+            inj_df=inj_df,
+        )
         saved_sel = _load_saved_selection(cfg)
         if saved_sel is not None:
             _apply_selected_config(cfg, saved_sel)
+        _apply_cli_physics_overrides(cfg, args)
 
     pred_df: Optional[pd.DataFrame] = None
     if "eval" in requested and artifacts is not None:
