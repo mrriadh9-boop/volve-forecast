@@ -495,3 +495,38 @@ def test_step7a_feature_group_map_includes_anchor_oil_and_gap():
     assert set(groups["Rate & On-Stream"]["tab"]) == {"anchor_oil", "log_anchor_oil"}
     assert groups["Cyclic Shut-In/Restart"]["stat"] == [4, 5]
     assert set(groups["Cyclic Shut-In/Restart"]["tab"]) == {"gap_norm", "gap_days"}
+
+
+def test_koval_residual_wc_target_mode_roundtrip_and_clamping():
+    """Verify wc_target_mode='koval_residual' round-trip (2D & 3D), [0, 1] clamping, and NaN fallback."""
+    meta = pd.DataFrame(
+        {
+            "oil_actual": [500.0, 800.0, 100.0, 600.0],
+            "wc_actual": [0.45, 0.80, 0.02, 0.99],
+            "anchor_oil": [520.0, 750.0, 120.0, 580.0],
+            "anchor_wc": [0.30, 0.60, 0.10, 0.85],
+            "last_oil": [510.0, 760.0, 115.0, 590.0],
+            "last_wc": [0.31, 0.61, 0.11, 0.84],
+            "koval_wc_pred": [0.40, 0.70, np.nan, 0.95],
+        }
+    )
+    y = make_targets(meta, target_mode="median_log1p", wc_target_mode="koval_residual")
+    assert y.shape == (4, 2)
+    # Row 0: 0.45 - 0.40 = 0.05; Row 2 falls back to anchor_wc=0.10: 0.02 - 0.10 = -0.08
+    np.testing.assert_allclose(y[:, 1], [0.05, 0.10, -0.08, 0.04], atol=1e-6)
+
+    # 2D round-trip
+    oil_2d, wc_2d = invert_predictions(y, meta, target_mode="median_log1p", wc_target_mode="koval_residual")
+    np.testing.assert_allclose(oil_2d, meta["oil_actual"].to_numpy(), atol=1e-4)
+    np.testing.assert_allclose(wc_2d, meta["wc_actual"].to_numpy(), atol=1e-6)
+
+    # 3D quantile array round-trip & [0, 1] clamping
+    pred_3d = np.stack([y - np.array([0.1, 0.6]), y, y + np.array([0.1, 0.6])], axis=-1)
+    oil_3d, wc_3d = invert_predictions(pred_3d, meta, target_mode="median_log1p", wc_target_mode="koval_residual")
+    assert oil_3d.shape == (4, 3) and wc_3d.shape == (4, 3)
+    np.testing.assert_allclose(wc_3d[:, 1], meta["wc_actual"].to_numpy(), atol=1e-6)
+    assert (wc_3d >= 0.0).all() and (wc_3d <= 1.0).all()
+
+    # Unknown wc_target_mode raises ValueError
+    with pytest.raises(ValueError, match="Unsupported wc_target_mode"):
+        make_targets(meta, target_mode="median_log1p", wc_target_mode="invalid_mode")

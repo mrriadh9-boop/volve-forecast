@@ -321,3 +321,78 @@ def test_exact_baseline_blind_test_count(real_volve_data):
     ds = build_horizon_dataset(prod, wi, horizon_days=30, feature_set="v1_baseline")
     n_test = int((ds.meta["target_date"] >= pd.Timestamp("2015-06-01")).sum())
     assert n_test == 1724, f"Expected 1724 blind test well-days, got {n_test}"
+
+
+def test_compute_pre_cutoff_cv_group_importance_rejects_post_cutoff(synthetic_volve_data):
+    """compute_pre_cutoff_cv_group_importance must assert/raise if any row has target_date >= test_cutoff."""
+    from volve.config import PipelineConfig
+    from volve.evaluation import _build_cv_folds, compute_pre_cutoff_cv_group_importance
+
+    _, wi, prod = synthetic_volve_data
+    ds = build_horizon_dataset(prod, wi, horizon_days=30, feature_set="v1_baseline")
+    cfg = PipelineConfig()
+    cfg.splits.test_cutoff = "2015-06-01"
+    folds = _build_cv_folds(ds, cfg)
+
+    # Full synthetic dataset includes post-cutoff rows -> MUST raise AssertionError
+    assert (ds.meta["target_date"] >= pd.Timestamp(cfg.splits.test_cutoff)).any()
+    with pytest.raises(AssertionError, match="target_date >= test_cutoff"):
+        compute_pre_cutoff_cv_group_importance(ds, folds, cfg, n_repeats=1, seed=42)
+
+    # Strictly pre-cutoff subset succeeds and tags provenance='pre_cutoff_cv'
+    pre_m = (ds.meta["target_date"] < pd.Timestamp(cfg.splits.test_cutoff)).to_numpy()
+    ds_pre = type(ds)(
+        X_seq_raw=ds.X_seq_raw[pre_m],
+        static_raw=ds.static_raw[pre_m],
+        X_tab=ds.X_tab.loc[pre_m].reset_index(drop=True),
+        meta=ds.meta.loc[pre_m].reset_index(drop=True),
+        seq_feature_names=ds.seq_feature_names,
+        binary_seq_indices=ds.binary_seq_indices,
+        static_feature_names=ds.static_feature_names,
+        scale_static_indices=ds.scale_static_indices,
+        horizon_days=ds.horizon_days,
+        feature_set=ds.feature_set,
+        well_names=ds.well_names,
+    )
+    folds_pre = _build_cv_folds(ds_pre, cfg)
+    res = compute_pre_cutoff_cv_group_importance(ds_pre, folds_pre, cfg, n_repeats=1, seed=42)
+    assert res["pruning_spec"]["provenance"] == "pre_cutoff_cv"
+    assert pd.Timestamp(res["max_target_date"]) < pd.Timestamp(cfg.splits.test_cutoff)
+    assert len(res["importance_df"]) > 0
+
+    # B3: all drop_seq, drop_static, drop_tab entries must be str present in dataset column names
+    from volve.features import build_target_feature_slices
+
+    for res_chk in (
+        res,
+        compute_pre_cutoff_cv_group_importance(
+            ds_pre, folds_pre, cfg, n_repeats=1, seed=42, drop_tol_oil_pct=1e6, drop_tol_wc_pts=1e6
+        ),
+    ):
+        spec = res_chk["pruning_spec"]
+        for t in ("oil", "wc"):
+            for key, valid_cols in (
+                ("drop_seq", set(ds_pre.seq_feature_names)),
+                ("drop_static", set(ds_pre.static_feature_names)),
+                ("drop_tab", set(ds_pre.X_tab.columns)),
+            ):
+                entries = spec[t][key]
+                assert all(isinstance(x, str) for x in entries), f"{t}.{key} contains non-str: {entries}"
+                assert set(entries).issubset(valid_cols), f"{t}.{key} has unknown cols: {set(entries) - valid_cols}"
+
+        if res_chk is not res:
+            # High tolerance guarantees non-empty drop lists and round-trips cleanly into build_target_feature_slices
+            assert len(spec["oil"]["drop_seq"]) > 0 and len(spec["wc"]["drop_seq"]) > 0
+            slices = build_target_feature_slices(
+                ds_pre.seq_feature_names,
+                ds_pre.static_feature_names,
+                n_wells_oh=len(ds_pre.well_names),
+                tab_cols=list(ds_pre.X_tab.columns),
+                oil_pruning_preset="cv_derived",
+                wc_pruning_preset="cv_derived",
+                custom_pruning_spec=spec,
+            )
+            assert not set(spec["oil"]["drop_seq"]).intersection(slices["oil"].seq_names)
+            assert not set(spec["wc"]["drop_seq"]).intersection(slices["wc"].seq_names)
+            assert not set(spec["oil"]["drop_static"]).intersection(slices["oil"].static_names)
+            assert not set(spec["wc"]["drop_tab"]).intersection(slices["wc"].tab_cols)

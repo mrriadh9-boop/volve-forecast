@@ -2,7 +2,7 @@
   "target_mode": "median_log1p",
   "feature_set": "v1_baseline",
   "model_family": "blend_all",
-  "model_label": "blend_gru50_tcn25_gbr25_asym_decoupled_v1",
+  "model_label": "blend_gru50_tcn25_gbr25_joint_v1_baseline",
   "blend_gru_weight": 0.5,
   "blend_tcn_weight": 0.25,
   "blend_gbr_weight": 0.25,
@@ -13,24 +13,24 @@
   "cv_selection_note": "Selected strictly on expanding pre-cutoff CV (< 2015-06-01).",
   "asymmetric": false,
   "cqr_asymmetric_oof_note": "Promoted asymmetric=False on pre-cutoff Fold 3 OOF (warm=F1+2): Sym Oil Cov=78.1%, W=805.1, Wk=1.230, WC Cov=74.7%, WC Wk=0.269 vs Asym Oil Cov=78.9%, W=1142.1, Wk=1.526, WC Cov=73.9%, WC Wk=0.299.",
-  "decoupled_targets": true,
-  "pruning_preset": "asymmetric",
+  "decoupled_targets": false,
+  "pruning_preset": "none",
   "monotonic_quantiles": false,
   "uptime_model_selected": "naive_trailing_60d",
   "uptime_ml_model": "hurdle_cls_cond",
   "uptime_naive_model": "naive_trailing_60d",
   "phase2_promotion_note": "Retained joint_v1 baseline (no decoupled/pruned/monotonic candidate cleared promotion gate). Winner=joint_v1 (decoupled=False, pruning=none, monotonic=False): Oil=18.64% (vs 18.64%), WC=3.74 pts (vs 3.74), OilWk=1.585 (vs 1.585), WCWk=0.249 (vs 0.249).",
-  "oil_pruning_preset": "prune_moderate",
+  "oil_pruning_preset": "none",
   "wc_pruning_preset": "none",
-  "oil_monotonic_quantiles": true,
+  "oil_monotonic_quantiles": false,
   "wc_monotonic_quantiles": false,
   "wc_physics_reg_weight": 0.0,
   "wc_physics_drop_tol": 0.05,
-  "phase3a_promotion_note": "Promoted over joint_v1_baseline on pre-cutoff Phase 3A CV. Winner=asym_decoupled_v1 (fs=v1_baseline, dec=True, oil=prune_moderate/mono=True, wc=none/mono=False, wreg=0.0): Oil=18.75% (vs 18.81%), WC=3.65 pts (vs 3.73), OilWk=1.518 (vs 1.584), WCWk=0.243 (vs 0.248).",
-  "phase3a_top_v3_h90_candidate": "joint_v3_crm_physics",
+  "phase3a_promotion_note": "Retained joint_v1_baseline (no Phase 3A candidate cleared promotion gate without Winkler degradation). Winner=joint_v1_baseline (fs=v1_baseline, dec=False, wctm=anchor_delta, oil=none/mono=False, wc=none/mono=False, wreg=0.0): Oil=18.67% (vs 18.67%), WC=3.72 pts (vs 3.72), OilWk=1.576 (vs 1.576), WCWk=0.248 (vs 0.248).",
+  "phase3a_top_v3_h90_candidate": "asym_decoupled_v3_crm_koval_resid",
   "h90_promoted": true,
   "h90_config": {
-    "config_label": "joint_v3_crm_physics",
+    "config_label": "joint_v3_crm_koval_resid",
     "feature_set": "v3_crm_physics",
     "decoupled_targets": false,
     "oil_pruning_preset": "none",
@@ -38,9 +38,10 @@
     "oil_monotonic_quantiles": false,
     "wc_monotonic_quantiles": false,
     "wc_physics_reg_weight": 0.0,
+    "wc_target_mode": "koval_residual",
     "source": "phase3_cv_h90.csv"
   },
-  "h90_config_label": "joint_v3_crm_physics",
+  "h90_config_label": "joint_v3_crm_koval_resid",
   "h90_feature_set": "v3_crm_physics",
   "h90_decoupled_targets": false,
   "h90_oil_pruning_preset": "none",
@@ -48,5 +49,67 @@
   "h90_oil_monotonic_quantiles": false,
   "h90_wc_monotonic_quantiles": false,
   "h90_wc_physics_reg_weight": 0.0,
-  "h90_promotion_note": "Promoted joint_v3_crm_physics for H=90 strictly on pre-cutoff phase3_cv_h90.csv (beat joint_v1_baseline_h90 on all 4 metrics): Oil 32.62% vs 36.66%, WC 8.78 vs 10.88 pts, OilWk 2.809 vs 2.943, WCWk 0.710 vs 0.830."
+  "h90_promotion_note": "Promoted joint_v3_crm_koval_resid for H=90 strictly on pre-cutoff phase3_cv_h90.csv (beat joint_v1_baseline_h90 on all 4 metrics): Oil 33.19% vs 36.62%, WC 7.88 vs 10.89 pts, OilWk 2.859 vs 2.940, WCWk 0.626 vs 0.831.",
+  "wc_target_mode": "anchor_delta",
+  "crmp_refine_tau": true,
+  "koval_throughput_mode": "allocated_injection",
+  "koval_k_ridge": 0.0,
+  "cv_pruning_spec": {
+    "provenance": "pre_cutoff_cv",
+    "test_cutoff": "2015-06-01",
+    "oil": {
+      "drop_groups": [
+        "Field Water Injection",
+        "Reservoir Maturity",
+        "Water Cut Dynamics"
+      ],
+      "drop_seq": [
+        "field_wi_30d",
+        "log_age_days",
+        "wc_ff",
+        "wc_rel"
+      ],
+      "drop_static": [
+        "anchor_wc"
+      ],
+      "drop_tab": [
+        "age_days",
+        "anchor_wc",
+        "cum_oil_mm3",
+        "cum_wi_mm3",
+        "field_wi_30d"
+      ]
+    },
+    "wc": {
+      "drop_groups": [
+        "Cyclic Shut-In/Restart",
+        "Downhole Pressure (PDG)",
+        "Field Water Injection"
+      ],
+      "drop_seq": [
+        "field_wi_30d",
+        "log_dsr",
+        "log_psl",
+        "pdg_ff",
+        "pdg_miss",
+        "shut_in_30d"
+      ],
+      "drop_static": [
+        "gap_norm",
+        "log_dsr",
+        "log_psl",
+        "shut_in_30d"
+      ],
+      "drop_tab": [
+        "cum_wi_mm3",
+        "days_since_restart",
+        "field_wi_30d",
+        "gap_days",
+        "pdg",
+        "prev_shutin_len",
+        "shut_in_30d"
+      ]
+    }
+  },
+  "h90_wc_target_mode": "koval_residual"
 }

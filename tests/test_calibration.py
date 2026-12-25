@@ -397,3 +397,76 @@ def test_cqr_aci_max_oil_cap_and_causal_score_mask(asymmetric):
     chk = cal_masked["target_date"] < (t0 + pd.Timedelta(days=30))
     np.testing.assert_array_equal(cal_masked.loc[chk, "oil_P90_cal"].to_numpy(), cal_mut.loc[chk, "oil_P90_cal"].to_numpy())
     np.testing.assert_array_equal(cal_masked.loc[chk, "oil_P10_cal"].to_numpy(), cal_mut.loc[chk, "oil_P10_cal"].to_numpy())
+
+
+def test_portfolio_mc_causal_only_no_right_boundary_leakage():
+    """validate_portfolio_mc_calibration(causal_only=True) must only fit on target_date < window_start."""
+    oof_df, _ = _make_multiwell_mc_frames(seed=77)
+    val_causal = validate_portfolio_mc_calibration(
+        oof_df,
+        window_days=(30,),
+        step_days=14,
+        n_sims=100,
+        seed=42,
+        methods=("gaussian_ar1",),
+        causal_only=True,
+    )
+    val_legacy = validate_portfolio_mc_calibration(
+        oof_df,
+        window_days=(30,),
+        step_days=14,
+        n_sims=100,
+        seed=42,
+        methods=("gaussian_ar1",),
+        causal_only=False,
+    )
+    assert len(val_causal) == 1
+    assert len(val_legacy) == 1
+    # Causal mode skips earliest windows lacking 40 prior rows, so N Windows <= legacy
+    assert int(val_causal["N Windows"].iloc[0]) < int(val_legacy["N Windows"].iloc[0])
+
+    # Tiny OOF frame (< 40 prior rows for every window) must return empty DataFrame under causal_only=True
+    tiny = oof_df.sort_values("target_date").iloc[:35].copy()
+    val_tiny = validate_portfolio_mc_calibration(
+        tiny,
+        window_days=(7,),
+        step_days=7,
+        n_sims=50,
+        seed=42,
+        methods=("gaussian_ar1",),
+        causal_only=True,
+    )
+    assert len(val_tiny) == 0
+
+    # M1: >= 40 prior rows spread across only 25 calendar days (< 30) must be skipped
+    all_dates = sorted(oof_df["target_date"].unique())
+    df_25_plus_7 = oof_df[
+        oof_df["target_date"].isin(all_dates[:25] + all_dates[25:32])
+    ].copy()
+    # Prior rows before window_start=all_dates[25]: 25 days * 3 wells = 75 rows (>= 40), only 25 unique dates (< 30)
+    val_25 = validate_portfolio_mc_calibration(
+        df_25_plus_7,
+        window_days=(7,),
+        step_days=25,
+        n_sims=50,
+        seed=42,
+        methods=("gaussian_ar1",),
+        causal_only=True,
+    )
+    assert len(val_25) == 0
+
+    # Expanding to 31 prior calendar days (>= 30) allows the window through
+    df_31_plus_7 = oof_df[
+        oof_df["target_date"].isin(all_dates[:38])
+    ].copy()
+    val_31 = validate_portfolio_mc_calibration(
+        df_31_plus_7,
+        window_days=(7,),
+        step_days=31,
+        n_sims=50,
+        seed=42,
+        methods=("gaussian_ar1",),
+        causal_only=True,
+    )
+    assert len(val_31) == 1
+    assert int(val_31["N Windows"].iloc[0]) == 1

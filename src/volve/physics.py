@@ -131,6 +131,7 @@ class CRMPModel:
     j_max: float = 50.0
     pdg_min_uptime: float = 0.70
     pdg_recent_min_uptime: float = 0.50
+    refine_tau: bool = False
     fit_cutoff: str = ""
     injector_wells: List[str] = field(default_factory=list)
     producer_params: Dict[str, CRMPProducerParams] = field(default_factory=dict)
@@ -302,99 +303,218 @@ class CRMPModel:
             A = np.column_stack(cols)
             well_linear[w] = (A, y_obs, use_bhp, q_max, n_act)
 
-        # Stage 2: Coupled bounded SLSQP enforcing sum_j f_ij <= 1.0 per injector
+        # Stage 2: Coupled O(1) column-scaled, objective-normalized bounded SLSQP
+        # enforcing sum_j f_ij <= 1.0 per injector (with optional tau_j refinement pass)
         opt_wells = sorted(well_linear.keys())
         self.producer_params = dict(fallback_params)
         if opt_wells:
             n_w = len(opt_wells)
             stride = 2 + n_inj
-            x0_all: List[float] = []
-            bounds: List[Tuple[float, float]] = []
-            for w in opt_wells:
-                _, q0_fit, f_fit, J_fit, use_bhp, _, _, well_inj_active = fitted_stage1[w]
-                _, _, _, q_max, _ = well_linear[w]
-                x0_all.extend(
-                    [q0_fit]
-                    + [float(f_fit[ii]) if well_inj_active[ii] else 0.0 for ii in range(n_inj)]
-                    + [J_fit if use_bhp else 0.0]
-                )
-                bounds.append((0.0, max(3.0 * q_max, 100.0)))
-                bounds.extend([(0.0, 1.0) if well_inj_active[ii] else (0.0, 0.0) for ii in range(n_inj)])
-                bounds.append((0.0, self.j_max) if use_bhp else (0.0, 0.0))
 
-            if n_inj > 0:
-                def _obj_and_grad(x: np.ndarray) -> Tuple[float, np.ndarray]:
-                    loss = 0.0
-                    grad = np.zeros_like(x)
-                    for wi_idx, w in enumerate(opt_wells):
-                        s = wi_idx * stride
-                        theta = x[s : s + stride]
-                        A, y_obs, _, _, _ = well_linear[w]
-                        scale = max(float(np.mean(y_obs)) ** 2 * float(len(y_obs)), 1.0)
-                        r = A @ theta - y_obs
-                        loss += 0.5 * float(np.dot(r, r)) / scale
-                        grad[s : s + stride] = (A.T @ r) / scale
-                    return loss, grad
+            def _solve_stage2_slsqp(
+                wl_map: Dict[str, Tuple[np.ndarray, np.ndarray, bool, float, int]],
+                init_theta: Dict[str, Tuple[float, np.ndarray, float]],
+            ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
+                x0_u: List[float] = []
+                bounds_u: List[Tuple[float, float]] = []
+                scaled_data: List[Tuple[np.ndarray, np.ndarray, float, np.ndarray]] = []
 
-                cons = []
-                for ii in range(n_inj):
-                    def _con(x: np.ndarray, ii: int = ii) -> float:
-                        return 1.0 - sum(float(x[wi_idx * stride + 1 + ii]) for wi_idx in range(n_w))
+                for w in opt_wells:
+                    A, y_obs, use_bhp, q_max, n_act = wl_map[w]
+                    _, _, _, _, _, _, _, well_inj_active = fitted_stage1[w]
+                    q0_i, f_i, J_i = init_theta[w]
 
-                    def _jac(x: np.ndarray, ii: int = ii) -> np.ndarray:
-                        g = np.zeros_like(x)
-                        for wi_idx in range(n_w):
-                            g[wi_idx * stride + 1 + ii] = -1.0
-                        return g
+                    y_scale = max(float(np.mean(y_obs)), 1.0)
+                    y_norm = y_obs / y_scale
+                    s_col = np.ones(stride, dtype=np.float64)
+                    for k in range(1, stride):
+                        mk = float(np.mean(np.abs(A[:, k])))
+                        s_col[k] = max(mk, 1.0)
+                    s_rel = np.ones(stride, dtype=np.float64)
+                    s_rel[1:] = s_col[1:] / y_scale
 
-                    cons.append({"type": "ineq", "fun": _con, "jac": _jac})
+                    A_sc = np.empty_like(A, dtype=np.float64)
+                    A_sc[:, 0] = A[:, 0]
+                    for k in range(1, stride):
+                        A_sc[:, k] = A[:, k] / s_col[k]
 
-                res_c = minimize(
-                    _obj_and_grad,
-                    np.asarray(x0_all, dtype=np.float64),
-                    method="SLSQP",
-                    jac=True,
-                    bounds=bounds,
-                    constraints=cons,
-                    options={"maxiter": 300, "ftol": 1e-10},
-                )
-                stage2_ok = bool(res_c.success)
-                stage2_status = int(res_c.status)
-                if not stage2_ok:
-                    warnings.warn(
-                        f"CRMPModel Stage-2 SLSQP did not converge "
-                        f"(status={stage2_status}, message={getattr(res_c, 'message', '')!r}).",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                x_sol = np.asarray(res_c.x, dtype=np.float64)
-            else:
-                stage2_ok = True
-                stage2_status = 0
-                x_sol = np.asarray(x0_all, dtype=np.float64)
+                    scaled_data.append((A_sc, y_norm, float(max(n_act, 1)), s_rel))
 
-            # Build allocation matrix (n_w, n_inj) and guarantee exact column mass-balance <= 1.0
-            f_mat = np.zeros((n_w, n_inj), dtype=np.float64)
-            q0_vec = np.zeros(n_w, dtype=np.float64)
-            J_vec = np.zeros(n_w, dtype=np.float64)
-            for wi_idx, w in enumerate(opt_wells):
-                _, _, _, _, _, _, _, well_inj_active = fitted_stage1[w]
-                s = wi_idx * stride
-                th = x_sol[s : s + stride]
-                q0_vec[wi_idx] = max(0.0, float(th[0]))
-                if n_inj > 0:
-                    f_mat[wi_idx] = np.clip(th[1 : 1 + n_inj], 0.0, 1.0)
+                    x0_u.append(float(q0_i) / y_scale)
+                    bounds_u.append((0.0, max(3.0 * q_max, 100.0) / y_scale))
                     for ii in range(n_inj):
-                        if not global_inj_active[ii] or not well_inj_active[ii]:
-                            f_mat[wi_idx, ii] = 0.0
-                J_vec[wi_idx] = max(0.0, float(th[-1])) if well_linear[w][2] else 0.0
+                        if well_inj_active[ii]:
+                            x0_u.append(float(f_i[ii]) * float(s_rel[1 + ii]))
+                            bounds_u.append((0.0, float(s_rel[1 + ii])))
+                        else:
+                            x0_u.append(0.0)
+                            bounds_u.append((0.0, 0.0))
+                    if use_bhp:
+                        x0_u.append(float(J_i) * float(s_rel[-1]))
+                        bounds_u.append((0.0, float(self.j_max) * float(s_rel[-1])))
+                    else:
+                        x0_u.append(0.0)
+                        bounds_u.append((0.0, 0.0))
 
-            for ii in range(n_inj):
-                if float(f_mat[:, ii].sum()) > 1.0:
-                    f_mat[:, ii] = _project_capped_simplex(f_mat[:, ii], cap=1.0)
+                if n_inj > 0:
+                    def _obj_and_grad(u: np.ndarray) -> Tuple[float, np.ndarray]:
+                        loss = 0.0
+                        grad = np.zeros_like(u)
+                        for wi_idx in range(n_w):
+                            s = wi_idx * stride
+                            uw = u[s : s + stride]
+                            A_sc, y_norm, nf, _ = scaled_data[wi_idx]
+                            r = A_sc @ uw - y_norm
+                            loss += 0.5 * float(np.dot(r, r)) / nf
+                            grad[s : s + stride] = (A_sc.T @ r) / nf
+                        return loss, grad
+
+                    well_active_mat = [fitted_stage1[w][7] for w in opt_wells]
+                    cons = []
+                    for ii in range(n_inj):
+                        def _con(u: np.ndarray, ii: int = ii) -> float:
+                            total = 0.0
+                            for wi_idx in range(n_w):
+                                if not well_active_mat[wi_idx][ii]:
+                                    continue
+                                sr = float(scaled_data[wi_idx][3][1 + ii])
+                                total += float(u[wi_idx * stride + 1 + ii]) / max(sr, 1e-12)
+                            return 1.0 - total
+
+                        def _jac(u: np.ndarray, ii: int = ii) -> np.ndarray:
+                            g = np.zeros_like(u)
+                            for wi_idx in range(n_w):
+                                if not well_active_mat[wi_idx][ii]:
+                                    continue
+                                sr = float(scaled_data[wi_idx][3][1 + ii])
+                                g[wi_idx * stride + 1 + ii] = -1.0 / max(sr, 1e-12)
+                            return g
+
+                        cons.append({"type": "ineq", "fun": _con, "jac": _jac})
+
+                    res_c = minimize(
+                        _obj_and_grad,
+                        np.asarray(x0_u, dtype=np.float64),
+                        method="SLSQP",
+                        jac=True,
+                        bounds=bounds_u,
+                        constraints=cons,
+                        options={"maxiter": 300, "ftol": 1e-10},
+                    )
+                    s2_ok = bool(res_c.success)
+                    s2_status = int(res_c.status)
+                    if not s2_ok:
+                        warnings.warn(
+                            f"CRMPModel Stage-2 SLSQP did not converge "
+                            f"(status={s2_status}, message={getattr(res_c, 'message', '')!r}).",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                    u_sol = np.asarray(res_c.x, dtype=np.float64)
+                else:
+                    s2_ok = True
+                    s2_status = 0
+                    u_sol = np.asarray(x0_u, dtype=np.float64)
+
+                f_m = np.zeros((n_w, n_inj), dtype=np.float64)
+                q0_v = np.zeros(n_w, dtype=np.float64)
+                J_v = np.zeros(n_w, dtype=np.float64)
+                for wi_idx, w in enumerate(opt_wells):
+                    _, y_obs, use_bhp, _, _ = wl_map[w]
+                    _, _, _, _, _, _, _, well_inj_active = fitted_stage1[w]
+                    s = wi_idx * stride
+                    uw = u_sol[s : s + stride]
+                    y_scale = max(float(np.mean(y_obs)), 1.0)
+                    s_rel = scaled_data[wi_idx][3]
+                    q0_v[wi_idx] = max(0.0, float(uw[0]) * y_scale)
+                    if n_inj > 0:
+                        for ii in range(n_inj):
+                            if global_inj_active[ii] and well_inj_active[ii]:
+                                f_m[wi_idx, ii] = float(
+                                    np.clip(float(uw[1 + ii]) / max(float(s_rel[1 + ii]), 1e-12), 0.0, 1.0)
+                                )
+                    J_v[wi_idx] = (
+                        max(0.0, float(uw[-1]) / max(float(s_rel[-1]), 1e-12)) if use_bhp else 0.0
+                    )
+
+                for ii in range(n_inj):
+                    if float(f_m[:, ii].sum()) > 1.0:
+                        f_m[:, ii] = _project_capped_simplex(f_m[:, ii], cap=1.0)
+                return q0_v, f_m, J_v, s2_ok, s2_status
+
+            init_th_1 = {
+                w: (fitted_stage1[w][1], fitted_stage1[w][2], fitted_stage1[w][3]) for w in opt_wells
+            }
+            q0_vec, f_mat, J_vec, stage2_ok, stage2_status = _solve_stage2_slsqp(well_linear, init_th_1)
+            tau_final: Dict[str, float] = {w: float(fitted_stage1[w][0]) for w in opt_wells}
+
+            if self.refine_tau:
+                well_linear_ref: Dict[str, Tuple[np.ndarray, np.ndarray, bool, float, int]] = {}
+                init_th_2: Dict[str, Tuple[float, np.ndarray, float]] = {}
+                for wi_idx, w in enumerate(opt_wells):
+                    tau_cur = tau_final[w]
+                    _, _, _, _, use_bhp, _, _, well_inj_active = fitted_stage1[w]
+                    _, y_obs, _, q_max, n_act = well_linear[w]
+                    f_fixed = f_mat[wi_idx].copy()
+
+                    grp = prod_pre.loc[prod_pre["NPD_WELL_BORE_NAME"].astype(str) == w]
+                    act_dates = grp.loc[
+                        (grp["is_active"] == 1.0) & grp["oil_24h"].notna() & grp["wat_24h"].notna(),
+                        "DATEPRD",
+                    ]
+                    t_start = act_dates.min()
+                    idx = pd.date_range(t_start, cal_end, freq="D")
+                    pos0 = int(cal_pre.get_loc(t_start))
+                    pos1 = int(cal_pre.get_loc(cal_end)) + 1
+                    g = grp.drop_duplicates("DATEPRD").set_index("DATEPRD").reindex(idx)
+                    is_act = (
+                        (g["is_active"] == 1.0) & g["oil_24h"].notna() & g["wat_24h"].notna()
+                    ).to_numpy(dtype=bool, copy=True)
+                    if use_bhp:
+                        pdg = g["AVG_DOWNHOLE_PRESSURE"].where(g["AVG_DOWNHOLE_PRESSURE"] > 0)
+                        pdg_sm = pdg.ffill(limit=7).rolling(7, min_periods=1).mean()
+                        dp_dt = pdg_sm.diff().fillna(0.0).clip(-5.0, 5.0).to_numpy(dtype=np.float64, copy=True)
+                        dp_dt[pdg.isna().to_numpy(dtype=bool, copy=True)] = 0.0
+                    else:
+                        dp_dt = np.zeros(len(idx), dtype=np.float64)
+                    t_arr = np.arange(len(idx), dtype=np.float64)
+                    eff_inj_w = I_full @ f_fixed
+
+                    def _resid_tau(par: np.ndarray) -> np.ndarray:
+                        tau_p = float(par[0])
+                        q0_p = float(par[1])
+                        J_p = float(par[-1]) if use_bhp else 0.0
+                        qh = q0_p * np.exp(-t_arr / tau_p) + _crm_exp_filter(eff_inj_w, tau_p)[pos0:pos1]
+                        if use_bhp and J_p != 0.0:
+                            qh += J_p * _crm_exp_filter(-tau_p * dp_dt, tau_p)
+                        return qh[is_act] - y_obs
+
+                    x0_t = [float(np.clip(tau_cur, tau_lo, tau_hi)), float(q0_vec[wi_idx])] + (
+                        [float(J_vec[wi_idx])] if use_bhp else []
+                    )
+                    lb_t = [tau_lo, 0.0] + ([0.0] if use_bhp else [])
+                    ub_t = [tau_hi, max(3.0 * q_max, 100.0)] + ([self.j_max] if use_bhp else [])
+                    res_t = least_squares(_resid_tau, x0_t, bounds=(lb_t, ub_t), max_nfev=150)
+                    tau_new = float(np.clip(res_t.x[0], tau_lo, tau_hi))
+                    q0_new = float(max(0.0, res_t.x[1]))
+                    J_new = float(max(0.0, res_t.x[-1])) if use_bhp else 0.0
+                    tau_final[w] = tau_new
+                    init_th_2[w] = (q0_new, f_fixed, J_new)
+
+                    cols = [np.exp(-t_arr / tau_new)[is_act]]
+                    for ii in range(n_inj):
+                        if well_inj_active[ii]:
+                            cols.append(_crm_exp_filter(I_full[:, ii], tau_new)[pos0:pos1][is_act])
+                        else:
+                            cols.append(np.zeros(n_act, dtype=np.float64))
+                    cols.append(_crm_exp_filter(-tau_new * dp_dt, tau_new)[is_act] if use_bhp else np.zeros(n_act))
+                    well_linear_ref[w] = (np.column_stack(cols), y_obs, use_bhp, q_max, n_act)
+
+                well_linear = well_linear_ref
+                q0_vec, f_mat, J_vec, stage2_ok, stage2_status = _solve_stage2_slsqp(well_linear, init_th_2)
 
             for wi_idx, w in enumerate(opt_wells):
-                tau_fit = fitted_stage1[w][0]
+                tau_fit = tau_final[w]
                 use_bhp = fitted_stage1[w][4]
                 stage1_ok = fitted_stage1[w][5]
                 stage1_status = fitted_stage1[w][6]
@@ -486,6 +606,8 @@ class KovalFractionalFlowModel:
     """
 
     k_bounds: Tuple[float, float] = (1.05, 25.0)
+    throughput_mode: str = "produced_liquid"  # "produced_liquid" | "allocated_injection"
+    k_ridge: float = 0.0
     fit_cutoff: str = ""
     producer_params: Dict[str, KovalProducerParams] = field(default_factory=dict)
 
@@ -526,7 +648,21 @@ class KovalFractionalFlowModel:
         if len(prod_pre) == 0:
             raise ValueError(f"KovalFractionalFlowModel.fit found zero rows before {self.fit_cutoff}.")
 
+        if self.throughput_mode not in {"produced_liquid", "allocated_injection"}:
+            raise ValueError(
+                f"Unsupported throughput_mode={self.throughput_mode!r}; "
+                "expected 'produced_liquid' or 'allocated_injection'."
+            )
+
+        inj_pre: Optional[pd.DataFrame] = None
+        if self.throughput_mode == "allocated_injection" and inj_df is not None:
+            inj_idx = pd.to_datetime(inj_df.index)
+            inj_pre = inj_df.loc[inj_idx < cutoff].copy()
+            inj_pre.index = pd.to_datetime(inj_pre.index)
+
         k_lo, k_hi = float(self.k_bounds[0]), float(self.k_bounds[1])
+        k_ridge_w = float(max(0.0, self.k_ridge))
+        k_ridge_sqrt = float(np.sqrt(k_ridge_w))
         self.producer_params = {}
 
         for w, grp in prod_pre.groupby("NPD_WELL_BORE_NAME", sort=True):
@@ -539,7 +675,27 @@ class KovalFractionalFlowModel:
             cum_liq = liq_vol.cumsum().to_numpy(dtype=np.float64, copy=True)
             act = ((g["is_active"] == 1.0) & g["water_cut"].notna()).to_numpy(dtype=bool, copy=True)
             n_act = int(act.sum())
-            W = cum_liq[act]
+
+            cum_w = cum_liq
+            if (
+                self.throughput_mode == "allocated_injection"
+                and crmp_model is not None
+                and inj_pre is not None
+                and ws in crmp_model.producer_params
+                and len(g) > 0
+            ):
+                cp = crmp_model.producer_params[ws]
+                cum_inj_s = _compute_well_allocated_injection_cum(
+                    g, inj_pre, cp, end_date=pd.Timestamp(g["DATEPRD"].max())
+                )
+                if len(cum_inj_s) > 0:
+                    g_dates = pd.DatetimeIndex(g["DATEPRD"])
+                    cum_inj = cum_inj_s.reindex(g_dates, fill_value=0.0).to_numpy(dtype=np.float64, copy=True)
+                    w_inj_max = float(cum_inj[act][-1]) if n_act > 0 else 0.0
+                    if w_inj_max > 1.0:
+                        cum_w = cum_inj
+
+            W = cum_w[act]
             wc = g["water_cut"].to_numpy(dtype=np.float64, copy=True)[act]
             W_max = float(W[-1]) if n_act > 0 else 0.0
 
@@ -563,7 +719,11 @@ class KovalFractionalFlowModel:
                     vp_init = float(np.clip(W_max * vp_mult, vp_lo, vp_hi))
 
                     def _r_kov(par: np.ndarray) -> np.ndarray:
-                        return self.koval_fw(W / max(float(par[1]), 1e-6), float(par[0])) - wc
+                        res_vec = self.koval_fw(W / max(float(par[1]), 1e-6), float(par[0])) - wc
+                        if k_ridge_sqrt > 0.0:
+                            pen = k_ridge_sqrt * np.log(max(float(par[0]), 1e-6) / 2.0)
+                            return np.append(res_vec, pen)
+                        return res_vec
 
                     res = least_squares(
                         _r_kov,
@@ -647,6 +807,47 @@ def _well_eff_inj_series(
     return eff
 
 
+def _well_first_oil_date(grp: pd.DataFrame) -> Optional[pd.Timestamp]:
+    """Return earliest date with `BORE_OIL_VOL > 0`, falling back to `DATEPRD.min()`."""
+    if len(grp) == 0:
+        return None
+    dates = pd.to_datetime(grp["DATEPRD"])
+    oil_vals = pd.to_numeric(grp["BORE_OIL_VOL"], errors="coerce").fillna(0.0)
+    oil_pos = oil_vals > 0.0
+    if bool(oil_pos.any()):
+        return pd.Timestamp(dates.loc[oil_pos].min())
+    return pd.Timestamp(dates.min())
+
+
+def _compute_well_allocated_injection_cum(
+    grp: pd.DataFrame,
+    inj_df: Optional[pd.DataFrame],
+    crmp_p: Optional[CRMPProducerParams],
+    end_date: pd.Timestamp,
+) -> pd.Series:
+    """Compute cumulative daily allocated injection on a contiguous daily grid from `first_oil`."""
+    if inj_df is None or crmp_p is None or len(grp) == 0:
+        return pd.Series(dtype=np.float64)
+    first_oil = _well_first_oil_date(grp)
+    end_ts = pd.Timestamp(end_date)
+    if first_oil is None or end_ts < first_oil:
+        return pd.Series(dtype=np.float64)
+    idx = pd.date_range(first_oil, end_ts, freq="D")
+    alloc_daily = _well_eff_inj_series(inj_df, crmp_p, idx, smooth_prefix="wi::")
+    return pd.Series(np.cumsum(np.maximum(alloc_daily, 0.0)), index=idx, dtype=np.float64)
+
+
+def _has_causal_allocated_injection(cum_inj_s: pd.Series, fit_cutoff: str) -> bool:
+    """Check whether cumulative allocated injection exceeds 1.0 using strictly pre-cutoff history."""
+    if len(cum_inj_s) == 0:
+        return False
+    if fit_cutoff:
+        chk = cum_inj_s.loc[cum_inj_s.index < pd.Timestamp(fit_cutoff)]
+        if len(chk) > 0:
+            return bool(float(chk.max()) > 1.0)
+    return bool(float(cum_inj_s.max()) > 1.0)
+
+
 def compute_crmp_features(
     prod_df: pd.DataFrame,
     inj_df: pd.DataFrame,
@@ -713,16 +914,26 @@ def compute_crmp_features(
         oil_7_arr = oil_7d.to_numpy(dtype=np.float64, copy=True)
         wc_7_arr = wc_7d.to_numpy(dtype=np.float64, copy=True)
 
+        throughput_mode = getattr(koval_model, "throughput_mode", "produced_liquid")
+        cum_w = cum_liq
+        if throughput_mode == "allocated_injection" and cp is not None:
+            cum_inj_s = _compute_well_allocated_injection_cum(grp, inj_idx_df, cp, end_date=idx[-1])
+            if _has_causal_allocated_injection(cum_inj_s, getattr(koval_model, "fit_cutoff", "")):
+                cum_w = cum_inj_s.reindex(idx, fill_value=0.0).to_numpy(dtype=np.float64, copy=True)
+
         vrr_30d = np.clip(eff_inj / np.maximum(liq_30_arr, 1.0), 0.0, 5.0)
         e_h = float(np.exp(-H / max(tau_j, 1e-6)))
         q_liq_pred = np.maximum(0.0, liq_7_arr * e_h + (1.0 - e_h) * eff_inj)
-        dW_h = np.maximum(H * eff_inj + tau_j * (liq_7_arr - eff_inj) * (1.0 - e_h), 0.0)
+        if throughput_mode == "allocated_injection":
+            dW_h = np.maximum(H * eff_inj, 0.0)
+        else:
+            dW_h = np.maximum(H * eff_inj + tau_j * (liq_7_arr - eff_inj) * (1.0 - e_h), 0.0)
 
-        koval_wc_at_t = koval_model.koval_fw(cum_liq / V_p, K_val)
+        koval_wc_at_t = koval_model.koval_fw(cum_w / V_p, K_val)
         td_eq = np.where(
             wc_7_arr > 0.005,
             K_val / np.maximum((K_val - wc_7_arr * (K_val - 1.0)) ** 2, 1e-12),
-            cum_liq / V_p,
+            cum_w / V_p,
         )
         koval_wc_pred = koval_model.koval_fw(td_eq + dW_h / V_p, K_val)
         koval_wc_delta = np.clip(koval_wc_pred - wc_7_arr, 0.0, 0.5)
@@ -745,7 +956,7 @@ def compute_crmp_features(
                 "koval_wc_resid": koval_wc_resid,
                 "crm_q_oil_pred": q_oil_pred,
                 "crm_log_oil_ratio": crm_log_oil_ratio,
-                "cum_liq": cum_liq,
+                "cum_liq": cum_w,
                 "q_liq_30d": liq_30_arr,
             },
             index=idx,
@@ -778,7 +989,8 @@ def predict_crmp_koval_baseline(
         freq="D",
     )
 
-    # Precompute causal per-well cumulative liquid & 30d liquid rate lookup
+    # Precompute causal per-well cumulative throughput & 30d liquid rate lookup
+    throughput_mode = getattr(koval_model, "throughput_mode", "produced_liquid")
     prod_work = prod_df.copy()
     prod_work["DATEPRD"] = pd.to_datetime(prod_work["DATEPRD"])
     cum_liq_map: Dict[str, pd.Series] = {}
@@ -790,6 +1002,14 @@ def predict_crmp_koval_baseline(
             g["BORE_OIL_VOL"].fillna(0.0).clip(lower=0.0)
             + g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
         ).cumsum()
+        if throughput_mode == "allocated_injection":
+            cp_w = crmp_model.producer_params.get(ws)
+            if cp_w is not None:
+                cum_inj_s = _compute_well_allocated_injection_cum(
+                    grp, inj_work, cp_w, end_date=full_cal.max()
+                )
+                if _has_causal_allocated_injection(cum_inj_s, getattr(koval_model, "fit_cutoff", "")):
+                    cl = cum_inj_s.reindex(full_cal, fill_value=0.0)
         liq_act = (g["oil_24h"] + g["wat_24h"]).where(g["is_active"] == 1.0)
         l30 = liq_act.dropna().rolling(30, min_periods=1).mean().reindex(full_cal).ffill().fillna(1.0).clip(lower=1.0)
         cum_liq_map[ws] = cl
@@ -837,7 +1057,10 @@ def predict_crmp_koval_baseline(
 
         e = float(np.exp(-dt / max(tau_j, 1e-6)))
         q_liq_p = max(0.0, q_anc_liq * e + (1.0 - e) * eff)
-        dW = max(dt * eff + tau_j * (q_anc_liq - eff) * (1.0 - e), 0.0)
+        if throughput_mode == "allocated_injection":
+            dW = max(dt * eff, 0.0)
+        else:
+            dW = max(dt * eff + tau_j * (q_anc_liq - eff) * (1.0 - e), 0.0)
 
         K_val = float(kp.K_val) if kp is not None else 2.0
         V_p = float(max(kp.V_p, 1.0)) if kp is not None else 1e6

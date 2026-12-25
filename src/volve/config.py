@@ -57,6 +57,10 @@ class FeatureConfig:
     regime_shutin_threshold: float = 0.15
     feature_set: str = "v1_baseline"   # "v1_baseline" | "v2_physics" | "v3_crm_physics"
     target_mode: str = "median_log"    # "median_log" | "median_log1p" | "last_log1p"
+    wc_target_mode: str = "anchor_delta"  # "anchor_delta" | "koval_residual"
+    crmp_refine_tau: bool = False
+    koval_throughput_mode: str = "produced_liquid"  # "produced_liquid" | "allocated_injection"
+    koval_k_ridge: float = 0.0
 
 
 @dataclass
@@ -88,10 +92,11 @@ class ModelConfig:
     blend_tcn_weight: float = 0.0
     blend_gbr_weight: float = 0.0
     decoupled_targets: bool = False
-    pruning_preset: str = "none"       # "none" | "prune_light" | "prune_moderate" | "prune_aggressive"
+    pruning_preset: str = "none"       # "none" | "prune_light" | "prune_moderate" | "prune_aggressive" | "cv_derived"
     monotonic_quantiles: bool = False
     oil_pruning_preset: Optional[str] = None
     wc_pruning_preset: Optional[str] = None
+    cv_pruning_spec: Optional[Dict[str, Any]] = None
     oil_monotonic_quantiles: Optional[bool] = None
     wc_monotonic_quantiles: Optional[bool] = None
     wc_physics_reg_weight: float = 0.0
@@ -106,6 +111,7 @@ class ModelConfig:
     h90_oil_monotonic_quantiles: Optional[bool] = None
     h90_wc_monotonic_quantiles: Optional[bool] = None
     h90_wc_physics_reg_weight: Optional[float] = None
+    h90_wc_target_mode: Optional[str] = None
     horizons: Tuple[int, ...] = (7, 30, 90)
     n_perm_repeats: int = 5
 
@@ -243,6 +249,7 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
             else False
         )
         wc_reg = float(cfg.model.h90_wc_physics_reg_weight) if cfg.model.h90_wc_physics_reg_weight is not None else 0.0
+        wc_tm = str(cfg.model.h90_wc_target_mode or cfg.features.wc_target_mode)
         cfg_lbl = cfg.model.h90_config_label or (
             "joint_v3_crm_physics" if cfg.model.h90_feature_set == "v3_crm_physics" else "h90_override"
         )
@@ -256,6 +263,7 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
             "wc_monotonic_quantiles": wc_mono,
             "wc_physics_reg_weight": wc_reg,
             "wc_physics_drop_tol": float(cfg.model.wc_physics_drop_tol),
+            "wc_target_mode": wc_tm,
             "routed": True,
         }
 
@@ -279,6 +287,7 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
         "wc_monotonic_quantiles": wc_mono,
         "wc_physics_reg_weight": float(cfg.model.wc_physics_reg_weight),
         "wc_physics_drop_tol": float(cfg.model.wc_physics_drop_tol),
+        "wc_target_mode": str(cfg.features.wc_target_mode),
         "routed": False,
     }
 
