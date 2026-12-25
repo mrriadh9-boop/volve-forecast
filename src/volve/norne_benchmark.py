@@ -2392,20 +2392,21 @@ def _plot_mode1_figure(
     ax = axes[1, 0]
     d1_obs = obs.loc[(obs["well"] == "D-1CH") & (obs["month_start"] >= "2005-03-01")].sort_values("month_start")
     ax.plot(d1_obs["month_start"], d1_obs["wc_obs"] * 100.0, color="black", lw=2.3, label="Observed D-1CH")
+    d1_cf = panels1["crmp_koval_open_loop_frozen_inj"].loc[lambda d: d["well"] == "D-1CH"].sort_values("month_start")
     if not pw1.empty:
         r_opm = pw1.loc[(pw1["case_name"] == "opm_blind_bhp_frozen_inj") & (pw1["well"] == "D-1CH")]
         if not r_opm.empty:
             opm_mae = float(r_opm["wc_mae_pts"].iloc[0])
             opm_mean_wc = float(r_opm["pred_mean_wc_pct"].iloc[0])
-            ax.axhline(
+            ax.hlines(
                 opm_mean_wc,
-                xmin=0.25,
+                xmin=t_cut_ts,
+                xmax=d1_cf["month_start"].max(),
                 color="#e74c3c",
                 ls="--",
                 lw=1.8,
                 label=f"OPM Flow mean ({opm_mean_wc:.1f}%, MAE {opm_mae:.1f} pts)",
             )
-    d1_cf = panels1["crmp_koval_open_loop_frozen_inj"].loc[lambda d: d["well"] == "D-1CH"].sort_values("month_start")
     ax.plot(d1_cf["month_start"], d1_cf["wc_sim"] * 100.0, color="#16a085", lw=1.9, label="CRMP + Koval (frozen inj)")
     if mode2_res is not None and isinstance(mode2_res.get("blind_preds_by_h"), dict):
         d1_bl = mode2_res["blind_preds_by_h"].get(1, {}).get("Blend (50/25/25)")
@@ -2573,7 +2574,7 @@ def _plot_mode2_figure(
         ("crmp_koval_open_loop_frozen_inj", 0): ("CRMP + Koval", (-14, 10)),
         ("arps_dca_open_loop", 0): ("Arps DCA", (7, 4)),
         ("Q-HistGBR", 3): ("HistGBR (3m)", (-26, 10)),
-        ("Q-GRU", 1): ("GRU (1m)", (-26, -15)),
+        ("Q-GRU", 1): ("GRU (1m)", (-18, 10)),
         ("Blend (50/25/25)", 1): ("Final ensemble (1m)", (8, -4)),
         ("Blend (50/25/25)", 3): ("Final ensemble (3m)", (8, 1)),
     }
@@ -2604,10 +2605,10 @@ def _plot_mode2_figure(
     ax.set_title("(d) Accuracy vs. Runtime", fontweight="bold", fontsize=10.5)
     ax.legend(
         handles=[
-            Line2D([0], [0], marker="o", color="w", markerfacecolor="#e74c3c", markersize=8, label="Mode 1: OPM Flow"),
-            Line2D([0], [0], marker="o", color="w", markerfacecolor="#16a085", markersize=8, label="Mode 1: Analytical"),
-            Line2D([0], [0], marker="s", color="w", markerfacecolor="#2c7bb6", markersize=8, label="Mode 2: 1-month"),
-            Line2D([0], [0], marker="^", color="w", markerfacecolor="#d95f02", markersize=8, label="Mode 2: 3-month"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#e74c3c", markersize=8, label="Open-loop: OPM Flow"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#16a085", markersize=8, label="Open-loop: Analytical"),
+            Line2D([0], [0], marker="s", color="w", markerfacecolor="#2c7bb6", markersize=8, label="Rolling: 1-month"),
+            Line2D([0], [0], marker="^", color="w", markerfacecolor="#d95f02", markersize=8, label="Rolling: 3-month"),
         ],
         fontsize=7.7,
         loc="upper right",
@@ -2686,9 +2687,8 @@ def write_norne_summary_report(
 
     audit_by_h = mode2_res.get("mask_audit_by_h", {})
     audit_lines: List[str] = [
-        "## Active-Mask Parity Note",
-        "- **Root Cause:** Early Mode 2 oil masks (`tr_oil_nn`, `va_oil_nn`, `tr_oil_gbr`) filtered only on `has_started`, admitting shut-in targets (`oil_actual <= 1.0` Sm3/d) and zero-anchor restart rows (`anchor_oil <= 1.0` Sm3/d), producing `+6..+8` `y_oil` spikes that contradicted the inverse delta clip (`<= 2.0`) and broke parity with Volve Stage-2 active-only training and Norne's own `tr_wc` mask.",
-        "- **Fix Applied:** `_build_norne_ml_split_masks()` now restricts `tr_oil_nn`, `va_oil_nn`, and `tr_oil_gbr` strictly to active-to-active transitions (`oil_actual > 1.0` AND `anchor_oil > 1.0` Sm3/d). Model architecture (`hidden=32`), seeds `(42, 43, 44)`, hyperparameters, `clip(-8.5, 2.0)`, `tr_wc_*` masks, Mode 1, CQR+ACI, Portfolio MC, and the blind evaluation cohort (`15` months x `10` wells, `3450.4446 kSm3`) are completely unchanged.",
+        "## Active-Transition Training Mask",
+        "- `_build_norne_ml_split_masks()` restricts Mode 2 oil training and validation masks (`tr_oil_nn`, `va_oil_nn`, `tr_oil_gbr`) to active-to-active transitions (`oil_actual > 1.0` AND `anchor_oil > 1.0` Sm3/d), keeping `y_oil` aligned with the inverse delta clip (`[-8.5, 2.0]`) and the `tr_wc_*` masks. Model architecture (`hidden=32`), seeds `(42, 43, 44)`, hyperparameters, Mode 1, CQR+ACI, Portfolio MC, and the blind evaluation cohort (`15` months x `10` wells, `3450.4446 kSm3`) are evaluated on the full unfiltered blind test split.",
     ]
     if audit_by_h:
         audit_rows: List[Dict[str, Any]] = []
@@ -2742,7 +2742,7 @@ def write_norne_summary_report(
         "## Highlight: `D-1CH` Water-Cut Recovery (OPM Flow vs Analytical Physics vs ML)",
         "```text\n" + d1_rows[["mode", "case_name", "oil_wape_pct", "wc_mae_pts", "obs_mean_wc_pct", "pred_mean_wc_pct", "cum_oil_err_pct"]].round(2).to_string(index=False) + "\n```",
         "",
-        "## Honest Weaknesses & Limitations",
+        "## Limitations",
         "- **Open-Loop Shut-In Blindness:** Mode 1 models (`OPM`, `CRMP+Koval`, `Arps DCA`, `Naive`) have zero knowledge of post-`T_cut` operational shut-ins (`B-1H` active only 2/15 mo, `E-2AH` 6/15 mo, `D-4AH` 8/15 mo), inflating unweighted macro All-10 Oil WAPE across every open-loop method.",
         "- **Young-Well & Small-Sample Monthly Panel:** Only `109` monthly steps (`94` pre-cutoff) exist; `E-2AH` (`1` active pre-cutoff month) and `E-3CH` (`4` active pre-cutoff months) require CRMP/Koval/DCA fallbacks and unstarted masking for `E-2AH` at `H=3m` (`2005-09`, `2005-10`).",
         "- **WAG Gas Equivalence Approximation:** `tot_inj_rate = winj_rate + 0.004 * ginj_rate` approximates ~250 bar reservoir gas FVF without full EOS PVT coupling, whereas OPM Flow solves 3-phase black-oil + gas dissolution rigorously.",

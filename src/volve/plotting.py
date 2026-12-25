@@ -1,4 +1,4 @@
-"""Publication-quality matplotlib visualizations (non-blocking Agg backend by default)."""
+"""Matplotlib plotting utilities (non-blocking Agg backend by default)."""
 
 from __future__ import annotations
 
@@ -326,7 +326,7 @@ def plot_permutation_importance(
     perm_df: pd.DataFrame,
     out_path: Path,
     show: bool = False,
-    model_label: str = "Final 3-Way Blend P50",
+    model_label: str = "Ensemble",
 ) -> None:
     """Plot within-well grouped permutation importance for Oil and Water Cut."""
     plt = _get_plt(show)
@@ -344,7 +344,7 @@ def plot_permutation_importance(
         capsize=3,
     )
     axes[0].axvline(0.0, color="black", linewidth=0.8)
-    axes[0].set_title(f"Oil Sensitivity — {model_label} (Base MAE = {base_oil:.1f}%)")
+    axes[0].set_title(f"Oil Sensitivity — {model_label} (Base WAPE = {base_oil:.1f}%)")
     axes[0].set_xlabel("Increase in Oil Error when Shuffled (% points)")
     axes[0].grid(axis="x", alpha=0.25)
 
@@ -458,7 +458,7 @@ def plot_cumulative_mc(
         color="#6b7280",
         linestyle="--",
         linewidth=1.3,
-        label=f"Naive Daily Sum P90–P10 ({sim_bundle['naive_p90_total_ksm3']:.1f}–{sim_bundle['naive_p10_total_ksm3']:.1f} kSm³)",
+        label=f"Daily sum P90–P10 ({sim_bundle['naive_p90_total_ksm3']:.1f}–{sim_bundle['naive_p10_total_ksm3']:.1f} kSm³)",
     )
     ax_top.plot(dates, sim_bundle["cum_naive_p10"], color="#6b7280", linestyle="--", linewidth=1.3)
     ax_top.set_title(

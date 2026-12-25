@@ -3,7 +3,7 @@
 [![CI](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml/badge.svg)](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`volve-forecast` predicts oil rate and water cut for each producing well in the offshore Volve field 7, 30, and 90 days ahead, with 80% prediction intervals. It tests physics and machine learning models against a last-observed-value baseline under a strict June 2015 time split, and benchmarks the same workflow against the 3D OPM Flow simulator on the Norne field. The repository is complete at v0.7.0 with 115 passing tests.
+`volve-forecast` predicts oil rate and water cut for each producing well in the offshore Volve field 7, 30, and 90 days ahead, with 80% prediction intervals. It tests physics and machine learning models against a last-observed-value baseline under a strict June 2015 time split, and benchmarks the same workflow against the 3D OPM Flow simulator on the Norne field.
 
 ## Results
 

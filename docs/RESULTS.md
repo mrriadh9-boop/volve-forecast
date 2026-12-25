@@ -35,7 +35,7 @@ Test split: `>= 2015-06-01` (`1,724` producing well-days, `2,226` calendar well-
 | Correlated Monte Carlo P90–P10 (`kSm³`) | — | 699.5 – 849.1 (P50 `764.8`, drift +0.15%, 5/5 in band, -69.3% width) | — |
 | Calendar-day oil (`2,226` calendar well-days, actual `727.4 kSm³`) | +12.03% (mean abs. 14.01%) | +8.39% (`788.4 kSm³`, mean abs. 12.93%) | — |
 
-An earlier `v0.4.0` ablation (`17.40%` oil / `3.25 pts` water cut) used a feature-pruning preset informed by an earlier run; `v0.7.0` derives all pruning candidates strictly inside pre-cutoff cross-validation (`< 2015-06-01`), achieving sharper Winkler scores (`1.112` / `0.204` vs. `1.126` / `0.211`) and lower standalone CRMP + Koval error (`21.76%` vs. `22.99%` at 30 days; `21.04%` vs. `25.89%` on `15/9-F-12`; `35.62%` vs. `39.99%` at 90 days).
+An earlier ablation (`17.40%` oil / `3.25 pts` water cut) used a feature-pruning preset informed by an earlier run; `v0.7.0` derives all pruning candidates strictly inside pre-cutoff cross-validation (`< 2015-06-01`), achieving sharper Winkler scores (`1.112` / `0.204` vs. `1.126` / `0.211`) and lower standalone CRMP + Koval error (`21.76%` vs. `22.99%` at 30 days; `21.04%` vs. `25.89%` on `15/9-F-12`; `35.62%` vs. `39.99%` at 90 days).
 
 ---
 

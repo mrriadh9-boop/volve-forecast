@@ -146,7 +146,7 @@ def predict_bundle_quantiles(
     wc_pruning_preset: Optional[str] = None,
     custom_pruning_spec: Optional[Dict[str, Any]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
-    """Unified inference for joint (v0.2.0), decoupled (v0.3.0), and asymmetric physics (v0.4.0-dev) bundles.
+    """Unified inference for joint, decoupled, and physics-assisted model bundles.
 
     Returns `(final_raw, gru_ens_raw, tcn_ens_raw_or_None, gbr_raw)`, each `(N, 2, Q)`.
     """
@@ -1390,7 +1390,7 @@ def run_permutation_importance(
     custom_pruning_spec: Optional[Dict[str, Any]] = None,
     wc_target_mode: str = "anchor_delta",
 ) -> pd.DataFrame:
-    """Within-well grouped permutation importance on the flagship P50 ensemble."""
+    """Within-well grouped permutation importance on the P50 ensemble."""
     X_seq_all, static_all, _, _ = scaler.transform(dataset)
     meta_te = dataset.meta.loc[te_mask].copy().reset_index(drop=True)
     X_seq_te = X_seq_all[te_mask].copy()

@@ -1618,7 +1618,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             perm_blend_df,
             cfg.paths.figures_dir / "permutation_importance.png",
             show=args.show,
-            model_label="Final 3-Way Blend P50",
+            model_label="Ensemble",
         )
         perm_gru_df = run_permutation_importance(
             artifacts["gru_models"],
@@ -1639,7 +1639,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             wc_target_mode=cfg.features.wc_target_mode,
         )
         perm_gru_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "permutation_importance_gru.csv", index=False)
-        print("\n=== Within-Well Grouped Permutation Importance (Final 3-Way Blend P50) ===")
+        print("\n=== Within-Well Grouped Permutation Importance (Ensemble) ===")
         print(
             perm_blend_df[["Feature Group", "Delta Oil Err (%)", "Oil Std (%)", "Delta WC Err (pts)", "WC Std (pts)"]].to_string(
                 index=False, float_format=lambda x: f"{x:+.2f}"
