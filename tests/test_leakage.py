@@ -396,3 +396,145 @@ def test_compute_pre_cutoff_cv_group_importance_rejects_post_cutoff(synthetic_vo
             assert not set(spec["wc"]["drop_seq"]).intersection(slices["wc"].seq_names)
             assert not set(spec["oil"]["drop_static"]).intersection(slices["oil"].static_names)
             assert not set(spec["wc"]["drop_tab"]).intersection(slices["wc"].tab_cols)
+
+
+def test_multi_origin_backtest_causality_and_schema(synthetic_volve_data, tmp_path):
+    """Multi-origin backtest fits strictly < origin_date and returns complete summary rows."""
+    from volve.backtest import run_multi_origin_backtest
+    from volve.config import PipelineConfig
+    from volve.physics import build_per_injector_daily
+
+    raw, _, _ = synthetic_volve_data
+    t_cut = pd.Timestamp("2015-03-01")
+
+    def _run_on(raw_df: pd.DataFrame, out_name: str) -> pd.DataFrame:
+        wi_d = build_field_water_injection(raw_df)
+        inj_d = build_per_injector_daily(raw_df)
+        prod_d = prepare_producer_daily(raw_df, excluded_producers=("15/9-F-5",))
+        cfg = PipelineConfig()
+        cfg.paths.root = tmp_path / out_name
+        cfg.paths.models_dir = tmp_path / out_name / "models"
+        cfg.paths.tables_dir = tmp_path / out_name / "outputs" / "tables"
+        cfg.paths.figures_dir = tmp_path / out_name / "outputs" / "figures"
+        cfg.model.blend_gru_weight = 0.5
+        cfg.model.blend_tcn_weight = 0.25
+        cfg.model.blend_gbr_weight = 0.25
+        cfg.model.batch_size = 64
+        cfg.model.device = "cpu"
+        return run_multi_origin_backtest(
+            prod_d,
+            wi_d,
+            inj_d,
+            cfg,
+            smoke=True,
+            origins=[("2014-09-01", "2014-12-01", True), ("2015-03-01", "2015-06-01", False)],
+        )
+
+    df1 = _run_on(raw, "orig1")
+    expected_cols = {
+        "origin_start", "eval_end", "n_wells", "n_rows",
+        "oil_naive_pct", "oil_ens_pct", "oil_margin_pct", "oil_mase",
+        "wc_naive_pts", "wc_ens_pts", "wc_margin_pts",
+        "oil_cov_cal_pct", "wc_cov_cal_pct", "in_cv_window",
+    }
+    assert expected_cols.issubset(df1.columns)
+    assert len(df1) == 2
+    assert (df1["n_rows"] > 0).all()
+
+    # Mutate all data strictly >= 2015-03-01 -> Origin 1 (2014-09-01..2014-12-01) must remain bit-for-bit identical
+    raw_mut = raw.copy()
+    fut = raw_mut["DATEPRD"] >= t_cut
+    raw_mut.loc[fut, "BORE_OIL_VOL"] = raw_mut.loc[fut, "BORE_OIL_VOL"].fillna(0.0) + 5000.0
+    raw_mut.loc[fut, "BORE_WAT_VOL"] = raw_mut.loc[fut, "BORE_WAT_VOL"].fillna(0.0) + 5000.0
+    df2 = _run_on(raw_mut, "orig2")
+
+    pd.testing.assert_series_equal(df1.iloc[0], df2.iloc[0])
+
+
+def test_raw_data_hook_blocks_raw_and_allows_src():
+    """Verify scripts/hooks/block_raw_data_edits.py denies data/raw/ and allows src/."""
+    import json
+    import subprocess
+
+    hook_script = Path(__file__).resolve().parents[1] / "scripts" / "hooks" / "block_raw_data_edits.py"
+    assert hook_script.is_file()
+    for target, expect in (
+        ("data/raw/Volve production data.xlsx", "deny"),
+        (r"C:\repo\data\raw\Volve production data.xlsx", "deny"),
+        ("src/volve/metrics.py", "allow"),
+    ):
+        payload = json.dumps({"toolCall": {"name": "write_file", "args": {"Path": target}}, "cwd": r"C:\repo"})
+        proc = subprocess.run(
+            ["python", str(hook_script)],
+            input=payload,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout)["decision"] == expect
+
+
+def test_prepare_producer_daily_masks_known_f12_water_anomalies():
+    """Verify verified 15/9-F-12 May 2008 water-spike rows mask BORE_WAT_VOL/wat_24h/water_cut and propagate cleanly."""
+    dates = pd.date_range("2008-03-01", periods=180, freq="D")
+    n = len(dates)
+    oil_vals = np.full(n, 5030.0)
+    wat_vals = np.full(n, 15.0)
+    date_map = {
+        pd.Timestamp("2008-05-23"): (5019.23, 19.71),
+        pd.Timestamp("2008-05-24"): (5034.28, 8019.72),
+        pd.Timestamp("2008-05-25"): (5045.72, 8019.74),
+        pd.Timestamp("2008-05-26"): (5053.01, 19.77),
+    }
+    for i, dt_val in enumerate(dates):
+        if dt_val in date_map:
+            oil_vals[i], wat_vals[i] = date_map[dt_val]
+
+    raw = pd.DataFrame(
+        {
+            "DATEPRD": dates,
+            "NPD_WELL_BORE_NAME": ["15/9-F-12"] * n,
+            "FLOW_KIND": ["production"] * n,
+            "ON_STREAM_HRS": np.full(n, 24.0),
+            "AVG_DOWNHOLE_PRESSURE": np.full(n, 250.0),
+            "AVG_WHP_P": np.full(n, 80.0),
+            "AVG_WHT_P": np.full(n, 70.0),
+            "AVG_CHOKE_SIZE_P": np.full(n, 43.0),
+            "BORE_OIL_VOL": oil_vals,
+            "BORE_WAT_VOL": wat_vals,
+            "BORE_WI_VOL": np.zeros(n),
+        }
+    )
+    prod = prepare_producer_daily(raw)
+    prod_idx = prod.set_index("DATEPRD")
+    assert len(prod_idx) == n
+
+    for anom_dt, exp_oil in (("2008-05-24", 5034.28), ("2008-05-25", 5045.72)):
+        row = prod_idx.loc[pd.Timestamp(anom_dt)]
+        assert np.isnan(row["BORE_WAT_VOL"])
+        assert np.isnan(row["wat_24h"])
+        assert np.isnan(row["water_cut"])
+        assert row["BORE_OIL_VOL"] == pytest.approx(exp_oil)
+        assert row["oil_24h"] == pytest.approx(exp_oil)
+
+    for ok_dt, exp_oil, exp_wat in (("2008-05-23", 5019.23, 19.71), ("2008-05-26", 5053.01, 19.77)):
+        row = prod_idx.loc[pd.Timestamp(ok_dt)]
+        assert row["BORE_WAT_VOL"] == pytest.approx(exp_wat)
+        assert row["wat_24h"] == pytest.approx(exp_wat)
+        assert row["water_cut"] == pytest.approx(exp_wat / (exp_oil + exp_wat))
+        assert row["oil_24h"] == pytest.approx(exp_oil)
+
+    wi = build_field_water_injection(raw)
+    ds = build_horizon_dataset(prod, wi, horizon_days=30, seq_len=30, min_well_samples=50)
+    assert len(ds.meta) > 0
+    assert np.isfinite(ds.meta["wc_actual"].to_numpy()).all()
+    assert np.isfinite(ds.meta["anchor_wc"].to_numpy()).all()
+    assert np.isfinite(ds.X_seq_raw).all()
+    # Anomaly dates must be absent as target rows (guarded finite wc_actual)
+    t_dates = set(pd.to_datetime(ds.meta["target_date"]))
+    assert pd.Timestamp("2008-05-24") not in t_dates
+    assert pd.Timestamp("2008-05-25") not in t_dates
+    # wc_ff channel must never spike above 0.05 across all sequences spanning May 24-25
+    wc_ff_idx = ds.seq_feature_names.index("wc_ff")
+    assert float(ds.X_seq_raw[:, :, wc_ff_idx].max()) < 0.05

@@ -904,8 +904,9 @@ def compute_crmp_features(
             index=idx,
         )
         wat_pos = g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
+        wat_valid = g["BORE_WAT_VOL"].notna()
         wat_raw = pd.Series(
-            np.where(is_act == 1.0, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
+            np.where((is_act == 1.0) & wat_valid, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
             index=idx,
         )
         liq_raw = oil_raw + wat_raw

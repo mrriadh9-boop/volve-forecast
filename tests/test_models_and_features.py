@@ -533,3 +533,164 @@ def test_koval_residual_wc_target_mode_roundtrip_and_clamping():
     # Unknown wc_target_mode raises ValueError
     with pytest.raises(ValueError, match="Unsupported wc_target_mode"):
         make_targets(meta, target_mode="median_log1p", wc_target_mode="invalid_mode")
+
+
+@pytest.mark.parametrize(
+    "cls,is_single",
+    [
+        (QuantileMultiWellGRU, False),
+        (QuantileMultiWellTCN, False),
+        (SingleTargetQuantileGRU, True),
+        (SingleTargetQuantileTCN, True),
+    ],
+)
+def test_bounded_wc_residual_head_ood_monotonic_and_checkpoint_roundtrip(tmp_path, cls, is_single):
+    """Extreme 10x OOD shocks must respect |d_wc| <= 0.15, non-crossing quantiles, and checkpoint reload parity."""
+    bound = 0.15
+    torch.manual_seed(0)
+    kwargs = dict(hidden=16, n_q=3, wc_residual_bound=bound)
+    if is_single:
+        kwargs["monotonic_quantiles"] = True
+    m = cls(15, 8, **kwargs)
+    with torch.no_grad():
+        for p in m.parameters():
+            p.mul_(5.0)
+    m.eval()
+
+    rng = np.random.default_rng(7)
+    x_ood = rng.normal(0.0, 10.0, size=(32, 30, 15)).astype(np.float32)
+    s_ood = rng.normal(0.0, 10.0, size=(32, 8)).astype(np.float32)
+    with torch.no_grad():
+        out = m(torch.from_numpy(x_ood), torch.from_numpy(s_ood)).numpy()
+
+    meta = pd.DataFrame(
+        {
+            "oil_actual": np.full(32, 1000.0),
+            "wc_actual": np.clip(rng.uniform(0.0, 1.0, size=32), 0.0, 1.0),
+            "anchor_oil": np.full(32, 1000.0),
+            "anchor_wc": np.full(32, 0.50),
+            "last_oil": np.full(32, 1000.0),
+            "last_wc": np.full(32, 0.50),
+            "koval_wc_pred": rng.uniform(0.10, 0.90, size=32),
+        }
+    )
+
+    if is_single:
+        assert out.shape == (32, 3)
+        assert np.all(np.abs(out) <= bound + 1e-6)
+        assert np.all(out[:, 0] <= out[:, 1] + 1e-6)
+        assert np.all(out[:, 1] <= out[:, 2] + 1e-6)
+        pred_3d = np.stack([np.zeros((32, 3), dtype=np.float32), out], axis=1)
+    else:
+        assert out.shape == (32, 2, 3)
+        assert np.all(np.abs(out[:, 1, :]) <= bound + 1e-6)
+        pred_3d = np.sort(out, axis=-1)
+
+    _, wc_pred = invert_predictions(
+        pred_3d,
+        meta,
+        target_mode="median_log1p",
+        wc_target_mode="koval_residual_bounded",
+        wc_residual_bound=bound,
+    )
+    kp = meta["koval_wc_pred"].to_numpy()[:, None]
+    assert np.all((wc_pred >= 0.0) & (wc_pred <= 1.0))
+    assert np.all(np.abs(wc_pred - kp) <= bound + 1e-6)
+    assert np.all(wc_pred[:, 0] <= wc_pred[:, 1] + 1e-6)
+    assert np.all(wc_pred[:, 1] <= wc_pred[:, 2] + 1e-6)
+
+    # Exact checkpoint round-trip preserves wc_residual_bound
+    ckpt = tmp_path / f"{cls.__name__}_bounded.pt"
+    save_torch_checkpoint(m, ckpt)
+    m2, _ = load_torch_checkpoint(ckpt, torch.device("cpu"))
+    assert m2.wc_residual_bound == pytest.approx(bound)
+    with torch.no_grad():
+        out2 = m2(torch.from_numpy(x_ood), torch.from_numpy(s_ood)).numpy()
+    np.testing.assert_allclose(out, out2, rtol=1e-6, atol=1e-6)
+
+    # make_targets clips bounded residuals and blend_quantile_predictions handles target-specific weights
+    y_bnd = make_targets(
+        meta,
+        target_mode="median_log1p",
+        wc_target_mode="koval_residual_bounded",
+        wc_residual_bound=bound,
+    )
+    assert np.all(np.abs(y_bnd[:, 1]) <= bound + 1e-6)
+
+    a = np.zeros((4, 2, 3), dtype=np.float32)
+    b = np.ones((4, 2, 3), dtype=np.float32)
+    c = np.full((4, 2, 3), 2.0, dtype=np.float32)
+    bl = blend_quantile_predictions([a, b, c], [0.50, 0.25, 0.25], wc_weights=[0.25, 0.25, 0.50])
+    np.testing.assert_allclose(bl[:, 0, :], 0.75, atol=1e-6)
+    np.testing.assert_allclose(bl[:, 1, :], 1.25, atol=1e-6)
+
+
+@pytest.mark.parametrize("family", ["gru", "tcn"])
+def test_pre_instantiation_seeding_resume_invariance(tmp_path, family):
+    """Training seeds (42, 43) cold must produce bit-for-bit identical seed 43 as resuming seed 42."""
+    import shutil
+    from volve.cli import _train_or_resume_torch
+    from volve.config import PipelineConfig
+
+    ds = _synth_dataset(n=100)
+    tr_m = np.arange(len(ds.meta)) < 75
+    va_m = ~tr_m
+    scaler = PreCutoffScaler().fit(ds, fit_mask=tr_m)
+    X_seq, st_all, w_all, _ = scaler.transform(ds)
+    Y = make_targets(ds.meta, "median_log1p")
+
+    cfg = PipelineConfig()
+    cfg.model.max_epochs = 2
+    cfg.model.batch_size = 32
+    cfg.model.use_amp = False
+    device = torch.device("cpu")
+    exp_meta = {"family": family}
+
+    def _builder():
+        if family == "gru":
+            return QuantileMultiWellGRU(X_seq.shape[2], st_all.shape[1], hidden=16)
+        return QuantileMultiWellTCN(X_seq.shape[2], st_all.shape[1], hidden=16)
+
+    cold_dir = tmp_path / f"cold_{family}"
+    cold_dir.mkdir()
+    res_dir = tmp_path / f"resume_{family}"
+    res_dir.mkdir()
+
+    # Cold run: train seed 42 then seed 43 in the same process
+    cfg.paths.models_dir = cold_dir
+    _train_or_resume_torch(
+        cold_dir / f"{family}_seed42.pt", _builder,
+        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
+        X_seq[va_m], st_all[va_m], Y[va_m],
+        cfg, device, 42, exp_meta, resume=False, sync_dir=None, is_conv=(family == "tcn"),
+    )
+    m43_cold, _, _ = _train_or_resume_torch(
+        cold_dir / f"{family}_seed43.pt", _builder,
+        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
+        X_seq[va_m], st_all[va_m], Y[va_m],
+        cfg, device, 43, exp_meta, resume=False, sync_dir=None, is_conv=(family == "tcn"),
+    )
+
+    # Resume run: copy seed 42 checkpoint, resume seed 42, train only seed 43
+    shutil.copy2(cold_dir / f"{family}_seed42.pt", res_dir / f"{family}_seed42.pt")
+    cfg.paths.models_dir = res_dir
+    _, _, resumed42 = _train_or_resume_torch(
+        res_dir / f"{family}_seed42.pt", _builder,
+        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
+        X_seq[va_m], st_all[va_m], Y[va_m],
+        cfg, device, 42, exp_meta, resume=True, sync_dir=None, is_conv=(family == "tcn"),
+    )
+    assert resumed42 is True
+    m43_res, _, resumed43 = _train_or_resume_torch(
+        res_dir / f"{family}_seed43.pt", _builder,
+        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
+        X_seq[va_m], st_all[va_m], Y[va_m],
+        cfg, device, 43, exp_meta, resume=True, sync_dir=None, is_conv=(family == "tcn"),
+    )
+    assert resumed43 is False
+
+    for k in m43_cold.state_dict():
+        assert torch.equal(m43_cold.state_dict()[k], m43_res.state_dict()[k]), f"Weight mismatch at {k}"
+    p_cold, _ = predict_torch_model(m43_cold, X_seq[va_m], st_all[va_m], device)
+    p_res, _ = predict_torch_model(m43_res, X_seq[va_m], st_all[va_m], device)
+    np.testing.assert_array_equal(p_cold, p_res)

@@ -455,8 +455,9 @@ def build_horizon_dataset(
             index=idx,
         )
         wat_pos = g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
+        wat_valid = g["BORE_WAT_VOL"].notna()
         wat_raw = pd.Series(
-            np.where(is_active == 1.0, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
+            np.where((is_active == 1.0) & wat_valid, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
             index=idx,
         )
         wc_raw = wat_raw / (oil_raw + wat_raw)
@@ -543,7 +544,7 @@ def build_horizon_dataset(
 
         start_pos = horizon_days + seq_len - 1
         for pos in range(start_pos, len(idx)):
-            if is_act_arr[pos] != 1.0:
+            if is_act_arr[pos] != 1.0 or not np.isfinite(wc_raw_arr[pos]):
                 continue
 
             lag_lo = pos - horizon_days - lag_tolerance_days
@@ -833,8 +834,9 @@ def build_calendar_stage2_dataset(
             index=idx,
         )
         wat_pos = g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
+        wat_valid = g["BORE_WAT_VOL"].notna()
         wat_raw = pd.Series(
-            np.where(is_active == 1.0, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
+            np.where((is_active == 1.0) & wat_valid, (wat_pos / np.maximum(on_hrs, 1e-6)) * 24.0, np.nan),
             index=idx,
         )
         wc_raw = wat_raw / (oil_raw + wat_raw)
@@ -1160,13 +1162,25 @@ def build_calendar_stage2_dataset(
     )
 
 
+def _resolve_wc_bound(wc_target_mode: str, wc_residual_bound: Optional[float]) -> Optional[float]:
+    """Validate and resolve symmetric water-cut residual bound (default 0.15 for koval_residual_bounded)."""
+    if wc_residual_bound is not None:
+        bound = float(wc_residual_bound)
+        if not np.isfinite(bound) or bound <= 0.0:
+            raise ValueError(f"wc_residual_bound must be a finite positive number, got {wc_residual_bound!r}.")
+        return bound
+    if wc_target_mode == "koval_residual_bounded":
+        return 0.15
+    return None
+
+
 def _resolve_wc_base(meta: pd.DataFrame, target_mode: str, wc_target_mode: str) -> np.ndarray:
     """Resolve base water-cut array for target/inverse computation."""
     wc_col = "anchor_wc" if target_mode in {"median_log", "median_log1p"} else "last_wc"
     fallback = meta[wc_col].to_numpy(dtype=np.float64)
     if wc_target_mode == "anchor_delta":
         return fallback
-    if wc_target_mode == "koval_residual":
+    if wc_target_mode in {"koval_residual", "koval_residual_bounded"}:
         if "koval_wc_pred" not in meta.columns:
             return fallback
         kp = meta["koval_wc_pred"].to_numpy(dtype=np.float64)
@@ -1178,6 +1192,7 @@ def make_targets(
     meta: pd.DataFrame,
     target_mode: str = "median_log",
     wc_target_mode: str = "anchor_delta",
+    wc_residual_bound: Optional[float] = None,
 ) -> np.ndarray:
     """Compute clipped delta targets (oil, water cut) relative to anchor, last value, or Koval prediction."""
     oil_act = meta["oil_actual"].to_numpy(dtype=np.float64)
@@ -1196,8 +1211,10 @@ def make_targets(
         raise ValueError(f"Unsupported target_mode: {target_mode}")
 
     base_wc = _resolve_wc_base(meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
+    wc_bound = _resolve_wc_bound(wc_target_mode, wc_residual_bound)
+    wc_clip = wc_bound if wc_bound is not None else 0.5
     y_oil = np.clip(y_oil, -1.5, 1.5).astype(np.float32)
-    y_wc = np.clip(wc_act - base_wc, -0.5, 0.5).astype(np.float32)
+    y_wc = np.clip(wc_act - base_wc, -wc_clip, wc_clip).astype(np.float32)
     return np.stack([y_oil, y_wc], axis=1)
 
 
@@ -1206,6 +1223,7 @@ def invert_predictions(
     meta: pd.DataFrame,
     target_mode: str = "median_log",
     wc_target_mode: str = "anchor_delta",
+    wc_residual_bound: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Invert predicted deltas back to oil (Sm3/24h) and water cut ([0, 1]).
 
@@ -1238,6 +1256,9 @@ def invert_predictions(
         raise ValueError(f"Unsupported target_mode: {target_mode}")
 
     base_wc = _resolve_wc_base(meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
+    wc_bound = _resolve_wc_bound(wc_target_mode, wc_residual_bound)
+    if wc_bound is not None:
+        d_wc = np.clip(d_wc, -wc_bound, wc_bound)
     if expand:
         base_wc = base_wc[:, None]
     wc_pred = np.clip(base_wc + d_wc, 0.0, 1.0)

@@ -73,5 +73,5 @@ outputs/norne/opm_report.md
 # Local audit reports, helper scripts, and intermediate CV checkpoints
 ZERO_TRUST_*
 ANTIGRAVITY_TOOLS.md
-scripts/
+scripts/zero_trust_*
 models/phase3_cv_ckpt/

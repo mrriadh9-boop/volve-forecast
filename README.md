@@ -3,7 +3,7 @@
 [![CI](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml/badge.svg)](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`volve-forecast` forecasts daily oil rate and water cut (water fraction) 7, 30, and 90 days ahead for individual offshore wells, with 80% uncertainty ranges to support production planning, water-handling capacity, and well-intervention decisions. On the Volve test split starting June 2015, it beats a **7-day trailing active-median baseline** (`anchor_oil`, not a single-day carry-forward) on oil rate across all three horizons (**17.9% vs. 20.6%** WAPE at 30 days; **+2.65 percentage points improvement, 95% paired block-bootstrap CI: +1.58 to +3.80 pts**) and reaches **75.7% / 77.9%** calibrated coverage on 80% intervals. Honest caveats apply: 90-day water cut trails the baseline (9.3 vs. 7.9 pts), unpredictable well shut-ins dominate calendar-day volume errors, and the same workflow is benchmarked against the 3D OPM Flow simulator on Norne.
+`volve-forecast` forecasts daily oil rate and water cut (water fraction) 7, 30, and 90 days ahead for individual offshore wells, with 80% uncertainty ranges to support production planning, water-handling capacity, and well-intervention decisions. On the Volve test split starting June 2015, it beats a **7-day trailing active-median baseline** (`anchor_oil`, not a single-day carry-forward) on **both oil rate and water cut across all three horizons** (**18.3% vs. 20.6%** 30-day oil WAPE, **+2.21 pts** improvement, 95% paired block-bootstrap CI **+0.98 to +3.54 pts**; **7.3 vs. 7.9 pts** 90-day water cut after promoting a bounded `±0.15` Koval-residual head strictly on pre-cutoff CV), reaches **76.6% / 79.0%** calibrated coverage on 80% intervals, and adds coupled calendar-day Monte Carlo intervals (**689.0–919.7 kSm³** vs. **727.4 kSm³** actual) plus a 5-origin expanding backtest (**4/5** oil wins, **5/5** water-cut wins). Unpredictable well shut-ins still dominate calendar-day volume errors, and 90-day paired 95% bootstrap CIs straddle zero (`-0.02` to `+3.36` pts oil; `-0.16` to `+1.26` pts water cut). The same workflow is also benchmarked against the 3D OPM Flow simulator on Norne.
 
 ## Results
 
@@ -11,20 +11,22 @@ On the Volve test split starting 2015-06-01 (1,724 producing well-days, 2,226 ca
 
 | Horizon | Metric (all 5 wells) | 7d median baseline | CRMP + Koval | Ensemble |
 | :--- | :--- | :---: | :---: | :---: |
-| 7 days | Oil WAPE (%) | 15.1% | 16.7% | 13.4% |
-| 7 days | Water cut MAE (pts) | 3.0 | 3.0 | 2.4 |
-| 30 days | Oil WAPE (%) | 20.6% | 21.8% | 17.9% |
-| 30 days | Water cut MAE (pts) | 4.0 | 3.6 | 3.3 |
-| 90 days | Oil WAPE (%) | 31.0% | 35.6% | 28.7% |
-| 90 days | Water cut MAE (pts) | 7.9 | 6.3 | 9.3 |
+| 7 days | Oil WAPE (%) | 15.1% | 16.7% | 13.5% |
+| 7 days | Water cut MAE (pts) | 3.0 | 3.0 | 2.3 |
+| 30 days | Oil WAPE (%) | 20.6% | 21.8% | 18.3% |
+| 30 days | Water cut MAE (pts) | 4.0 | 3.6 | 3.2 |
+| 90 days | Oil WAPE (%) | 31.0% | 35.6% | 29.2% |
+| 90 days | Water cut MAE (pts) | 7.9 | 6.3 | 7.3 |
 
-The 30-day rows come from the 5-seed run, while the 7-day and 90-day rows come from the 3-seed horizon check. Across the 4 continuous wells at 30 days, the ensemble scores 13.1% oil WAPE compared with 15.7% for the 7d median baseline (each well's 7-day trailing active median, `anchor_oil`). Rolling decline curve analysis at 30 days scores 19.3% across all 5 wells and 14.7% across the 4 continuous wells.
+All three horizons use a unified 5-seed / 60-epoch training budget (`horizon_benchmark.csv`). Across the 4 continuous wells at 30 days, the ensemble scores 13.2% oil WAPE compared with 15.7% for the 7d median baseline (each well's 7-day trailing active median, `anchor_oil`). Rolling decline curve analysis at 30 days scores 19.3% across all 5 wells and 14.7% across the 4 continuous wells.
 
-After online CQR + ACI calibration, 30-day 80% prediction interval coverage reaches 75.7% for oil and 77.9% for water cut. Raw coverage before calibration was 68.2% for oil and 64.8% for water cut, and calibrated Winkler scores are 1.112 for oil and 0.204 for water cut. Reaching that coverage roughly doubles average interval width: oil widens from 151.9 to 300.0 Sm³/d, and water cut widens from 6.8 to 12.7 pts ([calibration_scoreboard.csv](outputs/tables/calibration_scoreboard.csv)).
+After online CQR + ACI calibration, 30-day 80% prediction interval coverage reaches 76.6% for oil and 79.0% for water cut. Raw coverage before calibration was 68.0% for oil and 68.7% for water cut, and calibrated Winkler scores are 1.122 for oil and 0.192 for water cut. Reaching that coverage roughly doubles average interval width: oil widens from 159.5 to 312.2 Sm³/d, and water cut widens from 7.4 to 12.6 pts ([calibration_scoreboard.csv](outputs/tables/calibration_scoreboard.csv)).
 
-Predicted active-day cumulative field oil totals 763.6 kSm³ against 722.9 kSm³ actual (+5.6%). The simulated Monte Carlo P90–P10 range is 699.5–849.1 kSm³, which is 69.3% narrower than summing daily bounds and encloses all 5 wells. Across all 2,226 calendar well-days, 30-day calendar-day oil totals 788.4 kSm³ against 727.4 kSm³ actual (+8.4%), with a mean absolute well error of 12.9% versus 14.0% for the 7d median baseline.
+Predicted active-day cumulative field oil totals 766.3 kSm³ against 722.9 kSm³ actual (+6.0%). The simulated Monte Carlo P90–P10 range is 696.9–858.8 kSm³, which is 68.1% narrower than summing daily bounds and encloses all 5 wells. Across all 2,226 calendar well-days, 30-day calendar-day oil totals 792.0 kSm³ against 727.4 kSm³ actual (+8.9%), with a mean absolute well error of 14.1% versus 14.0% for the 7d median baseline. Coupling pre-cutoff 14-day joint uptime residual blocks with correlated active-rate paths (`moving_block_uptime + gaussian_ar1_bias`) produces a 689.0–919.7 kSm³ calendar-day P90–P10 interval (+0.8% P50 drift, 4/5 wells in band—missing `15/9-F-14`), with 68.8% / 67.9% rolling 30-day / 90-day blind coverage.
 
-Row-level audit files: [calibrated_predictions.csv](outputs/tables/calibrated_predictions.csv) (1,724 row-level predictions and calibrated intervals) and [bootstrap_cis.csv](outputs/tables/bootstrap_cis.csv) (paired and absolute block-bootstrap CIs).
+Across a 5-origin expanding backtest (`2014-03-01` to `2016-09-17`), the locked configuration beats the 7d median baseline in 4/5 origins on oil (3/3 outside CV windows) and 5/5 origins on water cut, with 77.2% oil and 79.6% water-cut mean calibrated coverage ([multi_origin_backtest.csv](outputs/tables/multi_origin_backtest.csv)).
+
+Row-level and summary audit files: [calibrated_predictions.csv](outputs/tables/calibrated_predictions.csv), [bootstrap_cis.csv](outputs/tables/bootstrap_cis.csv), [horizon_bootstrap_cis.csv](outputs/tables/horizon_bootstrap_cis.csv), [calendar_portfolio_mc.csv](outputs/tables/calendar_portfolio_mc.csv), and [multi_origin_backtest.csv](outputs/tables/multi_origin_backtest.csv).
 
 ![Calibrated 30-day highlight for 15/9-F-12 and 15/9-F-1 C](outputs/figures/cqr_highlight.png)
 
@@ -36,7 +38,7 @@ The benchmark adapts the workflow to monthly data from 10 Norne producers over 1
 
 #### Open-loop, 15 months, injection frozen
 
-OPM Flow 3D produces the lowest open-loop oil error, while CRMP + Koval runs in a fraction of a second. CRMP + Koval lowers water-cut error on the 6 continuous wells (10.0 vs. 13.3 pts), while OPM Flow leads across all 10 wells (11.9 vs. 18.3 pts). Oil and `WC (6w)` columns cover the 6 continuous wells (`B-2H`, `B-4DH`, `D-1CH`, `D-2H`, `E-1H`, `E-3CH`).
+OPM Flow 3D produces the lowest open-loop oil error, while CRMP + Koval runs in a fraction of a second. CRMP + Koval lowers water-cut error on the 6 continuous wells (10.0 vs. 13.3 pts), while OPM Flow leads across all 10 wells (11.9 vs. 18.3 pts). Oil and `WC 6w` columns cover the 6 continuous wells (`B-2H`, `B-4DH`, `D-1CH`, `D-2H`, `E-1H`, `E-3CH`).
 
 | Model | Oil WAPE (%) | WC 6w (pts) | WC All-10 (pts) | Field cum. oil error | Runtime |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -83,7 +85,7 @@ VOLVE_SKIP_REAL_DATA=1 python -m pytest -v
 
 The skipped-real-data test command and `python -m volve.norne_benchmark` run on a fresh clone, while `--skip-train` requires prior model checkpoints in `models/`.
 
-With `Volve production data.xlsx` placed in `data/raw/`, run all 124 tests and regenerate cached post-processing tables or evaluations without retraining.
+With `Volve production data.xlsx` placed in `data/raw/`, run all 139 tests and regenerate cached post-processing tables or evaluations without retraining.
 
 ```powershell
 python -m pytest -v
@@ -113,7 +115,7 @@ For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks
 ├── models/         # Cached checkpoints and scalers (gitignored)
 ├── CITATION.cff    # Citation metadata (CFF 1.2.0)
 ├── LICENSE         # MIT License for source code
-├── pyproject.toml  # Package metadata (v0.7.0)
+├── pyproject.toml  # Package metadata (v0.8.0)
 └── requirements.txt
 ```
 
@@ -127,16 +129,16 @@ The Norne benchmark uses `NORNE_ATW2013.DATA`, originally released by Equinor (S
 
 - **Ensemble:** The ensemble combines a GRU (50%), a causal dilated TCN (25%), and a histogram gradient boosting model (25%).
 - **Physics:** CRMP estimates injector-to-producer liquid support, and Koval estimates water cut from cumulative water throughput. Both hold injection at each injector's trailing 30-day average rate over the forecast horizon.
-- **Feature routing:** The 7-day and 30-day forecasts use standard well features. The 90-day forecast adds CRMP and Koval estimates, selected by expanding time-ordered cross-validation before the cutoff.
+- **Feature routing:** The 7-day and 30-day forecasts use standard well features. The 90-day forecast adds CRMP and Koval estimates with decoupled targets, a bounded `±0.15` Koval-residual water-cut head, and `[0.25, 0.25, 0.50]` GBR-heavy water-cut blend weights, selected strictly by expanding pre-cutoff cross-validation (`< 2015-06-01`).
 - **Cutoff and calibration:** All fitting, scaling, and model selection use training targets strictly before June 2015. Later data is used for testing. Only the interval calibration updates from test-period data, after each outcome is observed.
-- **Uncertainty and cumulative totals:** The ensemble predicts the 10th, 50th, and 90th percentiles (P90, P50, P10). The outer two form a raw 80% prediction interval, and CQR + ACI adjusts its width online using only forecasts whose target dates have passed. Summing daily bounds overstates uncertainty in cumulative field oil, so a Monte Carlo simulation draws 2,000 multi-well paths using cross-well error correlation and error persistence fitted on pre-cutoff cross-validation residuals.
+- **Uncertainty and cumulative totals:** The ensemble predicts the 10th, 50th, and 90th percentiles (P90, P50, P10). The outer two form a raw 80% prediction interval, and CQR + ACI adjusts its width online using only forecasts whose target dates have passed. Active-day Monte Carlo draws 2,000 multi-well paths from pre-cutoff residual correlation and persistence (`gaussian_ar1_bias`), and coupled calendar-day Monte Carlo combines those rate paths with joint 14-day uptime residual blocks and a persistent well-level uptime-error term (`moving_block_uptime`).
 - **Calendar-day oil:** The workflow multiplies the ensemble's producing-day rate by the well's average uptime over the previous 60 days, which beat tree-based classifiers in pre-cutoff cross-validation.
 
 ## Limitations
 
-- **Shut-ins:** Replacing predicted uptime with actual uptime reduces cumulative calendar-day oil error on `15/9-F-15 D` by 94.9%, showing that shut-ins dominate its volume error. Well `15/9-F-1 C` was on stream for 44.4% of the test period, and its 30-day producing-day oil WAPE is 37.0%.
-- **Gauge and well rules:** Well `15/9-F-12` lost its downhole pressure gauge after 2010-10-11. Surface sensors plus a missing-gauge flag keep all 2,798 active days, and CRMP sets `J_bhp = 0`. Well `15/9-F-5` converted from water injector to producer in April 2016 (post-cutoff), so the workflow models it as an injector only.
-- **90-day water cut:** At 90 days, the promoted physics-assisted ensemble improves oil WAPE (28.7% vs. 31.0% baseline), while the neural water-cut head over-extrapolates (9.3 vs. 7.9 baseline percentage points; standalone Koval reaches 6.3). This configuration was kept unchanged to avoid test-set tuning.
+- **Shut-ins:** Replacing predicted uptime with actual uptime reduces cumulative calendar-day oil error on `15/9-F-15 D` by 87.7%, showing that shut-ins dominate its volume error. Well `15/9-F-1 C` was on stream for 44.4% of the test period, and its 30-day producing-day oil WAPE is 39.1%. In the coupled calendar-day Monte Carlo interval, `15/9-F-14` falls outside P90–P10 after its uptime dropped from 96.3% pre-cutoff average to 84.7%.
+- **Gauge, anomaly, and well rules:** Well `15/9-F-12` lost its downhole pressure gauge after 2010-10-11; surface sensors plus a missing-gauge flag keep all 2,798 active days, and CRMP sets `J_bhp = 0`. Verified `+8,000 Sm³` water-spike anomalies on `15/9-F-12` (`2008-05-24` and `2008-05-25`) mask `BORE_WAT_VOL`, `wat_24h`, and `water_cut` to `NaN` while retaining the rows and oil rates. Well `15/9-F-5` converted from water injector to producer in April 2016 (post-cutoff), so the workflow models it as an injector only.
+- **90-day statistical uncertainty:** At 90 days, the promoted bounded `±0.15` Koval-residual / `[0.25, 0.25, 0.50]` GBR-heavy configuration beats the 7d median baseline in point error on both oil (29.2% vs. 31.0%) and water cut (7.3 vs. 7.9 pts), though paired 95% block-bootstrap CIs straddle zero (`-0.02` to `+3.36` pts oil; `-0.16` to `+1.26` pts water cut).
 - **Norne OPM history match and small sample:** The public `NORNE_ATW2013.DATA` deck is history-matched across 1997–2006. The rolling monthly benchmark also has only 94 pre-cutoff training steps.
 
 ## License
