@@ -22,8 +22,11 @@ from volve.opm_norne import (
     POST_TCUT_FORECAST_MARKER,
     find_unquoted_slash,
     format_eclipse_date,
+    iter_records,
     list_unrst_report_steps,
     read_opm_summary_dataframe,
+    read_single_record,
+    resolve_include_path,
     strip_eclipse_comment,
     tokenize_record,
 )
@@ -47,6 +50,7 @@ __all__ = [
     "list_unrst_report_steps",
     "validate_twin_isolation",
     "generate_egg_injection_schedule",
+    "align_summary_to_schedule_days",
     "build_egg_realization_deck",
     "verify_egg_deck_zero_leakage",
     "synthesize_observed_egg_panel",
@@ -157,11 +161,18 @@ def _coerce_date(value: str | dt.date | pd.Timestamp) -> dt.date:
     return pd.Timestamp(value).date()
 
 
+def _as_dt64_ns(values: Any) -> pd.Series | pd.DatetimeIndex:
+    """Normalize timestamps to ``datetime64[ns]`` safely on Pandas 2.2.x and 3.0.x."""
+    if isinstance(values, pd.DatetimeIndex):
+        return values.astype("datetime64[ns]")
+    return pd.to_datetime(values).astype("datetime64[ns]")
+
+
 def _extract_keyword(line: str) -> Optional[str]:
     stripped = strip_eclipse_comment(line).strip()
     if not stripped:
         return None
-    token = stripped.split()[0].upper()
+    token = stripped.split()[0].upper().rstrip("/")
     if re.fullmatch(r"[A-Z][A-Z0-9_]*", token):
         return token
     return None
@@ -220,22 +231,93 @@ def _summary_days_and_dates(
     if "days" in summary_df.columns:
         days = pd.to_numeric(summary_df["days"], errors="coerce").to_numpy(dtype=np.float64)
         if "date" in summary_df.columns:
-            dates = pd.to_datetime(summary_df["date"])
+            dates = pd.Series(_as_dt64_ns(summary_df["date"])).reset_index(drop=True)
         else:
-            start_ts = pd.Timestamp(start_date)
-            dates = pd.Series([start_ts + pd.Timedelta(days=float(d)) for d in days])
+            start_ts = pd.Timestamp(_coerce_date(start_date))
+            dates = pd.Series(
+                pd.to_datetime([start_ts + pd.Timedelta(days=float(d)) for d in days]).astype("datetime64[ns]")
+            )
         return days, dates.reset_index(drop=True)
 
     if "date" in summary_df.columns:
-        dates = pd.to_datetime(summary_df["date"]).reset_index(drop=True)
+        dates = pd.Series(_as_dt64_ns(summary_df["date"])).reset_index(drop=True)
     elif isinstance(summary_df.index, pd.DatetimeIndex):
-        dates = pd.Series(pd.to_datetime(summary_df.index)).reset_index(drop=True)
+        dates = pd.Series(_as_dt64_ns(summary_df.index)).reset_index(drop=True)
     else:
         raise ValueError("Summary DataFrame must have a DatetimeIndex, 'date', or 'days' column.")
 
-    d0 = dates.iloc[0]
+    d0 = pd.Timestamp(_coerce_date(start_date)) if start_date is not None else dates.iloc[0]
+    if "date" in summary_df.columns or isinstance(summary_df.index, pd.DatetimeIndex):
+        # Preserve relative day-0 offset if input starts before/after default start_date.
+        if abs((dates.iloc[0] - d0).total_seconds()) > 86400.0 * 365.0:
+            d0 = dates.iloc[0]
     days = (dates - d0).dt.total_seconds().to_numpy(dtype=np.float64) / 86400.0
     return days, dates
+
+
+def align_summary_to_schedule_days(
+    summary_df: pd.DataFrame,
+    schedule_days: Sequence[float],
+    start_date: Optional[dt.date | str] = EGG_START_DATE,
+    tol_days: float = 1e-3,
+) -> pd.DataFrame:
+    """Filter and snap an OPM summary DataFrame strictly onto exact scheduled report days.
+
+    Drops adaptive solver mini-steps and raises ``ValueError`` if any scheduled report day
+    is missing beyond ``tol_days``. When multiple records fall within ``tol_days``, selects
+    the nearest (tie-breaking to the last record at that report step).
+    """
+    target_days = sorted({float(d) for d in schedule_days})
+    if not target_days:
+        raise ValueError("schedule_days must be non-empty.")
+    if summary_df.empty:
+        raise ValueError("summary_df is empty; cannot align to scheduled report days.")
+
+    df = summary_df.copy()
+    if isinstance(df.index, pd.DatetimeIndex) and "date" not in df.columns:
+        df = df.reset_index().rename(columns={df.index.name or "index": "date"})
+    else:
+        df = df.reset_index(drop=True)
+
+    if "days" in df.columns:
+        raw_days = pd.to_numeric(df["days"], errors="coerce").to_numpy(dtype=np.float64)
+    elif "date" in df.columns:
+        dates = pd.Series(_as_dt64_ns(df["date"])).reset_index(drop=True)
+        d0 = pd.Timestamp(_coerce_date(start_date)) if start_date is not None else dates.iloc[0]
+        raw_days = (dates - d0).dt.total_seconds().to_numpy(dtype=np.float64) / 86400.0
+    else:
+        raise ValueError("summary_df must contain a DatetimeIndex, 'date', or 'days' column.")
+
+    finite_mask = np.isfinite(raw_days)
+    tol = float(tol_days)
+    picked_indices: List[int] = []
+    missing: List[float] = []
+
+    for d_sched in target_days:
+        diffs = np.abs(raw_days - d_sched)
+        hit_idx = np.flatnonzero(finite_mask & (diffs <= tol))
+        if hit_idx.size == 0:
+            missing.append(d_sched)
+            continue
+        best_dist = float(np.min(diffs[hit_idx]))
+        tied = hit_idx[diffs[hit_idx] <= best_dist + 1e-12]
+        picked_indices.append(int(tied[-1]))
+
+    if missing:
+        raise ValueError(
+            f"Summary missing {len(missing)} scheduled day(s) within tol={tol}d: {missing[:10]}"
+        )
+
+    out = df.iloc[picked_indices].reset_index(drop=True).copy()
+    out["days"] = np.array(target_days, dtype=np.float64)
+    if start_date is not None:
+        start_ts = pd.Timestamp(_coerce_date(start_date))
+        out["date"] = pd.to_datetime(
+            [start_ts + pd.Timedelta(days=float(d)) for d in target_days]
+        ).astype("datetime64[ns]")
+    elif "date" in out.columns:
+        out["date"] = _as_dt64_ns(out["date"])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -279,9 +361,16 @@ def generate_egg_injection_schedule(
 
     d0 = _coerce_date(start_date)
     rng = np.random.default_rng(int(seed))
-    n_steps = int(np.ceil(total_days / step_days))
-    block_size = max(1, int(round(change_interval_days / step_days)))
-    n_blocks = int(np.ceil(n_steps / block_size))
+    day_vals = list(range(0, int(total_days) + 1, int(step_days)))
+    if day_vals[-1] != int(total_days):
+        day_vals.append(int(total_days))
+
+    # Eclipse semantics: WCONINJE placed before DATES d governs (d - step, d].
+    # Assigning block = 0 for day 0 and (day - 1) // change_interval_days for day > 0
+    # maps exact blocks (b * interval, (b + 1) * interval] with zero post-T_cut bleed
+    # at day=T_cut and no spurious 1-step final block at day=total_days.
+    block_indices = [0 if d == 0 else int((d - 1) // int(change_interval_days)) for d in day_vals]
+    n_blocks = max(block_indices) + 1
     mid = 0.5 * (min_rate_sm3d + max_rate_sm3d)
     half = 0.5 * (max_rate_sm3d - min_rate_sm3d)
 
@@ -294,12 +383,10 @@ def generate_egg_injection_schedule(
             base = mid + 0.45 * half * np.sin(0.9 * b + phase)
             jitter = rng.uniform(-0.55 * half, 0.55 * half)
             block_vals[b] = float(np.clip(base + jitter, min_rate_sm3d, max_rate_sm3d))
-        step_vals = np.repeat(block_vals, block_size)[:n_steps]
-        rates_by_inj[inj] = np.round(step_vals, 3)
+        rates_by_inj[inj] = np.round(block_vals, 3)
 
     rows: List[Dict[str, Any]] = []
-    for s in range(n_steps):
-        day = int(s * step_days)
+    for s, (day, b_idx) in enumerate(zip(day_vals, block_indices)):
         cur_date = d0 + dt.timedelta(days=day)
         row: Dict[str, Any] = {
             "step": s,
@@ -307,9 +394,11 @@ def generate_egg_injection_schedule(
             "date": pd.Timestamp(cur_date),
         }
         for inj in injectors:
-            row[inj] = float(rates_by_inj[inj][s])
+            row[inj] = float(rates_by_inj[inj][b_idx])
         rows.append(row)
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    out["date"] = _as_dt64_ns(out["date"])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -317,40 +406,91 @@ def generate_egg_injection_schedule(
 # ---------------------------------------------------------------------------
 
 
-def _format_perm_include_line(perm_include_path: Path | str) -> str:
-    p = str(perm_include_path).replace("\\", "/")
-    return f"'{p}' /"
+def _resolve_perm_posix(perm_include_path: Path | str, base_path: Path) -> str:
+    """Resolve a permeability INCLUDE path to absolute POSIX when present on disk."""
+    p = Path(perm_include_path)
+    if p.is_file():
+        return p.resolve().as_posix()
+    rel = base_path.parent / p
+    if rel.is_file():
+        return rel.resolve().as_posix()
+    return str(perm_include_path).replace("\\", "/")
 
 
-def _extract_existing_schedule_well_blocks(lines: Sequence[str]) -> Tuple[List[str], List[str]]:
-    """Extract existing WELSPECS and COMPDAT blocks from a base deck, if present."""
+def _format_perm_include_line(perm_include_path: Path | str, base_path: Optional[Path] = None) -> str:
+    p = _resolve_perm_posix(perm_include_path, base_path) if base_path is not None else str(perm_include_path).replace("\\", "/")
+    return f"  '{p}' /"
+
+
+def _extract_inline_rest(raw_line: str) -> str:
+    cleaned = strip_eclipse_comment(raw_line).strip()
+    parts = cleaned.split(None, 1)
+    return parts[1] if len(parts) > 1 else ""
+
+
+def _extract_existing_schedule_well_blocks(
+    lines: Sequence[str],
+    base_path: Optional[Path] = None,
+    path_aliases: Optional[Dict[str, str]] = None,
+) -> Tuple[List[str], List[str]]:
+    """Extract the first complete WELSPECS and COMPDAT blocks (expanding SCHEDULE INCLUDEs)."""
     welspecs: List[str] = []
     compdat: List[str] = []
-    in_sched = False
-    active_kw: Optional[str] = None
-    for raw_line in lines:
-        kw = _extract_keyword(raw_line)
-        if kw in _EGG_SECTIONS:
-            in_sched = kw == "SCHEDULE"
-            active_kw = None
-            continue
-        if not in_sched:
-            continue
-        if kw in {"WELSPECS", "COMPDAT"}:
-            active_kw = kw
-            continue
-        if kw is not None and active_kw is None:
-            continue
-        if active_kw is not None:
-            cleaned = strip_eclipse_comment(raw_line).strip()
-            if cleaned == "/":
+    welspecs_done = False
+    compdat_done = False
+
+    def _scan(src_lines: Sequence[str], cur_file: Optional[Path], in_sched_init: bool, depth: int) -> None:
+        nonlocal welspecs_done, compdat_done
+        if depth > 5 or (welspecs_done and compdat_done):
+            return
+        in_sched = in_sched_init
+        active_kw: Optional[str] = None
+        i = 0
+        n = len(src_lines)
+        while i < n:
+            raw_line = src_lines[i]
+            i += 1
+            kw = _extract_keyword(raw_line)
+            if kw in _EGG_SECTIONS:
+                in_sched = kw == "SCHEDULE"
                 active_kw = None
                 continue
-            if cleaned:
-                if active_kw == "WELSPECS":
-                    welspecs.append(raw_line.rstrip("\n"))
-                else:
-                    compdat.append(raw_line.rstrip("\n"))
+            if not in_sched:
+                continue
+            if active_kw is None and kw == "INCLUDE" and cur_file is not None and base_path is not None:
+                rec, i = read_single_record(
+                    src_lines, i, inline_rest=_extract_inline_rest(raw_line), allow_unquoted_path=True
+                )
+                toks = tokenize_record(rec) if rec else []
+                raw_inc = str(toks[0]).strip() if toks and toks[0] is not None else ""
+                if raw_inc:
+                    resolved = resolve_include_path(raw_inc, cur_file, base_path.parent, path_aliases)
+                    if resolved is not None and resolved.is_file():
+                        inc_lines = resolved.read_text(encoding="utf-8", errors="ignore").splitlines()
+                        _scan(inc_lines, resolved, True, depth + 1)
+                continue
+            if active_kw is None and kw == "WELSPECS":
+                active_kw = "WELSPECS" if not welspecs_done else "SKIP_WELSPECS"
+                continue
+            if active_kw is None and kw == "COMPDAT":
+                active_kw = "COMPDAT" if not compdat_done else "SKIP_COMPDAT"
+                continue
+            if active_kw is not None:
+                cleaned = strip_eclipse_comment(raw_line).strip()
+                if cleaned == "/":
+                    if active_kw == "WELSPECS":
+                        welspecs_done = True
+                    elif active_kw == "COMPDAT":
+                        compdat_done = True
+                    active_kw = None
+                    continue
+                if cleaned:
+                    if active_kw == "WELSPECS":
+                        welspecs.append(raw_line.rstrip("\n"))
+                    elif active_kw == "COMPDAT":
+                        compdat.append(raw_line.rstrip("\n"))
+
+    _scan(lines, base_path, False, 0)
     return welspecs, compdat
 
 
@@ -427,40 +567,65 @@ def build_egg_realization_deck(
             raise ValueError(f"Injector column {inj!r} missing from schedule_df.")
 
     deck_start_date = _coerce_date(sched["date"].iloc[0])
+    # format_eclipse_date() already appends a terminating ' /'.
     deck_start_str = format_eclipse_date(deck_start_date)
     inj_bhp_str = f"{float(inj_bhp_limit_bara):.1f}"
 
-    welspecs_lines, compdat_lines = _extract_existing_schedule_well_blocks(raw_lines)
+    # Pre-scan RUNSPEC PATHS aliases so INCLUDE resolution works across all sections.
+    path_aliases: Dict[str, str] = {}
+    i_scan = 0
+    n_raw = len(raw_lines)
+    while i_scan < n_raw:
+        kw_s = _extract_keyword(raw_lines[i_scan])
+        i_scan += 1
+        if kw_s == "SCHEDULE":
+            break
+        if kw_s == "PATHS":
+            gen = iter_records(raw_lines, i_scan)
+            try:
+                while True:
+                    toks = tokenize_record(next(gen))
+                    if len(toks) >= 2 and toks[0] and toks[1]:
+                        path_aliases[str(toks[0]).upper()] = str(toks[1]).strip()
+            except StopIteration as stop:
+                i_scan = stop.value
+
+    welspecs_lines, compdat_lines = _extract_existing_schedule_well_blocks(
+        raw_lines, base_path=base_path, path_aliases=path_aliases
+    )
     if not welspecs_lines:
         welspecs_lines = _default_welspecs_lines()
     if not compdat_lines:
         compdat_lines = _default_compdat_lines()
 
-    # Copy all sections up to SUMMARY/SCHEDULE, syncing START in RUNSPEC, replacing
-    # PERM*/mDARCY* INCLUDE in GRID, and ensuring required SUMMARY vectors exist.
+    # Copy all sections up to SUMMARY/SCHEDULE, syncing START in RUNSPEC, resolving
+    # relative INCLUDE paths across all pre-SCHEDULE sections atomically (swapping
+    # PERM*/mDARCY* in GRID to perm_include_path), and ensuring required SUMMARY vectors.
     out_lines: List[str] = []
     cur_section = "PREAMBLE"
     start_rewritten = False
-    skip_start_body = False
     perm_inserted = False
     summary_seen = False
     existing_summary_kws: set[str] = set()
-    in_grid_include = False
 
-    for line in raw_lines:
+    i = 0
+    while i < n_raw:
+        line = raw_lines[i]
+        i += 1
         kw = _extract_keyword(line)
+        inline_rest = _extract_inline_rest(line)
+
         if kw in _EGG_SECTIONS:
             if cur_section == "RUNSPEC" and not start_rewritten:
                 out_lines.append("")
                 out_lines.append("START")
-                out_lines.append(f"  {deck_start_str} /")
+                out_lines.append(f"  {deck_start_str}")
                 out_lines.append("")
                 start_rewritten = True
-                skip_start_body = False
             if cur_section == "GRID" and not perm_inserted:
                 out_lines.append("")
                 out_lines.append("INCLUDE")
-                out_lines.append(_format_perm_include_line(perm_include_path))
+                out_lines.append(_format_perm_include_line(perm_include_path, base_path))
                 out_lines.append("")
                 perm_inserted = True
             if cur_section == "SUMMARY" and summary_seen:
@@ -469,8 +634,6 @@ def build_egg_realization_deck(
                         out_lines.extend(_format_summary_keyword_lines(req))
                 out_lines.append("")
             cur_section = kw
-            in_grid_include = False
-            skip_start_body = False
             if cur_section == "SCHEDULE":
                 break
             if cur_section == "SUMMARY":
@@ -478,58 +641,46 @@ def build_egg_realization_deck(
             out_lines.append(line)
             continue
 
-        if cur_section == "RUNSPEC":
-            if skip_start_body:
-                if find_unquoted_slash(strip_eclipse_comment(line)) != -1:
-                    skip_start_body = False
-                continue
-            if kw == "START":
-                out_lines.append("START")
-                out_lines.append(f"  {deck_start_str} /")
-                start_rewritten = True
-                # If the old START record is not terminated on the same line, skip its body.
-                if find_unquoted_slash(strip_eclipse_comment(line)) == -1:
-                    skip_start_body = True
-                continue
+        if cur_section == "RUNSPEC" and kw == "START":
+            _, i = read_single_record(raw_lines, i, inline_rest=inline_rest)
+            out_lines.append("START")
+            out_lines.append(f"  {deck_start_str}")
+            start_rewritten = True
+            continue
 
         if cur_section == "SUMMARY" and kw is not None:
             existing_summary_kws.add(kw)
 
-        if cur_section == "GRID":
-            if kw == "INCLUDE":
-                stripped_u = strip_eclipse_comment(line).strip().upper()
-                if find_unquoted_slash(strip_eclipse_comment(line)) != -1 and _is_perm_include_target(stripped_u):
+        if kw == "INCLUDE":
+            rec, i = read_single_record(raw_lines, i, inline_rest=inline_rest, allow_unquoted_path=True)
+            toks = tokenize_record(rec) if rec else []
+            raw_inc = str(toks[0]).strip() if toks and toks[0] is not None else ""
+            if not raw_inc:
+                continue
+            if cur_section == "GRID" and _is_perm_include_target(raw_inc):
+                if not perm_inserted:
                     out_lines.append("INCLUDE")
-                    out_lines.append(_format_perm_include_line(perm_include_path))
+                    out_lines.append(_format_perm_include_line(perm_include_path, base_path))
                     perm_inserted = True
-                    in_grid_include = False
-                else:
-                    out_lines.append(line)
-                    in_grid_include = find_unquoted_slash(strip_eclipse_comment(line)) == -1
                 continue
-            if in_grid_include:
-                if _is_perm_include_target(line):
-                    if not perm_inserted:
-                        out_lines.append(_format_perm_include_line(perm_include_path))
-                        perm_inserted = True
-                    # If target line already ends with '/', finish the INCLUDE block.
-                    if find_unquoted_slash(strip_eclipse_comment(line)) != -1:
-                        in_grid_include = False
-                    continue
-                out_lines.append(line)
-                if find_unquoted_slash(strip_eclipse_comment(line)) != -1:
-                    in_grid_include = False
-                continue
+            resolved = resolve_include_path(raw_inc, base_path, base_path.parent, path_aliases)
+            if resolved is not None and resolved.is_file():
+                target_str = resolved.resolve().as_posix()
+            else:
+                target_str = raw_inc.replace("\\", "/")
+            out_lines.append("INCLUDE")
+            out_lines.append(f"  '{target_str}' /")
+            continue
 
         out_lines.append(line)
 
     if not start_rewritten:
         # Insert START right after RUNSPEC if present, otherwise prepend a RUNSPEC header.
         runspec_idx = next(
-            (i for i, ln in enumerate(out_lines) if _extract_keyword(ln) == "RUNSPEC"),
+            (idx_r for idx_r, ln in enumerate(out_lines) if _extract_keyword(ln) == "RUNSPEC"),
             None,
         )
-        start_block = ["START", f"  {deck_start_str} /"]
+        start_block = ["START", f"  {deck_start_str}"]
         if runspec_idx is not None:
             out_lines[runspec_idx + 1 : runspec_idx + 1] = start_block
         else:
@@ -540,7 +691,7 @@ def build_egg_realization_deck(
         out_lines.append("")
         out_lines.append("GRID")
         out_lines.append("INCLUDE")
-        out_lines.append(_format_perm_include_line(perm_include_path))
+        out_lines.append(_format_perm_include_line(perm_include_path, base_path))
         out_lines.append("")
 
     if not summary_seen:
@@ -603,10 +754,12 @@ def build_egg_realization_deck(
             out_lines.append("/")
 
     # If frozen_post_tcut=True, freeze injectors strictly at trailing 30-day pre-cutoff mean
-    # BEFORE emitting POST_TCUT_FORECAST_MARKER.
+    # over (t_cut_days - 30, t_cut_days] BEFORE emitting POST_TCUT_FORECAST_MARKER.
     if frozen_post_tcut:
         trail_start = float(t_cut_days) - 30.0
-        trail = pre_sched.loc[pre_sched["days"] >= trail_start]
+        trail = pre_sched.loc[
+            (pre_sched["days"] > trail_start) & (pre_sched["days"] <= float(t_cut_days))
+        ]
         if trail.empty:
             trail = pre_sched.tail(1)
         frozen_rates = {inj: float(trail[inj].mean()) for inj in injectors}
@@ -726,9 +879,9 @@ def synthesize_observed_egg_panel(
     dt_days = np.zeros_like(days, dtype=np.float64)
     if len(days) > 1:
         dt_days[1:] = np.maximum(np.diff(days), 0.0)
-        dt_days[0] = dt_days[1] if dt_days[1] > 0 else float(EGG_STEP_DAYS)
+        dt_days[0] = 0.0 if abs(float(days[0])) <= 1e-9 else dt_days[1]
     elif len(days) == 1:
-        dt_days[0] = float(EGG_STEP_DAYS)
+        dt_days[0] = 0.0 if abs(float(days[0])) <= 1e-9 else float(EGG_STEP_DAYS)
 
     rng = np.random.default_rng(int(seed))
     obs_rows: List[Dict[str, Any]] = []
@@ -777,16 +930,21 @@ def synthesize_observed_egg_panel(
             else np.full_like(q_oil_true, 395.0)
         )
 
-        # Deterministic metering noise clipped to physical bounds.
+        # Deterministic metering noise clipped to physical bounds; zero-flow steps stay exact 0.
+        flowing = q_liq_true > 1e-9
         oil_eps = rng.normal(0.0, max(float(oil_noise_rel), 0.0), size=len(q_oil_true))
         wc_eps = rng.normal(0.0, max(float(wc_noise_abs), 0.0), size=len(wc_true))
-        q_oil_obs = np.maximum(q_oil_true * (1.0 + oil_eps), 0.0)
-        wc_obs = np.clip(wc_true + wc_eps, 0.0, 1.0)
-        # Keep observed liquid/water rates mutually consistent with observed oil and WC.
+        q_oil_obs = np.where(flowing, np.maximum(q_oil_true * (1.0 + oil_eps), 0.0), 0.0)
+        wc_obs = np.where(flowing, np.clip(wc_true + wc_eps, 0.0, 1.0), 0.0)
+        # Keep observed liquid/water rates consistent for wc <= 0.98 and avoid 1/(1-wc) blowup above 0.98.
         q_wat_obs = np.where(
-            wc_obs < 1.0 - 1e-6,
-            q_oil_obs * wc_obs / np.maximum(1.0 - wc_obs, 1e-6),
-            q_wat_true,
+            ~flowing,
+            0.0,
+            np.where(
+                wc_obs <= 0.98,
+                q_oil_obs * wc_obs / np.maximum(1.0 - wc_obs, 0.02),
+                np.maximum(q_wat_true * (1.0 + oil_eps), 0.0),
+            ),
         )
         q_wat_obs = np.maximum(q_wat_obs, 0.0)
         q_liq_obs = q_oil_obs + q_wat_obs
@@ -834,6 +992,8 @@ def synthesize_observed_egg_panel(
 
     obs_df = pd.DataFrame(obs_rows).sort_values(["well", "days"]).reset_index(drop=True)
     inj_df = pd.DataFrame(inj_rows).sort_values(["well", "days"]).reset_index(drop=True)
+    obs_df["date"] = _as_dt64_ns(obs_df["date"])
+    inj_df["date"] = _as_dt64_ns(inj_df["date"])
     return obs_df, inj_df
 
 
@@ -846,9 +1006,12 @@ def _summary_to_producer_panel(
     if {"well", "days", "oil_rate_sm3d", "wc_frac"}.issubset(summary_df.columns):
         out = summary_df.copy()
         if "date" not in out.columns:
-            start_ts = pd.Timestamp(start_date)
-            out["date"] = [start_ts + pd.Timedelta(days=float(d)) for d in out["days"]]
-        out["date"] = pd.to_datetime(out["date"])
+            start_ts = pd.Timestamp(_coerce_date(start_date))
+            out["date"] = pd.to_datetime(
+                [start_ts + pd.Timedelta(days=float(d)) for d in out["days"]]
+            ).astype("datetime64[ns]")
+        else:
+            out["date"] = _as_dt64_ns(out["date"])
         return out[["well", "date", "days", "oil_rate_sm3d", "wc_frac"]].sort_values(
             ["well", "days"]
         ).reset_index(drop=True)
@@ -937,6 +1100,10 @@ def compute_pre_tcut_posterior_weights(
         )
         if merged.empty:
             raise ValueError(f"Realization {rid} has zero overlapping pre-T_cut rows with obs_df.")
+        if len(merged) != len(obs_key):
+            raise ValueError(
+                f"Realization {rid} is missing pre-T_cut steps: matched {len(merged)} of {len(obs_key)} rows."
+            )
 
         oil_obs = merged["oil_obs"].to_numpy(dtype=np.float64)
         oil_sim = merged["oil_sim"].to_numpy(dtype=np.float64)
@@ -1007,10 +1174,17 @@ def aggregate_ensemble_forecast(
         panel["realization_id"] = int(rid)
         frames.append(panel)
     stacked = pd.concat(frames, ignore_index=True)
+    stacked["_day_key"] = np.round(pd.to_numeric(stacked["days"], errors="raise").to_numpy(dtype=np.float64), 3)
 
     weight_map = {int(r): float(w) for r, w in zip(rids, w_vec)}
+    n_expected = len(rids)
     out_rows: List[Dict[str, Any]] = []
-    for (well, date_val), grp in stacked.groupby(["well", "date"], sort=True):
+    for (well, day_key), grp in stacked.groupby(["well", "_day_key"], sort=True):
+        if len(grp) != n_expected:
+            raise ValueError(
+                f"Ensemble alignment mismatch at well={well!r}, days={day_key}: "
+                f"expected {n_expected} realizations, got {len(grp)}."
+            )
         w_arr = grp["realization_id"].map(weight_map).to_numpy(dtype=np.float64)
         oil_vals = np.maximum(grp["oil_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
         wc_vals = np.clip(grp["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
@@ -1026,7 +1200,7 @@ def aggregate_ensemble_forecast(
         out_rows.append(
             {
                 "well": str(well),
-                "date": pd.Timestamp(date_val),
+                "date": pd.Timestamp(grp["date"].iloc[0]),
                 "days": float(grp["days"].iloc[0]),
                 "oil_P90": o90,
                 "oil_P50": o50,
@@ -1036,7 +1210,9 @@ def aggregate_ensemble_forecast(
                 "wc_P10": w10,
             }
         )
-    return pd.DataFrame(out_rows).sort_values(["well", "days"]).reset_index(drop=True)
+    out = pd.DataFrame(out_rows).sort_values(["well", "days"]).reset_index(drop=True)
+    out["date"] = _as_dt64_ns(out["date"])
+    return out
 
 
 def compute_egg_scoreboard(
@@ -1051,35 +1227,48 @@ def compute_egg_scoreboard(
 
     Returns ``(summary_row_dict, per_well_df)``.
     """
-    obs_blind = obs_df.loc[
-        (obs_df["days"] > float(t_cut_days)) & (obs_df["well"].isin(wells))
-    ].copy()
-    obs_pre = obs_df.loc[
-        (obs_df["days"] <= float(t_cut_days)) & (obs_df["well"].isin(wells))
-    ].copy()
+    obs_all = obs_df.loc[obs_df["well"].isin(wells)].sort_values(["well", "days"]).copy()
+    if "dt_days" not in obs_all.columns:
+        # Compute fallback dt_days before slicing so custom step_days is preserved.
+        obs_all["dt_days"] = obs_all.groupby("well")["days"].diff().clip(lower=0.0)
+        obs_all["dt_days"] = np.where(
+            obs_all["dt_days"].isna(),
+            np.where(np.abs(obs_all["days"].to_numpy(dtype=np.float64)) <= 1e-9, 0.0, float(EGG_STEP_DAYS)),
+            obs_all["dt_days"].to_numpy(dtype=np.float64),
+        )
+
+    obs_blind = obs_all.loc[obs_all["days"] > float(t_cut_days)].copy()
+    obs_pre = obs_all.loc[obs_all["days"] <= float(t_cut_days)].copy()
     if obs_blind.empty:
         raise ValueError(f"No blind-window observed rows found for days > t_cut_days={t_cut_days}.")
 
-    if "dt_days" not in obs_blind.columns:
-        obs_blind = obs_blind.sort_values(["well", "days"])
-        obs_blind["dt_days"] = (
-            obs_blind.groupby("well")["days"].diff().fillna(float(EGG_STEP_DAYS)).clip(lower=0.0)
-        )
-
     pred = pred_df.copy()
-    oil_col = "oil_P50" if "oil_P50" in pred.columns else "oil_rate_sm3d"
-    wc_col = "wc_P50" if "wc_P50" in pred.columns else "wc_frac"
+    if "oil_P50" not in pred.columns and "oil_rate_sm3d" in pred.columns:
+        pred = pred.rename(columns={"oil_rate_sm3d": "oil_P50"})
+    if "wc_P50" not in pred.columns and "wc_frac" in pred.columns:
+        pred = pred.rename(columns={"wc_frac": "wc_P50"})
+    oil_col = "oil_P50"
+    wc_col = "wc_P50"
+    if oil_col not in pred.columns or wc_col not in pred.columns:
+        raise KeyError(
+            f"Case {case_name!r} predictions must contain oil_P50/oil_rate_sm3d and wc_P50/wc_frac."
+        )
     has_oil_bands = {"oil_P90", "oil_P10"}.issubset(pred.columns)
     has_wc_bands = {"wc_P90", "wc_P10"}.issubset(pred.columns)
 
     merge_cols = ["well", "days"]
     if "days" not in pred.columns and "date" in pred.columns:
-        obs_blind["date"] = pd.to_datetime(obs_blind["date"])
-        pred["date"] = pd.to_datetime(pred["date"])
+        obs_blind["date"] = _as_dt64_ns(obs_blind["date"])
+        pred["date"] = _as_dt64_ns(pred["date"])
         merge_cols = ["well", "date"]
 
-    if "dt_days" in pred.columns and "dt_days" not in merge_cols:
-        pred = pred.drop(columns=["dt_days"])
+    drop_conflicts = [c for c in ("oil_rate_sm3d", "wc_frac", "dt_days") if c in pred.columns and c not in merge_cols]
+    if drop_conflicts:
+        pred = pred.drop(columns=drop_conflicts)
+
+    if pred.duplicated(subset=merge_cols).any():
+        n_dup = int(pred.duplicated(subset=merge_cols).sum())
+        raise ValueError(f"Case {case_name!r} has {n_dup} duplicate {merge_cols} prediction rows.")
 
     merged = obs_blind.merge(pred, on=merge_cols, how="inner", suffixes=("_obs", "_pred"))
     if merged.empty:
@@ -1096,13 +1285,20 @@ def compute_egg_scoreboard(
         if gw.empty:
             continue
         y_oil = gw["oil_rate_sm3d"].to_numpy(dtype=np.float64)
-        p_oil = np.maximum(gw[oil_col].to_numpy(dtype=np.float64), 0.0)
+        p_oil_raw = pd.to_numeric(gw[oil_col], errors="coerce").to_numpy(dtype=np.float64)
         y_wc = gw["wc_frac"].to_numpy(dtype=np.float64)
-        p_wc = np.clip(gw[wc_col].to_numpy(dtype=np.float64), 0.0, 1.0)
+        p_wc_raw = pd.to_numeric(gw[wc_col], errors="coerce").to_numpy(dtype=np.float64)
+        if not (np.isfinite(p_oil_raw).all() and np.isfinite(p_wc_raw).all()):
+            raise ValueError(f"Case {case_name!r} contains non-finite predictions for well {w!r}.")
+        p_oil = np.maximum(p_oil_raw, 0.0)
+        p_wc = np.clip(p_wc_raw, 0.0, 1.0)
         dt_arr = gw["dt_days"].to_numpy(dtype=np.float64)
 
         wape = 100.0 * float(np.sum(np.abs(p_oil - y_oil)) / max(float(np.sum(np.abs(y_oil))), 1e-9))
-        in_sample = obs_pre.loc[obs_pre["well"] == w].sort_values("days")["oil_rate_sm3d"].to_numpy()
+        in_sample_df = obs_pre.loc[(obs_pre["well"] == w) & (obs_pre["days"] > 0.0)].sort_values("days")
+        if len(in_sample_df) <= 1:
+            in_sample_df = obs_pre.loc[obs_pre["well"] == w].sort_values("days")
+        in_sample = in_sample_df["oil_rate_sm3d"].to_numpy(dtype=np.float64)
         mase = compute_well_mase(y_oil, p_oil, in_sample, seasonal_lag=1)
         wc_mae_pts = 100.0 * float(np.mean(np.abs(p_wc - y_wc)))
         cum_obs_k = float(np.sum(y_oil * dt_arr)) / 1000.0

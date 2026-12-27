@@ -6,7 +6,7 @@ environments without foundation model dependencies remain clean.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -17,6 +17,7 @@ __all__ = [
     "DEFAULT_CHRONOS3_MODEL_ID",
     "load_chronos3_pipeline",
     "build_causal_chronos_context",
+    "prepare_volve_chronos_panels",
     "predict_chronos3_rolling",
     "score_foundation_challenger",
 ]
@@ -31,6 +32,13 @@ _FORBIDDEN_FUTURE_HINTS = (
     "true_future",
     "post_tcut",
 )
+
+
+def _as_dt64_ns(values: Any) -> pd.Series | pd.DatetimeIndex:
+    """Normalize datetime sequences to ``datetime64[ns]`` safely on Pandas 2.2.x and 3.0.x."""
+    if isinstance(values, pd.DatetimeIndex):
+        return values.astype("datetime64[ns]")
+    return pd.to_datetime(values).astype("datetime64[ns]")
 
 
 def load_chronos3_pipeline(
@@ -61,14 +69,22 @@ def build_causal_chronos_context(
     target_col: str = "oil_rate_sm3d",
     past_covariate_cols: Sequence[str] = (),
     max_context_steps: int = 512,
+    freq: Optional[str] = None,
+    min_context_steps: int = 3,
+    require_exact_origin: bool = True,
 ) -> pd.DataFrame:
     """Build a strictly causal long-format context DataFrame for ``Chronos3Pipeline.predict_df``.
 
     Filters strictly to ``date <= origin_date``, drops forbidden future/oracle columns,
-    and asserts zero timestamps exceed ``origin_date``.
+    optionally reindexes each well onto regular frequency ``freq`` using past-only ``.ffill()``
+    (zero ``.bfill()``), excludes wells ending before ``origin_date`` (when
+    ``require_exact_origin=True``) or shorter than ``min_context_steps``, and asserts zero
+    timestamps exceed ``origin_date``.
     """
     if max_context_steps <= 0:
         raise ValueError(f"max_context_steps must be positive, got {max_context_steps}.")
+    if min_context_steps < 1:
+        raise ValueError(f"min_context_steps must be >= 1, got {min_context_steps}.")
     origin_ts = pd.Timestamp(origin_date)
 
     df = panel_df.copy()
@@ -76,7 +92,7 @@ def build_causal_chronos_context(
         raise KeyError(
             f"panel_df must contain ({well_col!r}, {date_col!r}, {target_col!r})."
         )
-    df[date_col] = pd.to_datetime(df[date_col])
+    df[date_col] = _as_dt64_ns(df[date_col])
     ctx = df.loc[df[date_col] <= origin_ts].copy()
     if ctx.empty:
         raise ValueError(f"No rows found with {date_col} <= {origin_ts.date()}.")
@@ -88,21 +104,159 @@ def build_causal_chronos_context(
         )
 
     keep_cols: List[str] = [well_col, date_col, target_col]
+    cov_cols: List[str] = []
     for c in past_covariate_cols:
         lc = str(c).lower()
         if any(hint in lc for hint in _FORBIDDEN_FUTURE_HINTS):
             continue
         if c in ctx.columns and c not in keep_cols:
             keep_cols.append(c)
+            cov_cols.append(c)
 
-    ctx = ctx[keep_cols].sort_values([well_col, date_col]).reset_index(drop=True)
-    # Trim each well to the most recent max_context_steps observations.
-    ctx = (
-        ctx.groupby(well_col, group_keys=False)
-        .tail(int(max_context_steps))
-        .reset_index(drop=True)
+    ctx = ctx[keep_cols].sort_values([well_col, date_col]).drop_duplicates(
+        subset=[well_col, date_col], keep="last"
     )
-    return ctx
+
+    per_well_parts: List[pd.DataFrame] = []
+    for well_id, grp in ctx.groupby(well_col, sort=True):
+        gw = grp.sort_values(date_col).copy()
+        well_max_d = pd.Timestamp(gw[date_col].max())
+        if require_exact_origin and well_max_d < origin_ts:
+            # Prevents duplicate/shifted forecasts on early-terminating wells (e.g. Volve 15/9-F-1 C).
+            continue
+        if freq is not None:
+            well_min_d = pd.Timestamp(gw[date_col].min())
+            reg_idx = pd.date_range(well_min_d, origin_ts, freq=freq).astype("datetime64[ns]")
+            gw = gw.set_index(date_col).reindex(reg_idx)
+            gw.index.name = date_col
+            gw[well_col] = well_id
+            # Strictly past-only forward fill (zero bfill).
+            gw[target_col] = pd.to_numeric(gw[target_col], errors="coerce").ffill()
+            for cc in cov_cols:
+                gw[cc] = pd.to_numeric(gw[cc], errors="coerce").ffill().fillna(0.0)
+            gw = gw.dropna(subset=[target_col]).reset_index()
+            gw[date_col] = _as_dt64_ns(gw[date_col])
+            gw = gw[keep_cols]
+        gw = gw.tail(int(max_context_steps)).reset_index(drop=True)
+        if len(gw) < int(min_context_steps):
+            continue
+        if freq is not None:
+            inferred = pd.infer_freq(pd.DatetimeIndex(gw[date_col]))
+            if inferred is None:
+                raise ValueError(
+                    f"Regular frequency {freq!r} could not be inferred for well {well_id!r} "
+                    f"at origin {origin_ts.date()}."
+                )
+        per_well_parts.append(gw)
+
+    if not per_well_parts:
+        empty = pd.DataFrame(columns=keep_cols)
+        empty[date_col] = _as_dt64_ns(empty[date_col])
+        return empty
+    out = pd.concat(per_well_parts, ignore_index=True).sort_values([well_col, date_col]).reset_index(drop=True)
+    out[date_col] = _as_dt64_ns(out[date_col])
+    if bool((out[date_col] > origin_ts).any()):
+        raise AssertionError(
+            f"Causality violation after reindexing: max date > origin_date ({origin_ts})."
+        )
+    return out
+
+
+def prepare_volve_chronos_panels(
+    raw_df: pd.DataFrame,
+    cutoff_date: str = "2015-06-01",
+    excluded_producers: Sequence[str] = ("15/9-F-5",),
+    min_on_stream_hrs: float = 6.0,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Build regular daily causal context panel and unfiltered active blind scoring panel for Volve.
+
+    Reuses ``volve.data.prepare_producer_daily`` and ``volve.data.build_field_water_injection``
+    so ``15/9-F-5`` is excluded from modeled producers while preserved in ``field_wi_30d``.
+    Applies strictly causal past-only ``.ffill()`` (zero ``.bfill()``) on shut-in/gap days while
+    retaining ``is_active`` and ``on_stream_hrs`` indicators.
+    """
+    from volve.data import build_field_water_injection, prepare_producer_daily
+
+    cutoff_ts = pd.Timestamp(cutoff_date)
+    prod = prepare_producer_daily(
+        raw_df,
+        excluded_producers=tuple(excluded_producers),
+        min_on_stream_hrs=float(min_on_stream_hrs),
+    ).copy()
+    prod["DATEPRD"] = _as_dt64_ns(prod["DATEPRD"])
+    field_wi = build_field_water_injection(raw_df).copy()
+    field_wi.index = _as_dt64_ns(field_wi.index)
+
+    # Strictly unfiltered active-day blind panel for apples-to-apples scoring parity.
+    blind_mask = (
+        (prod["DATEPRD"] >= cutoff_ts)
+        & (prod["is_active"] == 1.0)
+        & np.isfinite(prod["oil_24h"])
+        & (prod["oil_24h"] > 0.0)
+        & np.isfinite(prod["water_cut"])
+    )
+    active_blind_df = pd.DataFrame(
+        {
+            "well": prod.loc[blind_mask, "NPD_WELL_BORE_NAME"].astype(str).to_numpy(),
+            "date": prod.loc[blind_mask, "DATEPRD"].to_numpy(),
+            "oil_rate_sm3d": prod.loc[blind_mask, "oil_24h"].to_numpy(dtype=np.float64),
+            "wc_frac": np.clip(prod.loc[blind_mask, "water_cut"].to_numpy(dtype=np.float64), 0.0, 1.0),
+        }
+    )
+    active_blind_df["date"] = _as_dt64_ns(active_blind_df["date"])
+    active_blind_df = active_blind_df.sort_values(["well", "date"]).reset_index(drop=True)
+
+    ctx_parts: List[pd.DataFrame] = []
+    for well_name in sorted(prod["NPD_WELL_BORE_NAME"].astype(str).unique()):
+        gw = prod.loc[prod["NPD_WELL_BORE_NAME"].astype(str) == well_name].sort_values("DATEPRD").copy()
+        valid_act = gw.loc[
+            (gw["is_active"] == 1.0)
+            & np.isfinite(gw["oil_24h"])
+            & (gw["oil_24h"] > 0.0)
+            & np.isfinite(gw["water_cut"])
+        ]
+        if valid_act.empty:
+            continue
+        first_act = pd.Timestamp(valid_act["DATEPRD"].min())
+        last_d = pd.Timestamp(gw["DATEPRD"].max())
+        reg_idx = pd.date_range(first_act, last_d, freq="D").astype("datetime64[ns]")
+
+        g_idx = gw.drop_duplicates("DATEPRD", keep="last").set_index("DATEPRD").reindex(reg_idx)
+        on_hrs = pd.to_numeric(g_idx["ON_STREAM_HRS"], errors="coerce").fillna(0.0).clip(0.0, 24.0)
+        is_act = pd.to_numeric(g_idx["is_active"], errors="coerce").fillna(0.0).clip(0.0, 1.0)
+        oil_s = pd.to_numeric(g_idx["oil_24h"], errors="coerce").where(is_act == 1.0).ffill().clip(lower=0.0)
+        wat_s = pd.to_numeric(g_idx["wat_24h"], errors="coerce").where(is_act == 1.0).ffill().clip(lower=0.0)
+        wc_s = pd.to_numeric(g_idx["water_cut"], errors="coerce").where(is_act == 1.0).ffill().clip(0.0, 1.0)
+        liq_s = (oil_s + wat_s).clip(lower=0.0)
+        wi_s = field_wi["field_wi_30d"].reindex(reg_idx).ffill().fillna(0.0).clip(lower=0.0)
+
+        part = pd.DataFrame(
+            {
+                "well": str(well_name),
+                "date": reg_idx,
+                "oil_rate_sm3d": oil_s.to_numpy(dtype=np.float64),
+                "wc_frac": wc_s.to_numpy(dtype=np.float64),
+                "liq_rate_sm3d": liq_s.to_numpy(dtype=np.float64),
+                "on_stream_hrs": on_hrs.to_numpy(dtype=np.float64),
+                "is_active": is_act.to_numpy(dtype=np.float64),
+                "field_wi_30d": wi_s.to_numpy(dtype=np.float64),
+            }
+        )
+        part["date"] = _as_dt64_ns(part["date"])
+        if len(part) >= 3:
+            assert pd.infer_freq(pd.DatetimeIndex(part["date"])) == "D"
+        assert not part[["oil_rate_sm3d", "wc_frac", "liq_rate_sm3d", "on_stream_hrs", "is_active", "field_wi_30d"]].isna().any().any()
+        ctx_parts.append(part)
+
+    if ctx_parts:
+        context_panel_df = pd.concat(ctx_parts, ignore_index=True).sort_values(["well", "date"]).reset_index(drop=True)
+        context_panel_df["date"] = _as_dt64_ns(context_panel_df["date"])
+    else:
+        context_panel_df = pd.DataFrame(
+            columns=["well", "date", "oil_rate_sm3d", "wc_frac", "liq_rate_sm3d", "on_stream_hrs", "is_active", "field_wi_30d"]
+        )
+        context_panel_df["date"] = _as_dt64_ns(context_panel_df["date"])
+    return context_panel_df, active_blind_df
 
 
 def _extract_quantile_column(pred_df: pd.DataFrame, q: float, fallback_col: str = "predictions") -> np.ndarray:
@@ -133,6 +287,8 @@ def predict_chronos3_rolling(
     quantiles: Sequence[float] = (0.1, 0.5, 0.9),
     max_context_steps: int = 512,
     keep_final_step_only: bool = True,
+    freq: Optional[str] = None,
+    min_context_steps: int = 3,
 ) -> pd.DataFrame:
     """Run strictly zero-future-leakage rolling forecasts with ``Chronos3Pipeline.predict_df``.
 
@@ -143,6 +299,11 @@ def predict_chronos3_rolling(
     ``keep_final_step_only=True`` (default), retains strictly the exact
     ``horizon_steps``-ahead forecast so overlapping rolling origins never mix
     intermediate horizons on the same ``(well, date)``.
+
+    When ``freq`` is provided (e.g. ``"10D"`` for Egg or ``"D"`` for Volve), builds
+    regular causal past-only contexts, skips early-terminating wells whose latest
+    timestamp is ``< origin_date``, and asserts emitted final-step timestamps match
+    ``origin_date + horizon_steps * freq``.
     """
     if horizon_steps <= 0:
         raise ValueError(f"horizon_steps must be positive, got {horizon_steps}.")
@@ -150,6 +311,11 @@ def predict_chronos3_rolling(
     if len(q_list) != 3:
         raise ValueError(f"Expected 3 quantile levels (e.g. (0.1, 0.5, 0.9)), got {q_list}.")
 
+    step_offset = (
+        pd.tseries.frequencies.to_offset(freq)
+        if freq is not None
+        else None
+    )
     pipe = pipeline if pipeline is not None else load_chronos3_pipeline(model_id=model_id, device=device)
     q_lo, q_mid, q_hi = q_list[0], q_list[1], q_list[2]
     all_rows: List[pd.DataFrame] = []
@@ -164,6 +330,9 @@ def predict_chronos3_rolling(
             target_col=oil_col,
             past_covariate_cols=past_covariate_cols,
             max_context_steps=max_context_steps,
+            freq=freq,
+            min_context_steps=min_context_steps,
+            require_exact_origin=True,
         )
         ctx_wc = build_causal_chronos_context(
             panel_df,
@@ -173,7 +342,12 @@ def predict_chronos3_rolling(
             target_col=wc_col,
             past_covariate_cols=past_covariate_cols,
             max_context_steps=max_context_steps,
+            freq=freq,
+            min_context_steps=min_context_steps,
+            require_exact_origin=True,
         )
+        if ctx_oil.empty or ctx_wc.empty:
+            continue
 
         # Strictly NO future_df passed to Chronos3Pipeline.predict_df.
         raw_oil = pipe.predict_df(
@@ -205,7 +379,7 @@ def predict_chronos3_rolling(
             {
                 "origin_date": orig_ts,
                 "well": raw_oil[well_col].to_numpy(),
-                "date": pd.to_datetime(raw_oil[date_col]).to_numpy(),
+                "date": _as_dt64_ns(raw_oil[date_col]).to_numpy(),
                 "oil_P90": o90,
                 "oil_P50": o50,
                 "oil_P10": o10,
@@ -214,21 +388,38 @@ def predict_chronos3_rolling(
         wc_part = pd.DataFrame(
             {
                 "well": raw_wc[well_col].to_numpy(),
-                "date": pd.to_datetime(raw_wc[date_col]).to_numpy(),
+                "date": _as_dt64_ns(raw_wc[date_col]).to_numpy(),
                 "wc_P90": w90,
                 "wc_P50": w50,
                 "wc_P10": w10,
             }
         )
+        oil_part["date"] = _as_dt64_ns(oil_part["date"])
+        wc_part["date"] = _as_dt64_ns(wc_part["date"])
         merged = oil_part.merge(wc_part, on=["well", "date"], how="inner")
+        if len(merged) != len(oil_part):
+            raise ValueError(
+                f"Oil/WC timestamp alignment mismatch at origin {orig_ts.date()}: "
+                f"oil rows={len(oil_part)}, merged rows={len(merged)}."
+            )
         merged = merged.sort_values(["well", "date"]).reset_index(drop=True)
         merged["horizon_step"] = merged.groupby("well").cumcount() + 1
+        if step_offset is not None:
+            final_check = merged.loc[merged["horizon_step"] == int(horizon_steps)]
+            expected_ts = orig_ts + int(horizon_steps) * step_offset
+            bad_delta = (final_check["date"] - expected_ts).dt.total_seconds().abs() > 1.0
+            if bool(bad_delta.any()):
+                got_dates = sorted(str(d.date()) for d in final_check.loc[bad_delta, "date"].unique()[:5])
+                raise ValueError(
+                    f"Chronos output timestamp mismatch for freq={freq!r} at origin {orig_ts.date()} "
+                    f"(H={horizon_steps} steps): expected {expected_ts.date()}, got {got_dates}."
+                )
         if keep_final_step_only:
             merged = merged.loc[merged["horizon_step"] == int(horizon_steps)].reset_index(drop=True)
         all_rows.append(merged)
 
     if not all_rows:
-        return pd.DataFrame(
+        empty = pd.DataFrame(
             columns=[
                 "origin_date",
                 "well",
@@ -242,7 +433,12 @@ def predict_chronos3_rolling(
                 "wc_P10",
             ]
         )
+        empty["date"] = _as_dt64_ns(empty["date"])
+        empty["origin_date"] = _as_dt64_ns(empty["origin_date"])
+        return empty
     out = pd.concat(all_rows, ignore_index=True).sort_values(["origin_date", "well", "date"]).reset_index(drop=True)
+    out["date"] = _as_dt64_ns(out["date"])
+    out["origin_date"] = _as_dt64_ns(out["origin_date"])
     if keep_final_step_only:
         dups = int(out.duplicated(subset=["well", "date"]).sum())
         if dups > 0:
@@ -259,6 +455,7 @@ def score_foundation_challenger(
     horizon_days: int = 30,
     oil_col: str = "oil_rate_sm3d",
     wc_col: str = "wc_frac",
+    strict_coverage: bool = False,
 ) -> Dict[str, Any]:
     """Score a foundation challenger rolling forecast against observed producer rates and water cut.
 
@@ -267,11 +464,32 @@ def score_foundation_challenger(
     """
     p = pred_df.copy()
     o = obs_df.copy()
-    p["date"] = pd.to_datetime(p["date"])
-    o["date"] = pd.to_datetime(o["date"])
-    merged = o[["well", "date", oil_col, wc_col]].merge(p, on=["well", "date"], how="inner")
+    p["date"] = _as_dt64_ns(p["date"])
+    o["date"] = _as_dt64_ns(o["date"])
+    if p.duplicated(subset=["well", "date"]).any():
+        n_dup = int(p.duplicated(subset=["well", "date"]).sum())
+        raise ValueError(f"{model_name!r} predictions contain {n_dup} duplicate (well, date) rows.")
+
+    o_valid = o[["well", "date", oil_col, wc_col]].copy()
+    o_valid[oil_col] = pd.to_numeric(o_valid[oil_col], errors="coerce")
+    o_valid[wc_col] = pd.to_numeric(o_valid[wc_col], errors="coerce")
+    obs_finite = np.isfinite(o_valid[oil_col].to_numpy(dtype=np.float64)) & np.isfinite(
+        o_valid[wc_col].to_numpy(dtype=np.float64)
+    )
+    o_valid = o_valid.loc[obs_finite].copy()
+
+    merged = o_valid.merge(p, on=["well", "date"], how="inner")
     if merged.empty:
         raise ValueError(f"Zero overlapping rows between {model_name!r} predictions and observations.")
+    if strict_coverage and len(merged) != len(p):
+        raise ValueError(
+            f"Strict coverage violation for {model_name!r}: matched {len(merged)} of {len(p)} predicted rows."
+        )
+
+    for col in ("oil_P90", "oil_P50", "oil_P10", "wc_P90", "wc_P50", "wc_P10"):
+        vals = pd.to_numeric(merged[col], errors="coerce").to_numpy(dtype=np.float64)
+        if not np.isfinite(vals).all():
+            raise ValueError(f"{model_name!r} contains non-finite values in column {col!r}.")
 
     y_o = merged[oil_col].to_numpy(dtype=np.float64)
     p_o = merged["oil_P50"].to_numpy(dtype=np.float64)

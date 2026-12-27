@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import builtins
+import json
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,6 +16,7 @@ from volve.foundation import (
     build_causal_chronos_context,
     load_chronos3_pipeline,
     predict_chronos3_rolling,
+    prepare_volve_chronos_panels,
     score_foundation_challenger,
 )
 
@@ -191,3 +194,175 @@ def test_predict_chronos3_rolling_multi_origin_keep_final_step_only():
     )
     assert len(pred_all) == len(origins) * 2 * 3
     assert set(pred_all["horizon_step"]) == {1, 2, 3}
+
+
+def test_predict_chronos3_freq_10d_and_shifted_timestamp_guard():
+    panel = _sample_panel()
+    origin = pd.Timestamp("2020-02-10")
+    mock = _MockChronos3Pipeline(invert_wc=False)
+    pred = predict_chronos3_rolling(
+        panel,
+        origins=[origin],
+        horizon_steps=3,
+        pipeline=mock,
+        freq="10D",
+        keep_final_step_only=True,
+    )
+    assert (pd.to_datetime(pred["date"]) == pd.Timestamp("2020-03-11")).all()
+
+    class _ShiftedMock(_MockChronos3Pipeline):
+        def predict_df(self, df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs):
+            out = super().predict_df(df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs)
+            out[timestamp_column] = pd.to_datetime(out[timestamp_column]) + pd.Timedelta(days=1)
+            return out
+
+    with pytest.raises(ValueError, match="timestamp mismatch"):
+        predict_chronos3_rolling(
+            panel,
+            origins=[origin],
+            horizon_steps=3,
+            pipeline=_ShiftedMock(),
+            freq="10D",
+            keep_final_step_only=True,
+        )
+
+
+def test_predict_chronos3_skips_early_terminating_well():
+    # Mirrors Volve 15/9-F-1 C ending earlier than other producers.
+    dates_long = pd.date_range("2020-01-01", periods=10, freq="D")
+    dates_short = pd.date_range("2020-01-01", periods=5, freq="D")
+    rows = []
+    for d in dates_long:
+        rows.append({"well": "F-11", "date": d, "oil_rate_sm3d": 100.0, "wc_frac": 0.2})
+    for d in dates_short:
+        rows.append({"well": "F-1C", "date": d, "oil_rate_sm3d": 50.0, "wc_frac": 0.3})
+    panel = pd.DataFrame(rows)
+
+    class _DailyMock(_MockChronos3Pipeline):
+        def predict_df(self, df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs):
+            rows_m = []
+            for well_id, grp in df.groupby(id_column):
+                last_ts = pd.to_datetime(grp[timestamp_column]).max()
+                last_val = float(grp[target].iloc[-1])
+                for step in range(1, prediction_length + 1):
+                    rows_m.append(
+                        {
+                            id_column: well_id,
+                            timestamp_column: last_ts + pd.Timedelta(days=step),
+                            "predictions": last_val,
+                            str(quantile_levels[0]): last_val * 0.9,
+                            str(quantile_levels[1]): last_val,
+                            str(quantile_levels[2]): last_val * 1.1,
+                        }
+                    )
+            return pd.DataFrame(rows_m)
+
+    origins = [pd.Timestamp("2020-01-06"), pd.Timestamp("2020-01-07"), pd.Timestamp("2020-01-08")]
+    pred = predict_chronos3_rolling(
+        panel, origins=origins, horizon_steps=2, pipeline=_DailyMock(), freq="D", keep_final_step_only=True
+    )
+    assert set(pred["well"].unique()) == {"F-11"}
+    assert len(pred) == 3
+    assert pred.duplicated(subset=["well", "date"]).sum() == 0
+
+
+def test_prepare_volve_chronos_panels_past_only_and_f5_rule():
+    dates = pd.date_range("2015-05-20", periods=25, freq="D")
+    rows = []
+    for i, d in enumerate(dates):
+        # Producer with a shut-in gap on May 25 and June 03.
+        if d not in (pd.Timestamp("2015-05-25"), pd.Timestamp("2015-06-03")):
+            on_hrs = 0.0 if d == pd.Timestamp("2015-05-26") else 24.0
+            oil = 0.0 if on_hrs == 0.0 else 100.0 + i
+            wat = 0.0 if on_hrs == 0.0 else 20.0 + 0.5 * i
+            rows.append(
+                {
+                    "DATEPRD": d,
+                    "NPD_WELL_BORE_NAME": "15/9-F-11",
+                    "FLOW_KIND": "production",
+                    "ON_STREAM_HRS": on_hrs,
+                    "BORE_OIL_VOL": oil,
+                    "BORE_WAT_VOL": wat,
+                    "BORE_WI_VOL": 0.0,
+                    "AVG_DOWNHOLE_PRESSURE": 200.0,
+                }
+            )
+        # 15/9-F-5 injector (must stay in field WI, excluded from producers)
+        rows.append(
+            {
+                "DATEPRD": d,
+                "NPD_WELL_BORE_NAME": "15/9-F-5",
+                "FLOW_KIND": "injection",
+                "ON_STREAM_HRS": 24.0,
+                "BORE_OIL_VOL": 0.0,
+                "BORE_WAT_VOL": 0.0,
+                "BORE_WI_VOL": 500.0,
+                "AVG_DOWNHOLE_PRESSURE": np.nan,
+            }
+        )
+    raw = pd.DataFrame(rows)
+    ctx, blind = prepare_volve_chronos_panels(raw, cutoff_date="2015-06-01")
+    assert set(ctx["well"].unique()) == {"15/9-F-11"}
+    assert "15/9-F-5" not in set(ctx["well"].unique())
+    assert (ctx["field_wi_30d"] > 0.0).all()
+    assert pd.infer_freq(pd.DatetimeIndex(ctx["date"])) == "D"
+    # Shut-in gap on 2015-05-25 inherits strictly from 2015-05-24 (104.0), never 2015-05-27 (107.0).
+    gap_row = ctx.loc[ctx["date"] == pd.Timestamp("2015-05-25")].iloc[0]
+    assert np.isclose(gap_row["oil_rate_sm3d"], 104.0)
+    assert gap_row["is_active"] == 0.0
+    assert (pd.to_datetime(blind["date"]) >= pd.Timestamp("2015-06-01")).all()
+    assert pd.Timestamp("2015-06-03") not in set(pd.to_datetime(blind["date"]))
+
+
+def test_score_foundation_strict_coverage_and_datetime_us_compat():
+    panel = _sample_panel()
+    panel_us = panel.copy()
+    panel_us["date"] = pd.to_datetime(panel_us["date"]).astype("datetime64[us]")
+    pred = predict_chronos3_rolling(
+        panel_us,
+        origins=[pd.Timestamp("2020-01-31"), pd.Timestamp("2020-02-10")],
+        horizon_steps=3,
+        pipeline=_MockChronos3Pipeline(),
+        freq="10D",
+    )
+    score = score_foundation_challenger(pred, panel_us, strict_coverage=True)
+    assert score["n_rows"] == len(pred)
+
+    # Dropping one of the two target dates triggers strict_coverage error.
+    panel_short = panel_us.loc[panel_us["date"] != pd.Timestamp("2020-03-11")].copy()
+    with pytest.raises(ValueError, match="Strict coverage violation"):
+        score_foundation_challenger(pred, panel_short, strict_coverage=True)
+
+
+def test_v090_notebooks_valid_json_and_static_hygiene():
+    repo_root = Path(__file__).resolve().parents[1]
+    nb_opm = repo_root / "notebooks" / "egg_opm_benchmark_v090.ipynb"
+    nb_ml = repo_root / "notebooks" / "egg_ml_and_foundation_v090.ipynb"
+
+    opm_text = nb_opm.read_text(encoding="utf-8")
+    ml_text = nb_ml.read_text(encoding="utf-8")
+    opm_json = json.loads(opm_text)
+    ml_json = json.loads(ml_text)
+    assert opm_json["nbformat"] == 4 and ml_json["nbformat"] == 4
+
+    assert "mpirun" not in opm_text
+    for required in (
+        "align_summary_to_schedule_days",
+        "MDARCY.INC",
+        "ThreadPoolExecutor",
+        "opm_quarterly_open_loop_posterior.csv",
+        "opm_rolling_90d_exact_posterior.csv",
+    ):
+        assert required in opm_text, f"Missing {required!r} in egg_opm_benchmark_v090.ipynb"
+
+    for forbidden in ("BLIND_CUTOFF_DATE", "load_volve_data"):
+        assert forbidden not in ml_text, f"Forbidden stale symbol {forbidden!r} in egg_ml_and_foundation_v090.ipynb"
+    for required in (
+        "SplitConfig",
+        "load_raw_volve",
+        "prepare_volve_chronos_panels",
+        "VOLVE_ORIGIN_STRIDE",
+        "egg_mode2_h90_exact_parity.csv",
+        "strict_coverage=True",
+    ):
+        assert required in ml_text, f"Missing {required!r} in egg_ml_and_foundation_v090.ipynb"
