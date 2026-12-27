@@ -1054,7 +1054,10 @@ def test_cli_physics_step_loads_selected_config_and_honors_cli_overrides(tmp_pat
     assert cfg_real.calibration.max_hist == int(sel_real["max_hist"])
     assert cfg_real.calibration.asymmetric is bool(sel_real["asymmetric"])
     assert cfg_real.calibration.causal_val_warmup is bool(sel_real["causal_val_warmup"])
-    assert cfg_real.model.h90_wc_target_mode == sel_real["h90_wc_target_mode"] == "koval_residual"
+    assert cfg_real.model.h90_wc_target_mode == sel_real["h90_wc_target_mode"] == "koval_residual_bounded"
+    assert cfg_real.model.h90_wc_residual_bound == pytest.approx(0.15)
+    assert cfg_real.model.h90_wc_blend_weights == (0.25, 0.25, 0.5)
+    assert cfg_real.calibration.calendar_mc_method == sel_real["calendar_mc_method"] == "moving_block_uptime"
 
     # 2. Verify cli.main(['--steps', 'physics']) pre-loads selected_config.json and lets CLI flags override
     raw, _ = _make_synthetic_crmp_fixture(seed=83)

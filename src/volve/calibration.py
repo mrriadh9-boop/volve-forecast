@@ -82,7 +82,7 @@ def apply_causal_cqr_aci(
     horizon_days: int = 30,
     alpha: float = 0.20,
     min_hist: int = 15,
-    max_hist: int = 60,
+    max_hist: int = 90,
     use_aci: bool = True,
     aci_gamma: float = 0.01,
     warmup_df: Optional[pd.DataFrame] = None,

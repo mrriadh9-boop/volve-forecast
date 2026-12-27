@@ -8,7 +8,7 @@
   "blend_gbr_weight": 0.25,
   "aci_gamma": 0.01,
   "min_hist": 15,
-  "max_hist": 60,
+  "max_hist": 90,
   "causal_val_warmup": true,
   "cv_selection_note": "Selected strictly on expanding pre-cutoff CV (< 2015-06-01).",
   "asymmetric": false,
@@ -25,30 +25,36 @@
   "wc_monotonic_quantiles": false,
   "wc_physics_reg_weight": 0.0,
   "wc_physics_drop_tol": 0.05,
-  "cv_promotion_note": "Retained joint_v1_baseline (no ablation candidate cleared promotion gate without Winkler degradation). Winner=joint_v1_baseline (fs=v1_baseline, dec=False, wctm=anchor_delta, oil=none/mono=False, wc=none/mono=False, wreg=0.0): Oil=18.67% (vs 18.67%), WC=3.72 pts (vs 3.72), OilWk=1.576 (vs 1.576), WCWk=0.248 (vs 0.248).",
+  "cv_promotion_note": "Retained joint_v1_baseline (no ablation candidate cleared promotion gate without Winkler degradation). Winner=joint_v1_baseline (fs=v1_baseline, dec=False, wctm=anchor_delta, oil=none/mono=False, wc=none/mono=False, wreg=0.0): Oil=18.29% (vs 18.29%), WC=3.71 pts (vs 3.71), OilWk=1.551 (vs 1.551), WCWk=0.250 (vs 0.250).",
   "top_physics_h90_candidate": "asym_decoupled_v3_crm_koval_resid",
   "h90_promoted": true,
   "h90_config": {
-    "config_label": "joint_v3_crm_koval_resid",
+    "config_label": "decoupled_v3_bounded_gbr50",
     "feature_set": "v3_crm_physics",
-    "decoupled_targets": false,
-    "oil_pruning_preset": "none",
+    "decoupled_targets": true,
+    "oil_pruning_preset": "cv_derived",
     "wc_pruning_preset": "none",
-    "oil_monotonic_quantiles": false,
-    "wc_monotonic_quantiles": false,
+    "oil_monotonic_quantiles": true,
+    "wc_monotonic_quantiles": true,
     "wc_physics_reg_weight": 0.0,
-    "wc_target_mode": "koval_residual",
+    "wc_target_mode": "koval_residual_bounded",
+    "wc_residual_bound": 0.15,
+    "wc_blend_weights": [
+      0.25,
+      0.25,
+      0.5
+    ],
     "source": "cv_ablation_h90.csv"
   },
-  "h90_config_label": "joint_v3_crm_koval_resid",
+  "h90_config_label": "decoupled_v3_bounded_gbr50",
   "h90_feature_set": "v3_crm_physics",
-  "h90_decoupled_targets": false,
-  "h90_oil_pruning_preset": "none",
+  "h90_decoupled_targets": true,
+  "h90_oil_pruning_preset": "cv_derived",
   "h90_wc_pruning_preset": "none",
-  "h90_oil_monotonic_quantiles": false,
-  "h90_wc_monotonic_quantiles": false,
+  "h90_oil_monotonic_quantiles": true,
+  "h90_wc_monotonic_quantiles": true,
   "h90_wc_physics_reg_weight": 0.0,
-  "h90_promotion_note": "Promoted joint_v3_crm_koval_resid for H=90 strictly on pre-cutoff cv_ablation_h90.csv (beat joint_v1_baseline_h90 on all 4 metrics): Oil 33.19% vs 36.62%, WC 7.88 vs 10.89 pts, OilWk 2.859 vs 2.940, WCWk 0.626 vs 0.831.",
+  "h90_promotion_note": "Promoted decoupled_v3_bounded_gbr50 for H=90 strictly on pre-cutoff cv_ablation_h90.csv (beat joint_v1_baseline_h90 on all 4 metrics and cleared bounded WC gate vs incumbent joint_v3_crm_koval_resid_h90): Oil 32.64% vs 37.28%, WC 7.78 vs 11.25 pts, OilWk 2.800 vs 2.998, WCWk 0.632 vs 0.854.",
   "wc_target_mode": "anchor_delta",
   "crmp_refine_tau": true,
   "koval_throughput_mode": "allocated_injection",
@@ -58,57 +64,37 @@
     "test_cutoff": "2015-06-01",
     "oil": {
       "drop_groups": [
-        "Field Water Injection",
-        "Reservoir Maturity",
-        "Water Cut Dynamics"
+        "Field Water Injection"
       ],
       "drop_seq": [
-        "field_wi_30d",
-        "log_age_days",
-        "wc_ff",
-        "wc_rel"
+        "field_wi_30d"
       ],
-      "drop_static": [
-        "anchor_wc"
-      ],
+      "drop_static": [],
       "drop_tab": [
-        "age_days",
-        "anchor_wc",
-        "cum_oil_mm3",
         "cum_wi_mm3",
         "field_wi_30d"
       ]
     },
     "wc": {
       "drop_groups": [
-        "Cyclic Shut-In/Restart",
-        "Downhole Pressure (PDG)",
         "Field Water Injection"
       ],
       "drop_seq": [
-        "field_wi_30d",
-        "log_dsr",
-        "log_psl",
-        "pdg_ff",
-        "pdg_miss",
-        "shut_in_30d"
+        "field_wi_30d"
       ],
-      "drop_static": [
-        "gap_norm",
-        "log_dsr",
-        "log_psl",
-        "shut_in_30d"
-      ],
+      "drop_static": [],
       "drop_tab": [
         "cum_wi_mm3",
-        "days_since_restart",
-        "field_wi_30d",
-        "gap_days",
-        "pdg",
-        "prev_shutin_len",
-        "shut_in_30d"
+        "field_wi_30d"
       ]
     }
   },
-  "h90_wc_target_mode": "koval_residual"
+  "h90_wc_target_mode": "koval_residual_bounded",
+  "calendar_mc_method": "moving_block_uptime",
+  "h90_wc_residual_bound": 0.15,
+  "h90_wc_blend_weights": [
+    0.25,
+    0.25,
+    0.5
+  ]
 }

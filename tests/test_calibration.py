@@ -90,7 +90,7 @@ def test_cqr_defaults_match_calibration_config():
             f"Default mismatch for {name}: fn={sig.parameters[name].default!r} vs cfg={getattr(cfg, name)!r}"
         )
     assert cfg.min_hist == 15
-    assert cfg.max_hist == 60
+    assert cfg.max_hist == 90
     assert cfg.aci_gamma == 0.01
     assert cfg.asymmetric is False
     assert cfg.causal_val_warmup is True

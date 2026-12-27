@@ -101,6 +101,40 @@ def test_readme_volve_headline_metrics_match_csvs() -> None:
     results_missing = [tok for tok in results_expected if tok not in results_doc]
     assert not results_missing, f"Volve RESULTS.md bootstrap CI drifted from CSVs: {results_missing}"
 
+    # v0.8.0 coupled calendar-day MC, 90d paired horizon CIs, and 5-origin backtest drift guards
+    cal_mc = pd.read_csv(REPO_ROOT / "outputs/tables/calendar_portfolio_mc.csv").set_index("Well")
+    cal_mc_tot = cal_mc.loc["FIELD TOTAL (5 wells)"]
+    cal_mc_band = f"{cal_mc_tot['MC P90 (kSm3)']:.1f}–{cal_mc_tot['MC P10 (kSm3)']:.1f} kSm³"
+    assert cal_mc_band in readme, f"README missing calendar MC P90-P10 band: {cal_mc_band}"
+    assert f"{cal_mc_tot['MC P90 (kSm3)']:.1f} – {cal_mc_tot['MC P10 (kSm3)']:.1f}" in results_doc
+
+    hboot = pd.read_csv(REPO_ROOT / "outputs/tables/horizon_bootstrap_cis.csv")
+    hb90_oil = hboot[
+        (hboot["Horizon (days)"] == 90)
+        & (hboot["Scope"] == "All 5 wells")
+        & (hboot["Metric"].str.startswith("Oil"))
+    ].iloc[0]
+    hb90_wc = hboot[
+        (hboot["Horizon (days)"] == 90)
+        & (hboot["Scope"] == "All 5 wells")
+        & (hboot["Metric"].str.startswith("WC"))
+    ].iloc[0]
+    for doc_name, doc_txt in (("README.md", readme), ("docs/RESULTS.md", results_doc)):
+        for tok in (
+            f"{hb90_oil['CI_95_Low']:+.2f}",
+            f"{hb90_oil['CI_95_High']:+.2f}",
+            f"{hb90_wc['CI_95_Low']:+.2f}",
+            f"{hb90_wc['CI_95_High']:+.2f}",
+        ):
+            assert tok in doc_txt, f"{doc_name} missing 90d paired bootstrap CI token: {tok}"
+
+    mo = pd.read_csv(REPO_ROOT / "outputs/tables/multi_origin_backtest.csv")
+    oil_wins = int((mo["oil_margin_pct"] > 0.0).sum())
+    wc_wins = int((mo["wc_margin_pts"] > 0.0).sum())
+    n_orig = len(mo)
+    assert f"{oil_wins}/{n_orig}" in readme and f"{wc_wins}/{n_orig}" in readme
+    assert f"{oil_wins}/{n_orig}" in results_doc and f"{wc_wins}/{n_orig}" in results_doc
+
 
 def test_readme_norne_headline_metrics_match_csvs() -> None:
     readme = _load_readme()

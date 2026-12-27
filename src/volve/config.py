@@ -135,7 +135,7 @@ class ModelConfig:
 class CalibrationConfig:
     alpha: float = 0.20
     min_hist: int = 15
-    max_hist: int = 60
+    max_hist: int = 90
     use_aci: bool = True
     aci_gamma: float = 0.01
     causal_val_warmup: bool = True

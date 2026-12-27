@@ -1,0 +1,5 @@
+Uptime Method,Rate Method,Window (days),N Windows,MC Cov 80 (%),MC Mean Width (kSm3),MC Winkler (kSm3),Mean P50 Drift (%),Target Cov (%)
+markov_turnaround,gaussian_ar1_bias,30,30,50.0,38.90574909896527,117.26902472179111,-3.1585761388328835,80.0
+markov_turnaround,gaussian_ar1_bias,90,22,59.09090909090909,91.44119541592737,132.55759078713797,-0.05576476965174324,80.0
+moving_block_uptime,gaussian_ar1_bias,30,30,50.0,40.79272491450408,114.79280603961622,-2.8682514525109384,80.0
+moving_block_uptime,gaussian_ar1_bias,90,22,72.72727272727273,98.36659991709038,120.5704519954167,0.4401482959819775,80.0

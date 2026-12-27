@@ -1,7 +1,7 @@
 # `volve-forecast` Project Contract
 
 ## Module Boundaries
-- `src/volve/`: Core library package (version `0.7.0`, installed editable).
+- `src/volve/`: Core library package (version `0.8.0`, installed editable).
   - `config.py`, `data.py`, `features.py`, `models.py`, `physics.py`, `uptime.py`, `calibration.py`, `plotting.py`, `cli.py`
   - `metrics.py`, `cv.py`, `backtest.py` with `evaluation.py` as backward-compatible re-export facade
   - `norne_open_loop.py`, `norne_rolling.py`, `opm_norne.py` with `norne_benchmark.py` as CLI/orchestrator and re-export facade
