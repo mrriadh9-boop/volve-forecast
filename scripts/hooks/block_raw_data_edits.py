@@ -1,4 +1,5 @@
-"""PreToolUse hook blocking direct edits to immutable files under data/raw/."""
+"""PreToolUse hook blocking direct edits to immutable files under data/raw/,
+and under outputs/ or models/ when VOLVE_FREEZE_ARTIFACTS=1."""
 
 from __future__ import annotations
 
@@ -8,7 +9,10 @@ import sys
 from typing import Any, Dict, Iterable, Optional
 
 _PATH_KEYS = ("Path", "path", "TargetFile", "target_file", "file_path")
-_DENY_REASON = "Direct edits under data/raw/ are blocked (raw Volve datasets are immutable)."
+_DENY_RAW_REASON = "Direct edits under data/raw/ are blocked (raw Volve datasets are immutable)."
+_DENY_FROZEN_REASON = (
+    "Direct edits under outputs/ or models/ are blocked while VOLVE_FREEZE_ARTIFACTS=1."
+)
 
 
 def _extract_target_path(payload: Dict[str, Any]) -> Optional[str]:
@@ -27,7 +31,9 @@ def _extract_target_path(payload: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _is_raw_data_path(raw_path: str, cwd: Optional[str] = None) -> bool:
+def _matches_dir(raw_path: str, prefix: str, cwd: Optional[str] = None) -> bool:
+    target = prefix.strip("/").lower()
+
     def _matches(path_str: str) -> bool:
         norm = path_str.replace("\\", "/").lower()
         while "//" in norm:
@@ -35,10 +41,10 @@ def _is_raw_data_path(raw_path: str, cwd: Optional[str] = None) -> bool:
         if norm.startswith("./"):
             norm = norm[2:]
         return (
-            norm == "data/raw"
-            or norm.startswith("data/raw/")
-            or "/data/raw/" in norm
-            or norm.endswith("/data/raw")
+            norm == target
+            or norm.startswith(f"{target}/")
+            or f"/{target}/" in norm
+            or norm.endswith(f"/{target}")
         )
 
     if _matches(raw_path):
@@ -53,6 +59,14 @@ def _is_raw_data_path(raw_path: str, cwd: Optional[str] = None) -> bool:
     return False
 
 
+def _is_raw_data_path(raw_path: str, cwd: Optional[str] = None) -> bool:
+    return _matches_dir(raw_path, "data/raw", cwd=cwd)
+
+
+def _is_frozen_artifact_path(raw_path: str, cwd: Optional[str] = None) -> bool:
+    return _matches_dir(raw_path, "outputs", cwd=cwd) or _matches_dir(raw_path, "models", cwd=cwd)
+
+
 def main() -> int:
     try:
         raw_in = sys.stdin.read()
@@ -64,8 +78,15 @@ def main() -> int:
         return 0
 
     target = _extract_target_path(payload)
-    if target is not None and _is_raw_data_path(target, cwd=payload.get("cwd")):
-        sys.stdout.write(json.dumps({"decision": "deny", "reason": _DENY_REASON}) + "\n")
+    cwd = payload.get("cwd")
+    if target is not None and _is_raw_data_path(target, cwd=cwd):
+        sys.stdout.write(json.dumps({"decision": "deny", "reason": _DENY_RAW_REASON}) + "\n")
+    elif (
+        target is not None
+        and os.environ.get("VOLVE_FREEZE_ARTIFACTS") == "1"
+        and _is_frozen_artifact_path(target, cwd=cwd)
+    ):
+        sys.stdout.write(json.dumps({"decision": "deny", "reason": _DENY_FROZEN_REASON}) + "\n")
     else:
         sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
     return 0
