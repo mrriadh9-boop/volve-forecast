@@ -680,6 +680,11 @@ class ResidualCorrelationModel:
     oof_max_date: str
     n_oof_rows: int
     block_days: int = 14
+    u_err_panel: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
+    sigma_u_bias_per_well: Dict[str, float] = field(default_factory=dict)
+    pooled_sigma_u_bias: float = 0.0
+    u_err_corr_matrix: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
+    u_err_mean_per_well: Dict[str, float] = field(default_factory=dict)
     gamma_per_well: Dict[str, float] = field(default_factory=dict)
     pooled_gamma: float = 0.0
 
@@ -1354,6 +1359,11 @@ class UptimeStochasticModel:
     oof_max_date: str
     n_oof_rows: int
     block_days: int = 14
+    u_err_panel: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
+    sigma_u_bias_per_well: Dict[str, float] = field(default_factory=dict)
+    pooled_sigma_u_bias: float = 0.0
+    u_err_corr_matrix: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
+    u_err_mean_per_well: Dict[str, float] = field(default_factory=dict)
 
 
 def _align_uptime_mean(u_raw: np.ndarray, target_u: np.ndarray) -> np.ndarray:
@@ -1412,6 +1422,22 @@ def fit_uptime_stochastic_model(
     else:
         df["_act"] = (df["_u"].to_numpy(dtype=np.float64) > 0.0).astype(np.float64)
 
+    if "selected_uptime_hat" in df.columns:
+        u_hat_src = df["selected_uptime_hat"].to_numpy(dtype=np.float64)
+    elif "trailing_uptime_60d" in df.columns:
+        u_hat_src = df["trailing_uptime_60d"].to_numpy(dtype=np.float64)
+    elif "trailing_uptime_30d" in df.columns:
+        u_hat_src = df["trailing_uptime_30d"].to_numpy(dtype=np.float64)
+    elif "naive_uptime_hat" in df.columns:
+        u_hat_src = df["naive_uptime_hat"].to_numpy(dtype=np.float64)
+    else:
+        u_hat_src = np.full(len(df), np.nan, dtype=np.float64)
+    df["_u_hat"] = np.clip(u_hat_src, 0.0, 1.0)
+    # Fill missing forecasts per well strictly using pre-cutoff observed mean uptime
+    well_mean_map = df.groupby(df["well"].astype(str))["_u"].mean().to_dict()
+    df["_u_hat"] = df["_u_hat"].fillna(df["well"].astype(str).map(well_mean_map)).fillna(0.9).clip(0.0, 1.0)
+    df["_u_err"] = np.clip(df["_u"].to_numpy(dtype=np.float64) - df["_u_hat"].to_numpy(dtype=np.float64), -1.0, 1.0)
+
     wells = sorted(df["well"].astype(str).unique().tolist())
     n_wells = len(wells)
     cal_idx = pd.date_range(oof_min, oof_max, freq="D")
@@ -1424,8 +1450,13 @@ def fit_uptime_stochastic_model(
         df.pivot_table(index="target_date", columns="well", values="_act", aggfunc="mean")
         .reindex(index=cal_idx, columns=wells)
     )
+    e_panel_df = (
+        df.pivot_table(index="target_date", columns="well", values="_u_err", aggfunc="mean")
+        .reindex(index=cal_idx, columns=wells)
+    )
     u_raw = u_panel_df.to_numpy(dtype=np.float64)
     a_raw = a_panel_df.to_numpy(dtype=np.float64)
+    e_raw = e_panel_df.to_numpy(dtype=np.float64)
 
     # Field-wide turnaround shock probability: fraction of observed days with >= 3 wells shut in simultaneously
     if n_wells >= 3:
@@ -1494,6 +1525,54 @@ def fit_uptime_stochastic_model(
         p_off_to_on[w] = p01
         rho_per_well[w] = float(np.clip(p11 - p01, 0.0, 0.95))
 
+    # Build joint uptime forecast residual panel (mean-centered per well, 0.0 on missing pre-well days)
+    u_err_panel = np.zeros_like(e_raw, dtype=np.float64)
+    u_err_mean_per_well: Dict[str, float] = {}
+    for wi, w in enumerate(wells):
+        col = e_raw[:, wi]
+        ok = np.isfinite(col)
+        if np.any(ok):
+            mu_e = float(np.mean(col[ok]))
+            u_err_mean_per_well[w] = mu_e
+            u_err_panel[ok, wi] = np.clip(col[ok] - mu_e, -1.0, 1.0)
+        else:
+            u_err_mean_per_well[w] = 0.0
+
+    # Estimate per-well persistent 30-day block mean uptime-error std (strictly pre-cutoff)
+    df["_blk30"] = ((df["target_date"] - oof_min).dt.days // 30).astype(int)
+    raw_sigmas: Dict[str, float] = {}
+    blk_counts: Dict[str, int] = {}
+    for w in wells:
+        gw = df[df["well"].astype(str) == w]
+        b_means: List[float] = []
+        for _, gb in gw.groupby("_blk30"):
+            if len(gb) < 15:
+                continue
+            b_means.append(float(gb["_u_err"].mean()))
+        if len(b_means) >= 2:
+            raw_sigmas[w] = float(np.clip(np.std(b_means, ddof=1), 0.0, 0.30))
+            blk_counts[w] = len(b_means)
+    pooled_sigma_u_bias = float(np.mean(list(raw_sigmas.values()))) if raw_sigmas else 0.0
+    sigma_u_bias_per_well: Dict[str, float] = {}
+    for w in wells:
+        nb = blk_counts.get(w, 0)
+        wt_b = nb / (nb + 4.0) if nb > 0 else 0.0
+        val = wt_b * raw_sigmas.get(w, pooled_sigma_u_bias) + (1.0 - wt_b) * pooled_sigma_u_bias
+        sigma_u_bias_per_well[w] = float(np.clip(val, 0.0, 0.30))
+
+    # Pre-cutoff cross-well uptime error correlation (shrunk toward identity, PSD-projected)
+    err_corr_raw = np.eye(n_wells, dtype=np.float64)
+    for i in range(n_wells):
+        for j in range(i + 1, n_wells):
+            ok = np.isfinite(e_raw[:, i]) & np.isfinite(e_raw[:, j])
+            if int(ok.sum()) >= 15:
+                xi, xj = e_raw[ok, i], e_raw[ok, j]
+                if float(np.std(xi)) > 1e-6 and float(np.std(xj)) > 1e-6:
+                    r = float(np.corrcoef(xi, xj)[0, 1])
+                    if np.isfinite(r):
+                        err_corr_raw[i, j] = err_corr_raw[j, i] = float(np.clip(r, -0.95, 0.95))
+    u_err_corr_matrix = _project_psd_corr(0.85 * err_corr_raw + 0.15 * np.eye(n_wells, dtype=np.float64))
+
     return UptimeStochasticModel(
         well_names=wells,
         p_on_to_on=p_on_to_on,
@@ -1511,6 +1590,11 @@ def fit_uptime_stochastic_model(
         oof_max_date=oof_max.strftime("%Y-%m-%d"),
         n_oof_rows=int(len(df)),
         block_days=int(block_days),
+        u_err_panel=u_err_panel,
+        sigma_u_bias_per_well=sigma_u_bias_per_well,
+        pooled_sigma_u_bias=pooled_sigma_u_bias,
+        u_err_corr_matrix=u_err_corr_matrix,
+        u_err_mean_per_well=u_err_mean_per_well,
     )
 
 
@@ -1572,6 +1656,66 @@ def _align_uptime_panel_to_wells(
         if w in idx_map:
             u_sub[:, i] = uptime_model.u_panel[:, idx_map[w]]
     return np.clip(u_sub, 0.0, 1.0)
+
+
+def _align_uptime_err_model_to_wells(
+    uptime_model: UptimeStochasticModel,
+    target_wells: List[str],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Align (u_err_panel, sigma_u_bias_vec, chol_u_err) to target well order."""
+    n_t = len(target_wells)
+    t_oof = uptime_model.u_err_panel.shape[0] if uptime_model.u_err_panel.ndim == 2 else 0
+    e_sub = np.zeros((t_oof, n_t), dtype=np.float64)
+    idx_map = {w: i for i, w in enumerate(uptime_model.well_names)}
+    sig_vec = np.array(
+        [uptime_model.sigma_u_bias_per_well.get(w, uptime_model.pooled_sigma_u_bias) for w in target_wells],
+        dtype=np.float64,
+    )
+    corr_sub = np.eye(n_t, dtype=np.float64)
+    has_corr = (
+        uptime_model.u_err_corr_matrix.ndim == 2
+        and uptime_model.u_err_corr_matrix.shape[0] == len(uptime_model.well_names)
+    )
+    for i, wi in enumerate(target_wells):
+        if wi in idx_map:
+            if t_oof > 0 and uptime_model.u_err_panel.shape[1] == len(uptime_model.well_names):
+                e_sub[:, i] = uptime_model.u_err_panel[:, idx_map[wi]]
+            if has_corr:
+                for j, wj in enumerate(target_wells):
+                    if wj in idx_map:
+                        corr_sub[i, j] = uptime_model.u_err_corr_matrix[idx_map[wi], idx_map[wj]]
+    corr_sub = _project_psd_corr(corr_sub)
+    return e_sub, np.clip(sig_vec, 0.0, 0.30), np.linalg.cholesky(corr_sub)
+
+
+def _jensen_center_uptime_clipped(
+    u_base: np.ndarray,
+    delta: np.ndarray,
+    target_mean: float,
+    n_iter: int = 20,
+) -> np.ndarray:
+    """Solve scalar shift `c` so mean(clip(u_base + delta - c, 0, 1)) == target_mean.
+
+    Preserves the shape and variance of shut-in tails (unlike multiplicative rescaling
+    of raw uptime that lifts 0.0 shut-ins to ~0.67) while eliminating downward clipping
+    bias when target uptime is near 1.0.
+    """
+    tgt = float(np.clip(target_mean, 0.0, 1.0))
+    if tgt <= 1e-6:
+        return np.zeros_like(u_base + delta, dtype=np.float64)
+    if tgt >= 1.0 - 1e-6:
+        return np.ones_like(u_base + delta, dtype=np.float64)
+    x = u_base + delta
+    lo = float(min(-1.0, np.min(x) - 1.0))
+    hi = float(max(1.0, np.max(x) + 1.0))
+    for _ in range(max(n_iter, 28)):
+        mid = 0.5 * (lo + hi)
+        em = float(np.mean(np.clip(x - mid, 0.0, 1.0)))
+        if em > tgt:
+            lo = mid
+        else:
+            hi = mid
+    return np.clip(x - 0.5 * (lo + hi), 0.0, 1.0)
 
 
 def simulate_coupled_calendar_oil(
@@ -1648,22 +1792,29 @@ def simulate_coupled_calendar_oil(
     w_idx = df["well"].astype(str).map(w_to_i).to_numpy(dtype=np.int64)
     u_hat_all = np.clip(df[u_col_name].to_numpy(dtype=np.float64), 0.0, 1.0)
 
+    e_panel, sigma_u_bias_vec, chol_u_err = _align_uptime_err_model_to_wells(uptime_model, wells)
+    # Correlated per-path persistent well uptime-error shifts (mean-zero across paths)
+    delta_u_bias = rng_u.standard_normal((n_sims, n_w)) @ chol_u_err.T
+    delta_u_bias = np.clip(delta_u_bias, -3.5, 3.5)
+    if n_sims > 1:
+        delta_u_bias = delta_u_bias - delta_u_bias.mean(axis=0, keepdims=True)
+    delta_u_bias = delta_u_bias * sigma_u_bias_vec[None, :]
+
     if uptime_method == "moving_block_uptime":
-        u_panel = _align_uptime_panel_to_wells(uptime_model, wells)
-        t_oof = u_panel.shape[0]
+        t_oof = e_panel.shape[0]
         if t_oof < 2:
-            u_raw = np.broadcast_to(u_panel[:1, :], (n_sims, t_len, n_w)).copy()
+            e_u_sim = np.zeros((n_sims, t_len, n_w), dtype=np.float64)
         else:
             b_len = max(1, min(int(block_days), t_oof))
             n_blocks = int(np.ceil(t_len / b_len))
-            u_raw = np.empty((n_sims, t_len, n_w), dtype=np.float64)
+            e_u_sim = np.empty((n_sims, t_len, n_w), dtype=np.float64)
             for s in range(n_sims):
                 starts = rng_u.integers(0, t_oof, size=n_blocks)
                 pos = 0
                 for st in starts:
                     take = min(b_len, t_len - pos)
                     idx_b = (np.arange(take) + int(st)) % t_oof
-                    u_raw[s, pos : pos + take, :] = u_panel[idx_b]
+                    e_u_sim[s, pos : pos + take, :] = e_panel[idx_b]
                     pos += take
                     if pos >= t_len:
                         break
@@ -1672,7 +1823,12 @@ def simulate_coupled_calendar_oil(
             if not mask.any():
                 continue
             ti = t_idx[mask]
-            u_sim[:, ti, wi] = _align_uptime_mean(u_raw[:, ti, wi], u_hat_all[mask])
+            u_hat_w = u_hat_all[mask][None, :]
+            u_sim[:, ti, wi] = _jensen_center_uptime_clipped(
+                u_hat_w,
+                e_u_sim[:, ti, wi] + delta_u_bias[:, wi : wi + 1],
+                float(u_hat_w.mean()),
+            )
     else:
         # "markov_turnaround": per-well 2-state Markov + Beta shrinkage + empirical partial day + field turnaround shock
         p_ta = float(uptime_model.turnaround_prob)
@@ -1706,9 +1862,12 @@ def simulate_coupled_calendar_oil(
                 eff_on = state & (~ta_shock[:, t_pos])
                 u_w_sim[:, k] = np.where(eff_on, partial_draws[:, k], 0.0)
 
-            # Align only when empirical mean deviates materially from causal target (preserves exact P50 drift bound)
-            u_w_sim = _align_uptime_mean(u_w_sim, u_tgt)
-            u_sim[:, ti, wi] = u_w_sim
+            # Generate directly from target-matched Markov chain + Jensen-centered persistent shift
+            u_sim[:, ti, wi] = _jensen_center_uptime_clipped(
+                u_w_sim,
+                delta_u_bias[:, wi : wi + 1],
+                float(u_tgt.mean()),
+            )
 
     u_sim = np.clip(u_sim, 0.0, 1.0)
 
@@ -1908,12 +2067,21 @@ def simulate_coupled_calendar_oil(
 
 
 def select_calendar_mc_method(val_df: pd.DataFrame, default_method: str = "moving_block_uptime") -> str:
-    """Select calendar-day MC uptime method strictly from pre-cutoff OOF rolling validation."""
+    """Select calendar-day MC uptime method strictly from pre-cutoff OOF rolling validation.
+
+    Prefers methods with mean(|Mean P50 Drift (%)|) <= 2.5%, then minimizes
+    (mean(|MC Cov 80 (%) - 80%|), mean(MC Winkler (kSm3))).
+    """
     if val_df is None or len(val_df) == 0 or "Uptime Method" not in val_df.columns:
         return default_method
-    scores: Dict[str, Tuple[float, float]] = {}
+    scores: Dict[str, Tuple[int, float, float]] = {}
     for meth, g in val_df.groupby("Uptime Method"):
+        drift_ok = 0
+        if "Mean P50 Drift (%)" in g.columns:
+            mean_abs_drift = float(np.mean(np.abs(g["Mean P50 Drift (%)"].to_numpy(dtype=np.float64))))
+            drift_ok = 0 if mean_abs_drift <= 2.5 else 1
         scores[str(meth)] = (
+            drift_ok,
             float(np.mean(np.abs(g["MC Cov 80 (%)"].to_numpy(dtype=np.float64) - 80.0))),
             float(np.mean(g["MC Winkler (kSm3)"].to_numpy(dtype=np.float64))),
         )
@@ -1932,13 +2100,20 @@ def validate_calendar_mc_calibration(
     block_days: int = 14,
     alpha: float = 0.20,
     causal_only: bool = True,
+    uptime_history_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, str]:
     """Validate coupled calendar-day MC calibration strictly causally on pre-cutoff rolling windows.
+
+    When ``uptime_history_df`` is provided (e.g. full 2008..cutoff uptime history), uptime
+    models are fitted on ``uptime_history_df[target_date < window_start]`` instead of only
+    the shorter ``cal_oof_df`` rate-OOF span.
 
     Returns ``(val_df, selected_uptime_method)``.
     """
     df = cal_oof_df.copy()
     df["target_date"] = pd.to_datetime(df["target_date"])
+    up_hist = uptime_history_df.copy() if uptime_history_df is not None else df.copy()
+    up_hist["target_date"] = pd.to_datetime(up_hist["target_date"])
     rate_src = oof_rate_df.copy() if oof_rate_df is not None else df.copy()
     rate_src["target_date"] = pd.to_datetime(rate_src["target_date"])
     if "oil_actual" not in rate_src.columns and "booked_oil_actual" in rate_src.columns:
@@ -1965,7 +2140,7 @@ def validate_calendar_mc_calibration(
                 if len(win_df) < 15:
                     continue
                 if causal_only:
-                    fit_up = df.loc[df["target_date"] < st]
+                    fit_up = up_hist.loc[up_hist["target_date"] < st]
                     fit_rt = rate_src.loc[rate_src["target_date"] < st]
                     if (
                         len(fit_up) < 40
@@ -1977,7 +2152,7 @@ def validate_calendar_mc_calibration(
                     assert fit_up["target_date"].max() < st
                     assert fit_rt["target_date"].max() < st
                 else:
-                    fit_up = df.loc[df["target_date"] != st] if len(df) > 40 else df
+                    fit_up = up_hist.loc[up_hist["target_date"] != st] if len(up_hist) > 40 else up_hist
                     fit_rt = rate_src.loc[rate_src["target_date"] != st] if len(rate_src) > 40 else rate_src
 
                 um = fit_uptime_stochastic_model(

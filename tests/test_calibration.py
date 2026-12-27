@@ -628,3 +628,65 @@ def test_coupled_calendar_mc_rejects_leakage_and_validates_causally():
     assert sel_method in {"markov_turnaround", "moving_block_uptime"}
     assert len(val_df) == 4
     assert set(val_df["Uptime Method"].unique()) == {"markov_turnaround", "moving_block_uptime"}
+
+
+def test_calendar_mc_full_uptime_history_bias_and_method_selector():
+    from volve.calibration import (
+        fit_uptime_stochastic_model,
+        select_calendar_mc_method,
+        validate_calendar_mc_calibration,
+    )
+
+    oof_rt, oof_up, _ = _make_coupled_calendar_frames()
+    # Prepend 200 days of earlier uptime history prior to oof_up.min()
+    early_d = pd.date_range(oof_up["target_date"].min() - pd.Timedelta(days=200), periods=200, freq="D")
+    rng = np.random.default_rng(7)
+    early_parts = []
+    for w in sorted(oof_up["well"].unique()):
+        u_e = rng.choice([0.0, 0.9, 1.0], size=len(early_d), p=[0.18, 0.12, 0.70])
+        early_parts.append(
+            pd.DataFrame(
+                {
+                    "well": w,
+                    "regime": "Continuous",
+                    "target_date": early_d,
+                    "uptime_frac": u_e,
+                    "is_active_target": (u_e >= 0.25).astype(int),
+                    "selected_uptime_hat": np.full(len(early_d), 0.80),
+                    "booked_oil_actual": u_e * 800.0,
+                    "stage2_oil_24h_hat": np.full(len(early_d), 800.0),
+                }
+            )
+        )
+    full_hist = pd.concat(early_parts + [oof_up], ignore_index=True)
+
+    um = fit_uptime_stochastic_model(full_hist, cutoff_date="2015-06-01", block_days=14)
+    assert um.oof_min_date == early_d.min().strftime("%Y-%m-%d")
+    assert all(0.0 <= v <= 0.30 for v in um.sigma_u_bias_per_well.values())
+    assert um.u_err_panel.shape == (full_hist["target_date"].nunique(), len(um.well_names))
+    assert np.isfinite(um.u_err_corr_matrix).all()
+
+    val_df, sel_method = validate_calendar_mc_calibration(
+        oof_up,
+        oof_rate_df=oof_rt,
+        uptime_history_df=full_hist,
+        window_days=(30, 90),
+        step_days=21,
+        n_sims=80,
+        seed=42,
+        uptime_methods=("markov_turnaround", "moving_block_uptime"),
+        causal_only=True,
+    )
+    assert sel_method in {"markov_turnaround", "moving_block_uptime"}
+    assert len(val_df) == 4
+
+    # select_calendar_mc_method must prefer method with mean(|P50 Drift|) <= 2.5% over out-of-drift method
+    fake_val = pd.DataFrame(
+        [
+            {"Uptime Method": "markov_turnaround", "Window (days)": 30, "MC Cov 80 (%)": 80.0, "MC Winkler (kSm3)": 80.0, "Mean P50 Drift (%)": -4.0},
+            {"Uptime Method": "markov_turnaround", "Window (days)": 90, "MC Cov 80 (%)": 80.0, "MC Winkler (kSm3)": 100.0, "Mean P50 Drift (%)": -2.0},
+            {"Uptime Method": "moving_block_uptime", "Window (days)": 30, "MC Cov 80 (%)": 72.0, "MC Winkler (kSm3)": 95.0, "Mean P50 Drift (%)": -1.5},
+            {"Uptime Method": "moving_block_uptime", "Window (days)": 90, "MC Cov 80 (%)": 78.0, "MC Winkler (kSm3)": 110.0, "Mean P50 Drift (%)": 0.5},
+        ]
+    )
+    assert select_calendar_mc_method(fake_val) == "moving_block_uptime"

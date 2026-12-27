@@ -39,6 +39,7 @@ from volve.evaluation import (
     atomic_write_json,
     build_calibration_scoreboard,
     build_pre_cutoff_calendar_oof_df,
+    build_pre_cutoff_uptime_history_df,
     build_test_scoreboard,
     compare_cqr_modes,
     compute_bootstrap_summary,
@@ -1705,6 +1706,11 @@ def main(argv: Optional[List[str]] = None) -> None:
                 excluded_producers=cfg.features.excluded_producers,
             )
             sel_up_mode = str((saved_sel or {}).get("uptime_model_selected", "naive_trailing_60d"))
+            up_hist_pre = build_pre_cutoff_uptime_history_df(
+                up_ds_pre.meta,
+                cutoff_date=cfg.splits.test_cutoff,
+                selected_uptime_mode=sel_up_mode,
+            )
             cal_oof_pre = build_pre_cutoff_calendar_oof_df(
                 up_ds_pre.meta,
                 oof_src,
@@ -1715,6 +1721,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 cal_mc_oof_df, cal_mc_sel = validate_calendar_mc_calibration(
                     cal_oof_pre,
                     oof_rate_df=oof_src,
+                    uptime_history_df=up_hist_pre,
                     window_days=(30, 90),
                     step_days=7,
                     n_sims=100 if args.smoke else 300,
@@ -1732,7 +1739,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 cal_mc_roll_df = evaluate_blind_rolling_calendar_mc(
                     cal_pred_te,
                     oof_rate_df=oof_src,
-                    oof_uptime_df=cal_oof_pre,
+                    oof_uptime_df=up_hist_pre,
                     window_days=(30, 90),
                     step_days=7,
                     n_sims=100 if args.smoke else 300,
@@ -1747,7 +1754,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 cal_mc_df, _ = simulate_coupled_calendar_oil(
                     cal_pred_te,
                     oof_rate_df=oof_src,
-                    oof_uptime_df=cal_oof_pre,
+                    oof_uptime_df=up_hist_pre,
                     n_sims=cfg.calibration.mc_n_sims,
                     seed=cfg.calibration.mc_seed,
                     uptime_method=chosen_cal_method,

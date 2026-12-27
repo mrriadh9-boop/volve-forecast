@@ -1422,6 +1422,38 @@ def test_h90_promotion_gate_bounded_vs_incumbent_matrix():
     gate_inc2 = evaluate_h90_promotion_gate(df_fail_wk)
     assert gate_inc2["h90_config_label"] == "joint_v3_crm_koval_resid"
 
+    # Combined Winkler convention: bounded candidate improving Oil WAPE, WC MAE, Oil Winkler, and
+    # Combined Winkler (_wk = oil_winkler + 5*wc_winkler) with +0.009 raw wc_winkler MUST promote
+    df_comb_ok = pd.DataFrame(
+        [
+            base_rows[0],  # baseline
+            base_rows[1],  # incumbent: oil=33.2, wc=7.9, oil_wk=2.86, wc_wk=0.63 -> _wk=6.01
+            {
+                "variant": "joint_v3_bounded_d15_h90", "feature_set": "v3_crm_physics",
+                "decoupled_targets": False, "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.15,
+                "oil_all_pct": 33.1, "wc_all_pts": 7.8,
+                "oil_winkler": 2.75, "wc_winkler": 0.639,  # +0.009 raw wc_wk, _wk=5.945 < 6.01
+            },
+        ]
+    )
+    gate_comb_ok = evaluate_h90_promotion_gate(df_comb_ok)
+    assert gate_comb_ok["h90_promoted"] is True
+    assert gate_comb_ok["h90_config_label"] == "joint_v3_bounded_d15"
+    assert gate_comb_ok["h90_wc_target_mode"] == "koval_residual_bounded"
+
+    # Degrading Combined Winkler (even with raw wc_winkler <= +0.02) MUST reject bounded candidate
+    df_comb_bad = df_comb_ok.copy()
+    df_comb_bad.loc[2, "oil_winkler"] = 2.86  # +0.009*5 = +0.045 -> _wk=6.055 > 6.01
+    gate_comb_bad = evaluate_h90_promotion_gate(df_comb_bad)
+    assert gate_comb_bad["h90_config_label"] == "joint_v3_crm_koval_resid"
+
+    # Raw wc_winkler > +0.02 (even when huge oil_winkler drop improves Combined Winkler) MUST reject
+    df_raw_wc_bad = df_comb_ok.copy()
+    df_raw_wc_bad.loc[2, "oil_winkler"] = 2.60
+    df_raw_wc_bad.loc[2, "wc_winkler"] = 0.655  # +0.025 > +0.02; _wk=5.875 < 6.01
+    gate_raw_wc_bad = evaluate_h90_promotion_gate(df_raw_wc_bad)
+    assert gate_raw_wc_bad["h90_config_label"] == "joint_v3_crm_koval_resid"
+
 
 def test_compute_well_mase_exact_and_zero_denominator():
     import warnings

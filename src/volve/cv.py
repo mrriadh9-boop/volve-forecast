@@ -1386,7 +1386,8 @@ def evaluate_h90_promotion_gate(h90_df: pd.DataFrame) -> Dict[str, Any]:
         )
         bnd_ok = passing_bounded[
             (passing_bounded["wc_all_pts"].astype(float) <= float(inc["wc_all_pts"]) + 1e-12)
-            & (passing_bounded["wc_winkler"].astype(float) <= float(inc["wc_winkler"]) + 1e-12)
+            & (passing_bounded["_wk"].astype(float) <= float(inc["_wk"]) + 1e-12)
+            & (passing_bounded["wc_winkler"].astype(float) <= float(inc["wc_winkler"]) + 0.02 + 1e-12)
             & (passing_bounded["oil_all_pct"].astype(float) <= float(inc["oil_all_pct"]) + 0.25 + 1e-12)
             & (passing_bounded["oil_winkler"].astype(float) <= float(inc["oil_winkler"]) + 0.05 + 1e-12)
         ]
@@ -2101,6 +2102,11 @@ def run_ablation_cv(
     atomic_save_csv(uptime_cv_df, cfg.paths.tables_dir / "uptime_cv.csv")
 
     # Pre-cutoff coupled calendar-day MC validation & method selection (< test_cutoff)
+    up_hist_pre = build_pre_cutoff_uptime_history_df(
+        uptime_ds.meta,
+        cutoff_date=cfg.splits.test_cutoff,
+        selected_uptime_mode=up_sel,
+    )
     cal_oof_df = build_pre_cutoff_calendar_oof_df(
         uptime_ds.meta,
         cv_oof_cal,
@@ -2110,6 +2116,7 @@ def run_ablation_cv(
     cal_mc_val_df, cal_mc_sel = validate_calendar_mc_calibration(
         cal_oof_df,
         oof_rate_df=cv_oof_cal,
+        uptime_history_df=up_hist_pre,
         window_days=(30, 90),
         step_days=7,
         n_sims=100 if smoke else 300,
@@ -2179,6 +2186,28 @@ def run_ablation_cv(
         "cv_oof_df": cv_oof_cal,
         "calendar_mc_oof_validation_df": cal_mc_val_df,
     }
+
+
+def build_pre_cutoff_uptime_history_df(
+    uptime_meta: pd.DataFrame,
+    cutoff_date: str,
+    selected_uptime_mode: str = "naive_trailing_60d",
+) -> pd.DataFrame:
+    """Build full strictly pre-cutoff (< cutoff_date) calendar uptime history (2008..cutoff)."""
+    cutoff_ts = pd.Timestamp(cutoff_date)
+    um = uptime_meta.copy()
+    um["target_date"] = pd.to_datetime(um["target_date"])
+    um = um.loc[um["target_date"] < cutoff_ts].copy()
+    if len(um) == 0:
+        return pd.DataFrame()
+    u_col = "trailing_uptime_30d" if selected_uptime_mode == "naive_trailing_30d" else "trailing_uptime_60d"
+    if u_col in um.columns:
+        um["selected_uptime_hat"] = np.clip(um[u_col].to_numpy(dtype=np.float64), 0.0, 1.0)
+    else:
+        um["selected_uptime_hat"] = np.clip(um["uptime_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
+    um = um.sort_values(["well", "target_date"]).reset_index(drop=True)
+    assert um["target_date"].max() < cutoff_ts, "Post-cutoff leakage in build_pre_cutoff_uptime_history_df!"
+    return um
 
 
 def build_pre_cutoff_calendar_oof_df(
