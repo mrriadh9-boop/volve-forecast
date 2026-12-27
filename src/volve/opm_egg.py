@@ -38,6 +38,8 @@ __all__ = [
     "EGG_END_DAYS",
     "EGG_STEP_DAYS",
     "EGG_CASE_MODES",
+    "EGG_FIELD_SUMMARY_VECTORS",
+    "EGG_WELL_SUMMARY_VECTORS",
     "EGG_REQUIRED_SUMMARY_VECTORS",
     "POST_TCUT_FORECAST_MARKER",
     "FORBIDDEN_POST_TCUT_KEYWORDS",
@@ -82,7 +84,7 @@ EGG_CASE_MODES: Tuple[str, ...] = (
     "prior_oracle_inj",
 )
 
-EGG_REQUIRED_SUMMARY_VECTORS: Tuple[str, ...] = (
+EGG_FIELD_SUMMARY_VECTORS: Tuple[str, ...] = (
     "FOPR",
     "FWPR",
     "FWIR",
@@ -90,6 +92,9 @@ EGG_REQUIRED_SUMMARY_VECTORS: Tuple[str, ...] = (
     "FWPT",
     "FWIT",
     "FWCT",
+)
+
+EGG_WELL_SUMMARY_VECTORS: Tuple[str, ...] = (
     "WOPR",
     "WWPR",
     "WLPR",
@@ -100,6 +105,12 @@ EGG_REQUIRED_SUMMARY_VECTORS: Tuple[str, ...] = (
     "WWIR",
     "WWIT",
 )
+
+EGG_REQUIRED_SUMMARY_VECTORS: Tuple[str, ...] = (
+    EGG_FIELD_SUMMARY_VECTORS + EGG_WELL_SUMMARY_VECTORS
+)
+
+_EGG_WELL_SUMMARY_SET = frozenset(EGG_WELL_SUMMARY_VECTORS)
 
 _EGG_SECTIONS = {
     "RUNSPEC",
@@ -357,6 +368,20 @@ def _default_compdat_lines() -> List[str]:
     ]
 
 
+def _format_summary_keyword_lines(keyword: str) -> List[str]:
+    """Format an Eclipse SUMMARY vector (well vectors require a trailing ``/`` line)."""
+    kw = keyword.strip().upper()
+    if kw in _EGG_WELL_SUMMARY_SET:
+        return [kw, "  /"]
+    return [kw]
+
+
+def _is_perm_include_target(line: str) -> bool:
+    """Return True if a GRID INCLUDE body line references a ``PERM*`` or ``mDARCY*`` file."""
+    cleaned = strip_eclipse_comment(line).strip().upper()
+    return ("PERM" in cleaned) or ("MDARCY" in cleaned)
+
+
 def build_egg_realization_deck(
     base_deck_path: Path | str,
     perm_include_path: Path | str,
@@ -365,15 +390,18 @@ def build_egg_realization_deck(
     t_cut_days: int = EGG_TCUT_DAYS,
     frozen_post_tcut: bool = False,
     prod_bhp_bara: float = 395.0,
+    inj_bhp_limit_bara: float = 500.0,
     write_rptrst: bool = False,
     injectors: Sequence[str] = EGG_INJECTORS,
     producers: Sequence[str] = EGG_PRODUCERS,
 ) -> Path:
     """Build a clean Egg Model Eclipse ``.DATA`` deck for one permeability realization.
 
-    Preserves non-schedule preamble/sections from ``base_deck_path``, injects the
-    realization's permeability ``INCLUDE`` file, guarantees ``EGG_REQUIRED_SUMMARY_VECTORS``
-    in ``SUMMARY``, and writes a deterministic ``SCHEDULE`` with
+    Preserves non-schedule preamble/sections from ``base_deck_path``, rewrites or inserts
+    ``START`` in ``RUNSPEC`` to match ``schedule_df["date"].iloc[0]``, replaces any
+    ``PERM*`` / ``mDARCY*`` ``INCLUDE`` in ``GRID`` with ``perm_include_path``, guarantees
+    ``EGG_FIELD_SUMMARY_VECTORS`` (bare) and ``EGG_WELL_SUMMARY_VECTORS`` (terminated with
+    ``/``) in ``SUMMARY``, and writes a deterministic ``SCHEDULE`` with
     ``POST_TCUT_FORECAST_MARKER`` at ``t_cut_days``.
 
     When ``frozen_post_tcut=True``, every injector is frozen strictly at its trailing
@@ -392,9 +420,15 @@ def build_egg_realization_deck(
     sched = schedule_df.copy().sort_values("days").reset_index(drop=True)
     if "days" not in sched.columns or "date" not in sched.columns:
         raise ValueError("schedule_df must contain 'days' and 'date' columns.")
+    if sched.empty:
+        raise ValueError("schedule_df must be non-empty.")
     for inj in injectors:
         if inj not in sched.columns:
             raise ValueError(f"Injector column {inj!r} missing from schedule_df.")
+
+    deck_start_date = _coerce_date(sched["date"].iloc[0])
+    deck_start_str = format_eclipse_date(deck_start_date)
+    inj_bhp_str = f"{float(inj_bhp_limit_bara):.1f}"
 
     welspecs_lines, compdat_lines = _extract_existing_schedule_well_blocks(raw_lines)
     if not welspecs_lines:
@@ -402,18 +436,27 @@ def build_egg_realization_deck(
     if not compdat_lines:
         compdat_lines = _default_compdat_lines()
 
-    # Copy all sections up to SUMMARY/SCHEDULE, injecting permeability INCLUDE in GRID
-    # and ensuring required SUMMARY vectors exist.
+    # Copy all sections up to SUMMARY/SCHEDULE, syncing START in RUNSPEC, replacing
+    # PERM*/mDARCY* INCLUDE in GRID, and ensuring required SUMMARY vectors exist.
     out_lines: List[str] = []
     cur_section = "PREAMBLE"
+    start_rewritten = False
+    skip_start_body = False
     perm_inserted = False
     summary_seen = False
     existing_summary_kws: set[str] = set()
-    skip_until_slash = False
+    in_grid_include = False
 
     for line in raw_lines:
         kw = _extract_keyword(line)
         if kw in _EGG_SECTIONS:
+            if cur_section == "RUNSPEC" and not start_rewritten:
+                out_lines.append("")
+                out_lines.append("START")
+                out_lines.append(f"  {deck_start_str} /")
+                out_lines.append("")
+                start_rewritten = True
+                skip_start_body = False
             if cur_section == "GRID" and not perm_inserted:
                 out_lines.append("")
                 out_lines.append("INCLUDE")
@@ -423,39 +466,74 @@ def build_egg_realization_deck(
             if cur_section == "SUMMARY" and summary_seen:
                 for req in EGG_REQUIRED_SUMMARY_VECTORS:
                     if req not in existing_summary_kws:
-                        out_lines.append(req)
+                        out_lines.extend(_format_summary_keyword_lines(req))
                 out_lines.append("")
             cur_section = kw
+            in_grid_include = False
+            skip_start_body = False
             if cur_section == "SCHEDULE":
                 break
             if cur_section == "SUMMARY":
                 summary_seen = True
             out_lines.append(line)
-            skip_until_slash = False
             continue
+
+        if cur_section == "RUNSPEC":
+            if skip_start_body:
+                if find_unquoted_slash(strip_eclipse_comment(line)) != -1:
+                    skip_start_body = False
+                continue
+            if kw == "START":
+                out_lines.append("START")
+                out_lines.append(f"  {deck_start_str} /")
+                start_rewritten = True
+                # If the old START record is not terminated on the same line, skip its body.
+                if find_unquoted_slash(strip_eclipse_comment(line)) == -1:
+                    skip_start_body = True
+                continue
 
         if cur_section == "SUMMARY" and kw is not None:
             existing_summary_kws.add(kw)
 
-        if cur_section == "GRID" and kw == "INCLUDE":
-            # Replace any prior PERM* include cleanly while keeping other grid includes.
-            out_lines.append(line)
-            skip_until_slash = False
-            continue
-
-        if cur_section == "GRID" and not perm_inserted:
-            stripped = strip_eclipse_comment(line).strip().upper()
-            if "PERM" in stripped and stripped.endswith("/"):
-                out_lines.append(_format_perm_include_line(perm_include_path))
-                perm_inserted = True
+        if cur_section == "GRID":
+            if kw == "INCLUDE":
+                stripped_u = strip_eclipse_comment(line).strip().upper()
+                if find_unquoted_slash(strip_eclipse_comment(line)) != -1 and _is_perm_include_target(stripped_u):
+                    out_lines.append("INCLUDE")
+                    out_lines.append(_format_perm_include_line(perm_include_path))
+                    perm_inserted = True
+                    in_grid_include = False
+                else:
+                    out_lines.append(line)
+                    in_grid_include = find_unquoted_slash(strip_eclipse_comment(line)) == -1
+                continue
+            if in_grid_include:
+                if _is_perm_include_target(line):
+                    if not perm_inserted:
+                        out_lines.append(_format_perm_include_line(perm_include_path))
+                        perm_inserted = True
+                    # If target line already ends with '/', finish the INCLUDE block.
+                    if find_unquoted_slash(strip_eclipse_comment(line)) != -1:
+                        in_grid_include = False
+                    continue
+                out_lines.append(line)
+                if find_unquoted_slash(strip_eclipse_comment(line)) != -1:
+                    in_grid_include = False
                 continue
 
-        if skip_until_slash:
-            if find_unquoted_slash(strip_eclipse_comment(line)) != -1:
-                skip_until_slash = False
-            continue
-
         out_lines.append(line)
+
+    if not start_rewritten:
+        # Insert START right after RUNSPEC if present, otherwise prepend a RUNSPEC header.
+        runspec_idx = next(
+            (i for i, ln in enumerate(out_lines) if _extract_keyword(ln) == "RUNSPEC"),
+            None,
+        )
+        start_block = ["START", f"  {deck_start_str} /"]
+        if runspec_idx is not None:
+            out_lines[runspec_idx + 1 : runspec_idx + 1] = start_block
+        else:
+            out_lines = ["RUNSPEC", *start_block, ""] + out_lines
 
     if not perm_inserted:
         # Fallback if base deck lacked an explicit GRID section
@@ -469,12 +547,12 @@ def build_egg_realization_deck(
         out_lines.append("")
         out_lines.append("SUMMARY")
         for req in EGG_REQUIRED_SUMMARY_VECTORS:
-            out_lines.append(req)
+            out_lines.extend(_format_summary_keyword_lines(req))
         out_lines.append("")
     elif cur_section == "SUMMARY":
         for req in EGG_REQUIRED_SUMMARY_VECTORS:
             if req not in existing_summary_kws:
-                out_lines.append(req)
+                out_lines.extend(_format_summary_keyword_lines(req))
         out_lines.append("")
 
     # Build clean SCHEDULE section
@@ -515,7 +593,7 @@ def build_egg_realization_deck(
             out_lines.append("WCONINJE")
             for inj in injectors:
                 out_lines.append(
-                    f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* 420.0 /"
+                    f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /"
                 )
             out_lines.append("/")
             prev_rates = cur_rates
@@ -536,7 +614,7 @@ def build_egg_realization_deck(
         out_lines.append("WCONINJE")
         for inj in injectors:
             out_lines.append(
-                f"  '{inj}' 'WATER' 'OPEN' 'RATE' {frozen_rates[inj]:.3f} 1* 420.0 /"
+                f"  '{inj}' 'WATER' 'OPEN' 'RATE' {frozen_rates[inj]:.3f} 1* {inj_bhp_str} /"
             )
         out_lines.append("/")
 
@@ -554,7 +632,7 @@ def build_egg_realization_deck(
                 out_lines.append("WCONINJE")
                 for inj in injectors:
                     out_lines.append(
-                        f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* 420.0 /"
+                        f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /"
                     )
                 out_lines.append("/")
                 prev_rates = cur_rates

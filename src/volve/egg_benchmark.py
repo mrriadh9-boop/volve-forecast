@@ -332,6 +332,132 @@ def _fit_predict_crmp_koval_open_loop(
     return pd.DataFrame(out_rows).sort_values(["well", "days"]).reset_index(drop=True)
 
 
+def _fit_predict_crmp_koval_rolling_origin(
+    obs_df: pd.DataFrame,
+    inj_df: pd.DataFrame,
+    t_cut_days: float,
+    te_df: pd.DataFrame,
+    wells: Sequence[str] = EGG_PRODUCERS,
+) -> pd.DataFrame:
+    """Fit ``MonthlyCRMPKovalModel`` strictly ``<= t_cut_days`` and forecast per origin ``d_orig``.
+
+    For each unique ``origin_days`` in ``te_df``, forecasts ``H`` days ahead holding
+    injection frozen at its trailing 30-day (``<= d_orig``) mean (zero post-origin lookahead).
+    """
+    obs_m, inj_m, cutoff_ts, bin_to_ts = _panel_to_monthly_crmp_inputs(obs_df, inj_df, t_cut_days)
+    model = MonthlyCRMPKovalModel(min_crm_active_months=4, min_koval_active_months=3)
+    model.fit(obs_m, inj_m, eval_wells=wells, fit_cutoff=cutoff_ts)
+
+    inj_wells = sorted(inj_df["well"].unique())
+    last_fit_bin = max(bin_to_ts.keys())
+    base_ts = pd.Timestamp(EGG_START_DATE)
+    pred_rows: List[Dict[str, Any]] = []
+
+    for d_orig, grp in te_df.groupby("origin_days", sort=True):
+        d_orig_f = float(d_orig)
+        target_days = np.sort(grp["days"].unique().astype(np.float64))
+        if target_days.size == 0:
+            continue
+
+        # Build strictly causal history up to d_orig_f
+        obs_h = obs_df.loc[obs_df["days"] <= d_orig_f].copy()
+        inj_h = inj_df.loc[inj_df["days"] <= d_orig_f].copy()
+        obs_h["bin_id"] = (obs_h["days"] // 30.0).astype(int)
+        inj_h["bin_id"] = (inj_h["days"] // 30.0).astype(int)
+        hist_bins = sorted(set(obs_h["bin_id"].unique()) | set(inj_h["bin_id"].unique()))
+        if not hist_bins:
+            continue
+        cur_bin = max(hist_bins)
+        origin_ts = base_ts + pd.DateOffset(months=int(cur_bin + 1))
+
+        # Freeze injection at trailing 30-day mean (<= d_orig_f)
+        trail = inj_h.loc[inj_h["days"] >= d_orig_f - 30.0]
+        if trail.empty:
+            trail = inj_h
+        frozen_inj_vals = {
+            w: float(trail.loc[trail["well"] == w, "winj_rate_sm3d"].mean())
+            for w in inj_wells
+        }
+
+        obs_m_h = (
+            obs_h.groupby(["well", "bin_id"], as_index=False)
+            .agg(
+                liq_rate_obs=("liq_rate_sm3d", "mean"),
+                oil_rate_obs=("oil_rate_sm3d", "mean"),
+                water_rate_obs=("wat_rate_sm3d", "mean"),
+                wc_obs=("wc_frac", "mean"),
+                days_in_period=("dt_days", "sum"),
+            )
+        )
+        obs_m_h["month_start"] = [base_ts + pd.DateOffset(months=int(b)) for b in obs_m_h["bin_id"]]
+
+        inj_piv_h = inj_h.pivot_table(
+            index="bin_id", columns="well", values="winj_rate_sm3d", aggfunc="mean"
+        ).fillna(0.0)
+        inj_piv_h.columns = [f"tot_inj_rate::{c}" for c in inj_piv_h.columns]
+        inj_m_h = inj_piv_h.reset_index()
+        inj_m_h["month_start"] = [base_ts + pd.DateOffset(months=int(b)) for b in inj_m_h["bin_id"]]
+
+        max_fut_bin = int(np.max(target_days) // 30.0)
+        fut_bins = list(range(cur_bin + 1, max(max_fut_bin + 1, cur_bin + 2)))
+        fut_inj_rows: List[Dict[str, Any]] = []
+        fut_obs_rows: List[Dict[str, Any]] = []
+        for b in fut_bins:
+            ts_b = base_ts + pd.DateOffset(months=int(b))
+            i_row: Dict[str, Any] = {"bin_id": b, "month_start": ts_b}
+            for w in inj_wells:
+                i_row[f"tot_inj_rate::{w}"] = frozen_inj_vals[w]
+            fut_inj_rows.append(i_row)
+            for w in wells:
+                fut_obs_rows.append(
+                    {
+                        "well": w,
+                        "bin_id": b,
+                        "month_start": ts_b,
+                        "days_in_period": 30.0,
+                        "liq_rate_obs": np.nan,
+                        "oil_rate_obs": np.nan,
+                        "water_rate_obs": np.nan,
+                        "wc_obs": np.nan,
+                    }
+                )
+        inj_all_h = pd.concat([inj_m_h, pd.DataFrame(fut_inj_rows)], ignore_index=True)
+        obs_all_h = pd.concat([obs_m_h, pd.DataFrame(fut_obs_rows)], ignore_index=True)
+
+        fc = model.predict_open_loop(
+            obs_all_h,
+            inj_all_h,
+            eval_wells=wells,
+            t_cut=origin_ts,
+            frozen_inj=True,
+        )
+        # Ensure anchor bin at last_fit_bin exists via fallback to latest obs if empty
+        for w in wells:
+            fw = fc.loc[fc["well"] == w].sort_values("month_start")
+            if fw.empty:
+                last_obs = obs_h.loc[obs_h["well"] == w].tail(1)
+                o_val = float(last_obs["oil_rate_sm3d"].iloc[0]) if not last_obs.empty else 0.0
+                wc_val = float(last_obs["wc_frac"].iloc[0]) if not last_obs.empty else 0.0
+                for d_t in target_days:
+                    pred_rows.append(
+                        {"well": w, "origin_days": d_orig_f, "days": float(d_t), "oil_P50": o_val, "wc_P50": wc_val}
+                    )
+                continue
+            fw_days = np.array([float(b * 30.0 + 15.0) for b in fut_bins[: len(fw)]], dtype=np.float64)
+            o_interp = np.maximum(
+                np.interp(target_days, fw_days, fw["oil_rate_sim"].fillna(0.0).to_numpy(dtype=np.float64)), 0.0
+            )
+            wc_interp = np.clip(
+                np.interp(target_days, fw_days, fw["wc_sim"].fillna(0.0).to_numpy(dtype=np.float64)), 0.0, 1.0
+            )
+            for d_t, o_v, wc_v in zip(target_days, o_interp, wc_interp):
+                pred_rows.append(
+                    {"well": w, "origin_days": d_orig_f, "days": float(d_t), "oil_P50": float(o_v), "wc_P50": float(wc_v)}
+                )
+    del last_fit_bin
+    return pd.DataFrame(pred_rows)
+
+
 def _fit_predict_arps_dca(
     obs_df: pd.DataFrame,
     origin_days: float,
@@ -443,13 +569,14 @@ def run_egg_mode1_open_loop(
         scoreboard_rows.append(row)
         per_well_frames.append(pw)
 
-    # 1. OPM Prior (N=20, equal weights)
+    # 1. OPM Prior (equal weights)
+    n_prior = len(prior_frozen_summaries)
     t0 = time.perf_counter()
     prior_agg = aggregate_ensemble_forecast(prior_frozen_summaries, weights=None, producers=wells)
     prior_agg = prior_agg.loc[prior_agg["days"] > float(t_cut_days)].reset_index(drop=True)
-    _record("OPM Prior (N=20)", prior_agg, time.perf_counter() - t0)
+    _record(f"OPM Prior (N={n_prior})", prior_agg, time.perf_counter() - t0)
 
-    # 2. OPM Pre-T_cut Posterior (N=20, strictly pre-T_cut weights)
+    # 2. OPM Pre-T_cut Posterior (strictly pre-T_cut weights)
     t0 = time.perf_counter()
     weights_df = compute_pre_tcut_posterior_weights(
         obs_df, prior_frozen_summaries, t_cut_days=t_cut_days, temperature=temperature, producers=wells
@@ -457,7 +584,7 @@ def run_egg_mode1_open_loop(
     w_map = dict(zip(weights_df["realization_id"].astype(int), weights_df["weight"].astype(float)))
     post_agg = aggregate_ensemble_forecast(prior_frozen_summaries, weights=w_map, producers=wells)
     post_agg = post_agg.loc[post_agg["days"] > float(t_cut_days)].reset_index(drop=True)
-    _record("OPM Pre-T_cut Posterior (N=20)", post_agg, time.perf_counter() - t0)
+    _record(f"OPM Pre-T_cut Posterior (N={n_prior})", post_agg, time.perf_counter() - t0)
 
     # 3. Optional OPM Oracle-Geology (diagnostic ceiling)
     if oracle_geology_summary is not None:
@@ -580,6 +707,60 @@ def _build_rolling_features(
     return pd.DataFrame(rows).sort_values(["well", "days"]).reset_index(drop=True)
 
 
+def _build_causal_3d_sequences(
+    obs_df: pd.DataFrame,
+    inj_df: pd.DataFrame,
+    meta_df: pd.DataFrame,
+    seq_len: int = 12,
+    wells: Sequence[str] = EGG_PRODUCERS,
+) -> np.ndarray:
+    """Build strictly causal 3D sequences ``(N, seq_len, n_seq_feats)`` per ``(well, origin_days)``.
+
+    For each row in ``meta_df`` with ``(well, origin_days)``, extracts the lookback window
+    ending at ``origin_days`` (inclusive), left-padded with step 0 when fewer than
+    ``seq_len`` history steps exist. Zero future values are ever read.
+    """
+    inj_total = (
+        inj_df.pivot_table(index="days", columns="well", values="winj_rate_sm3d", aggfunc="mean")
+        .fillna(0.0)
+        .sum(axis=1)
+        .sort_index()
+    )
+    # Pre-index each producer's strictly ordered feature matrix by days.
+    per_well_mat: Dict[str, np.ndarray] = {}
+    per_well_idx: Dict[str, Dict[float, int]] = {}
+    for wi, w in enumerate(wells):
+        gw = obs_df.loc[obs_df["well"] == w].sort_values("days").reset_index(drop=True)
+        d_arr = gw["days"].to_numpy(dtype=np.float64)
+        oil = np.maximum(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
+        wc = np.clip(gw["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
+        liq = np.maximum(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
+        inj = np.array([float(inj_total.get(d, 0.0)) for d in d_arr], dtype=np.float64)
+        w_col = np.full(len(d_arr), float(wi), dtype=np.float64)
+        per_well_mat[w] = np.column_stack([oil, wc, liq, inj, d_arr, w_col])
+        per_well_idx[w] = {float(d): i for i, d in enumerate(d_arr)}
+
+    n_rows = len(meta_df)
+    n_feats = 6
+    out = np.zeros((n_rows, int(seq_len), n_feats), dtype=np.float64)
+    w_arr = meta_df["well"].to_numpy()
+    orig_arr = meta_df["origin_days"].to_numpy(dtype=np.float64)
+
+    for r_i in range(n_rows):
+        w = str(w_arr[r_i])
+        d_orig = float(orig_arr[r_i])
+        mat = per_well_mat[w]
+        end_i = per_well_idx[w][d_orig]
+        start_i = end_i - int(seq_len) + 1
+        if start_i >= 0:
+            out[r_i] = mat[start_i : end_i + 1]
+        else:
+            pad_n = -start_i
+            out[r_i, :pad_n] = mat[0]
+            out[r_i, pad_n:] = mat[0 : end_i + 1]
+    return out
+
+
 def _train_predict_torch_quantile(
     model_cls: Any,
     X_tr: np.ndarray,
@@ -590,22 +771,25 @@ def _train_predict_torch_quantile(
     seq_len: int = 1,
     wc_residual_bound: Optional[float] = None,
 ) -> np.ndarray:
-    """Lightweight deterministic torch quantile trainer for Egg rolling tabular/sequence windows."""
+    """Deterministic torch quantile trainer for Egg rolling 3D sequence (or 2D tabular) windows."""
     import torch
 
     seed_everything(seed, deterministic=True)
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def _to_seq(arr: np.ndarray) -> torch.Tensor:
+        a = np.asarray(arr, dtype=np.float32)
+        if a.ndim == 3:
+            return torch.tensor(a, dtype=torch.float32, device=device)
         if seq_len <= 1:
-            return torch.tensor(arr, dtype=torch.float32, device=device).unsqueeze(1)
-        return torch.tensor(arr, dtype=torch.float32, device=device).reshape(arr.shape[0], seq_len, -1)
+            return torch.tensor(a, dtype=torch.float32, device=device).unsqueeze(1)
+        return torch.tensor(a, dtype=torch.float32, device=device).reshape(a.shape[0], seq_len, -1)
 
     xs_tr = _to_seq(X_tr)
-    stat_tr = torch.zeros((X_tr.shape[0], 1), dtype=torch.float32, device=device)
+    stat_tr = torch.zeros((xs_tr.shape[0], 1), dtype=torch.float32, device=device)
     yt = torch.tensor(np.asarray(y_tr, dtype=np.float32).reshape(-1), dtype=torch.float32, device=device)
     xs_te = _to_seq(X_te)
-    stat_te = torch.zeros((X_te.shape[0], 1), dtype=torch.float32, device=device)
+    stat_te = torch.zeros((xs_te.shape[0], 1), dtype=torch.float32, device=device)
 
     kwargs: Dict[str, Any] = {
         "n_seq_feats": xs_tr.shape[-1],
@@ -652,10 +836,49 @@ def _enforce_non_crossing(pred: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _estimate_pre_cutoff_well_corr(
+    wells: Sequence[str],
+    pre_obs_df: Optional[pd.DataFrame],
+    fallback_rho: float = 0.35,
+    min_overlap: int = 10,
+) -> np.ndarray:
+    """Estimate PSD cross-well correlation strictly from pre-cutoff oil rate changes/residuals."""
+    n_w = len(wells)
+    if pre_obs_df is None or pre_obs_df.empty or n_w < 2:
+        corr = np.full((n_w, n_w), float(fallback_rho), dtype=np.float64)
+        np.fill_diagonal(corr, 1.0)
+        return corr
+
+    val_col = "residual" if "residual" in pre_obs_df.columns else "oil_rate_sm3d"
+    piv = (
+        pre_obs_df.pivot_table(index="days", columns="well", values=val_col, aggfunc="mean")
+        .reindex(columns=list(wells))
+        .sort_index()
+    )
+    if val_col == "oil_rate_sm3d":
+        piv = piv.diff()
+    piv = piv.dropna(how="any")
+    if len(piv) < int(min_overlap):
+        corr = np.full((n_w, n_w), float(fallback_rho), dtype=np.float64)
+        np.fill_diagonal(corr, 1.0)
+        return corr
+
+    corr = piv.corr().fillna(0.0).to_numpy(dtype=np.float64)
+    corr = 0.5 * (corr + corr.T)
+    eigvals, eigvecs = np.linalg.eigh(corr)
+    eigvals = np.maximum(eigvals, 1e-4)
+    corr_psd = eigvecs @ np.diag(eigvals) @ eigvecs.T
+    d = np.sqrt(np.maximum(np.diag(corr_psd), 1e-12))
+    corr_psd = corr_psd / np.outer(d, d)
+    np.fill_diagonal(corr_psd, 1.0)
+    return corr_psd
+
+
 def _portfolio_mc_bands(
     pred_cal: pd.DataFrame,
     n_paths: int = 2000,
     seed: int = 2026,
+    pre_cutoff_obs: Optional[pd.DataFrame] = None,
 ) -> Dict[str, float]:
     """Compute correlated Portfolio MC P90/P50/P10 cumulative oil summary (kSm3)."""
     rng = np.random.default_rng(int(seed))
@@ -675,12 +898,9 @@ def _portfolio_mc_bands(
         p50_w.append(med)
         sd_w.append(max((hi - lo) / (2.0 * 1.28155), 1e-6))
 
-    n_w = len(wells)
-    # Mild positive cross-well correlation (rho=0.35) reflecting shared reservoir pressure/waterflood drive.
-    corr = np.full((n_w, n_w), 0.35, dtype=np.float64)
-    np.fill_diagonal(corr, 1.0)
+    corr = _estimate_pre_cutoff_well_corr(wells, pre_cutoff_obs, fallback_rho=0.35, min_overlap=10)
     L = np.linalg.cholesky(corr)
-    z = rng.standard_normal((n_paths, n_w)) @ L.T
+    z = rng.standard_normal((n_paths, len(wells))) @ L.T
     samples = np.maximum(np.array(p50_w)[None, :] + z * np.array(sd_w)[None, :], 0.0)
     tot = np.sum(samples, axis=1)
     return {
@@ -809,10 +1029,20 @@ def run_egg_mode2_rolling(
         h_preds["Last-30d Median"] = p_med
         rt_med = time.perf_counter() - t0
 
-        # Baseline 2: Rolling DCA (trend-damped persistence)
+        # Baseline 2: Rolling DCA (genuine per-origin causal exponential Arps decline fit <= origin_days)
         t0 = time.perf_counter()
-        dca_o = np.maximum(te_df["f_oil_cur"].to_numpy(dtype=np.float64) + 0.5 * te_df["f_oil_trend"].to_numpy(dtype=np.float64), 0.0)
-        dca_wc = np.clip(te_df["f_wc_cur"].to_numpy(dtype=np.float64) + 0.5 * np.maximum(te_df["f_wc_trend"].to_numpy(dtype=np.float64), 0.0), 0.0, 1.0)
+        dca_rows: List[pd.DataFrame] = []
+        for d_orig, grp in te_df.groupby("origin_days", sort=True):
+            t_days = np.sort(grp["days"].unique().astype(np.float64))
+            sub = _fit_predict_arps_dca(obs_df, float(d_orig), t_days, wells=wells)
+            sub["origin_days"] = float(d_orig)
+            dca_rows.append(sub[["well", "origin_days", "days", "oil_P50", "wc_P50"]])
+        dca_all = pd.concat(dca_rows, ignore_index=True) if dca_rows else pd.DataFrame(columns=["well", "origin_days", "days", "oil_P50", "wc_P50"])
+        dca_m = te_df[["well", "origin_days", "days"]].merge(
+            dca_all, on=["well", "origin_days", "days"], how="left"
+        )
+        dca_o = dca_m["oil_P50"].fillna(te_df["f_oil_r3"]).to_numpy(dtype=np.float64)
+        dca_wc = dca_m["wc_P50"].fillna(te_df["f_wc_r3"]).to_numpy(dtype=np.float64)
         p_dca = _make_pred_frame(
             np.column_stack([dca_o * 0.9, dca_o, dca_o * 1.1]),
             np.column_stack([dca_wc - 0.05, dca_wc, dca_wc + 0.05]),
@@ -820,12 +1050,15 @@ def run_egg_mode2_rolling(
         h_preds["Rolling DCA"] = p_dca
         rt_dca = time.perf_counter() - t0
 
-        # Baseline 3: Rolling CRMP+Koval (fit strictly <= t_cut_days)
+        # Baseline 3: Rolling CRMP+Koval (fit strictly <= t_cut_days, rolling origin forecast with frozen 30d inj)
         t0 = time.perf_counter()
-        blind_days = np.array(sorted(te_df["days"].unique()), dtype=np.float64)
-        crmp_ol = _fit_predict_crmp_koval_open_loop(obs_df, inj_df, float(t_cut_days), blind_days, wells=wells)
-        crmp_m = te_df[["well", "days", "date", "dt_days", "y_oil", "y_wc"]].merge(
-            crmp_ol[["well", "days", "oil_P50", "wc_P50"]], on=["well", "days"], how="left"
+        crmp_roll = _fit_predict_crmp_koval_rolling_origin(
+            obs_df, inj_df, float(t_cut_days), te_df, wells=wells
+        )
+        crmp_m = te_df[["well", "origin_days", "days"]].merge(
+            crmp_roll[["well", "origin_days", "days", "oil_P50", "wc_P50"]],
+            on=["well", "origin_days", "days"],
+            how="left",
         )
         co = crmp_m["oil_P50"].fillna(te_df["f_oil_r3"]).to_numpy(dtype=np.float64)
         cw = crmp_m["wc_P50"].fillna(te_df["f_wc_r3"]).to_numpy(dtype=np.float64)
@@ -860,8 +1093,15 @@ def run_egg_mode2_rolling(
         h_preds["Q-HistGBR"] = p_gbr
         rt_gbr = time.perf_counter() - t0
 
-        # Model 5 & 6: Q-GRU & Q-TCN (multi-seed averaged)
+        # Model 5 & 6: Q-GRU & Q-TCN (multi-seed averaged, true 3D causal sequences seq_len=12)
         t0 = time.perf_counter()
+        X_seq_tr_raw = _build_causal_3d_sequences(obs_df, inj_df, tr_full, seq_len=12, wells=wells)
+        X_seq_te_raw = _build_causal_3d_sequences(obs_df, inj_df, te_df, seq_len=12, wells=wells)
+        seq_mu = np.mean(X_seq_tr_raw, axis=(0, 1), keepdims=True)
+        seq_sd = np.maximum(np.std(X_seq_tr_raw, axis=(0, 1), keepdims=True), 1e-6)
+        X_seq_tr = (X_seq_tr_raw - seq_mu) / seq_sd
+        X_seq_te = (X_seq_te_raw - seq_mu) / seq_sd
+
         gru_o_list, gru_w_list = [], []
         tcn_o_list, tcn_w_list = [], []
         oil_scale = max(float(np.std(y_oil_tr - oil_base_tr)), 1.0)
@@ -870,13 +1110,13 @@ def run_egg_mode2_rolling(
 
         for s in seeds:
             go = _train_predict_torch_quantile(
-                SingleTargetQuantileGRU, X_tr, y_oil_res_tr, X_te, seed=int(s), max_epochs=max_epochs
+                SingleTargetQuantileGRU, X_seq_tr, y_oil_res_tr, X_seq_te, seed=int(s), max_epochs=max_epochs
             )
             gw = _train_predict_torch_quantile(
                 SingleTargetQuantileGRU,
-                X_tr,
+                X_seq_tr,
                 y_wc_res_tr,
-                X_te,
+                X_seq_te,
                 seed=int(s) + 100,
                 max_epochs=max_epochs,
                 wc_residual_bound=wc_bound,
@@ -885,13 +1125,13 @@ def run_egg_mode2_rolling(
             gru_w_list.append(wc_base_te[:, None] + gw)
 
             to = _train_predict_torch_quantile(
-                SingleTargetQuantileTCN, X_tr, y_oil_res_tr, X_te, seed=int(s) + 200, max_epochs=max_epochs
+                SingleTargetQuantileTCN, X_seq_tr, y_oil_res_tr, X_seq_te, seed=int(s) + 200, max_epochs=max_epochs
             )
             tw = _train_predict_torch_quantile(
                 SingleTargetQuantileTCN,
-                X_tr,
+                X_seq_tr,
                 y_wc_res_tr,
-                X_te,
+                X_seq_te,
                 seed=int(s) + 300,
                 max_epochs=max_epochs,
                 wc_residual_bound=wc_bound,
@@ -909,9 +1149,16 @@ def run_egg_mode2_rolling(
         h_preds["Q-TCN"] = p_tcn
         rt_nn = time.perf_counter() - t0
 
-        # Model 7: Ensemble (50/25/25: HistGBR / GRU / TCN)
-        o_ens = 0.50 * o_gbr_q + 0.25 * o_gru + 0.25 * o_tcn
-        w_ens = 0.50 * wc_gbr_q + 0.25 * w_gru + 0.25 * w_tcn
+        # Model 7: Ensemble aligned with volve-forecast weights (GRU / TCN / HistGBR)
+        # Oil (H=30d, 90d) and H=30d WC: 50% GRU / 25% TCN / 25% HistGBR
+        # H=90d WC: 25% GRU / 25% TCN / 50% HistGBR + bounded +/-0.15 residual
+        o_ens = 0.50 * o_gru + 0.25 * o_tcn + 0.25 * o_gbr_q
+        if int(h_days) >= 90:
+            w_ens = 0.25 * w_gru + 0.25 * w_tcn + 0.50 * wc_gbr_q
+            wc_blend_label = "GRU/TCN/HistGBR=0.25/0.25/0.50"
+        else:
+            w_ens = 0.50 * w_gru + 0.25 * w_tcn + 0.25 * wc_gbr_q
+            wc_blend_label = "GRU/TCN/HistGBR=0.50/0.25/0.25"
         p_ens_raw = _make_pred_frame(o_ens, w_ens)
         # Strictly causal H-day CQR + ACI calibration
         cqr_in = p_ens_raw.rename(
@@ -944,8 +1191,9 @@ def run_egg_mode2_rolling(
             )
         )
         h_preds["Ensemble (50/25/25) CQR+ACI"] = p_ens_cal
+        pre_obs_for_corr = obs_df.loc[(obs_df["days"] <= float(t_cut_days)) & (obs_df["well"].isin(wells))].copy()
         mc_summary[f"H={int(h_days)}d"] = _portfolio_mc_bands(
-            p_ens_cal, n_paths=n_mc_paths, seed=int(seeds[0]) + int(h_days)
+            p_ens_cal, n_paths=n_mc_paths, seed=int(seeds[0]) + int(h_days), pre_cutoff_obs=pre_obs_for_corr
         )
 
         # Optional pre-computed OPM Rolling 90d Posterior panel
@@ -968,6 +1216,9 @@ def run_egg_mode2_rolling(
             )
             row["horizon_days"] = int(h_days)
             row["model"] = name
+            if name == "Ensemble (50/25/25) CQR+ACI":
+                row["oil_blend_weights"] = "GRU/TCN/HistGBR=0.50/0.25/0.25"
+                row["wc_blend_weights"] = wc_blend_label
             all_scoreboard_rows.append(row)
             pw["horizon_days"] = int(h_days)
             pw["model"] = name
@@ -995,11 +1246,33 @@ def run_egg_mode2_rolling(
 # ---------------------------------------------------------------------------
 
 
+def _load_realization_csvs(summary_dir: Path, pattern: str) -> Dict[int, pd.DataFrame]:
+    """Load realization summary CSVs matching ``pattern`` (e.g. ``prior_frozen_r*.csv``)."""
+    import re
+
+    out: Dict[int, pd.DataFrame] = {}
+    for p in sorted(summary_dir.glob(pattern)):
+        m = re.search(r"_r(\d+)\.csv$", p.name)
+        if not m:
+            continue
+        rid = int(m.group(1))
+        out[rid] = pd.read_csv(p)
+    return out
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run Egg Model OPM Twin-Experiment Mode 1 & Mode 2 benchmarks."
     )
     parser.add_argument("--egg-dir", type=Path, default=Path("outputs/egg"))
+    parser.add_argument(
+        "--from-summaries",
+        type=Path,
+        default=None,
+        help="Load pre-computed plain CSV summaries (egg_observed_panel.csv, egg_injector_panel.csv, prior_frozen_r*.csv, etc.).",
+    )
+    parser.add_argument("--t-cut-days", type=int, default=EGG_TCUT_DAYS)
+    parser.add_argument("--step-days", type=int, default=EGG_STEP_DAYS)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44, 45, 46])
     parser.add_argument("--max-epochs", type=int, default=60)
     parser.add_argument("--smoke", action="store_true", help="Run fast synthetic smoke benchmark (<10s).")
@@ -1029,8 +1302,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             n_mc_paths=500,
         )
         m1["scoreboard"].to_csv(out_dir / "egg_mode1_scoreboard.csv", index=False)
-        m2["scoreboard"].to_csv(out_dir / "egg_mode2_scoreboard.csv", index=False)
+        m1["per_well"].to_csv(out_dir / "egg_mode1_per_well.csv", index=False)
         m1["posterior_weights"].to_csv(out_dir / "egg_posterior_weights.csv", index=False)
+        m2["scoreboard"].to_csv(out_dir / "egg_mode2_scoreboard.csv", index=False)
+        m2["per_well"].to_csv(out_dir / "egg_mode2_per_well.csv", index=False)
+        m2["cv_summary"].to_csv(out_dir / "egg_mode2_cv.csv", index=False)
+        pd.DataFrame.from_dict(m2["portfolio_mc"], orient="index").reset_index().rename(
+            columns={"index": "horizon"}
+        ).to_csv(out_dir / "egg_portfolio_mc.csv", index=False)
         print(
             f"[SMOKE OK] Mode 1 drift={m1['max_conservation_drift_ksm3']:.6f} kSm3 | "
             f"Mode 2 drift={m2['max_conservation_drift_ksm3']:.6f} kSm3 | "
@@ -1038,9 +1317,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 0
 
+    if args.from_summaries is not None:
+        sdir = Path(args.from_summaries)
+        obs_path = sdir / "egg_observed_panel.csv"
+        inj_path = sdir / "egg_injector_panel.csv"
+        if not obs_path.is_file() or not inj_path.is_file():
+            raise FileNotFoundError(
+                f"Expected egg_observed_panel.csv and egg_injector_panel.csv in {sdir}"
+            )
+        obs_df = pd.read_csv(obs_path)
+        inj_df = pd.read_csv(inj_path)
+        prior_frozen = _load_realization_csvs(sdir, "prior_frozen_r*.csv")
+        if not prior_frozen:
+            raise FileNotFoundError(f"No prior_frozen_r*.csv files found in {sdir}")
+        oracle_geo_path = sdir / "oracle_geology_frozen.csv"
+        oracle_geo = pd.read_csv(oracle_geo_path) if oracle_geo_path.is_file() else None
+        prior_oracle_inj = _load_realization_csvs(sdir, "prior_oracle_inj_r*.csv") or None
+        roll90_path = sdir / "opm_rolling_90d_posterior.csv"
+        roll90_df = pd.read_csv(roll90_path) if roll90_path.is_file() else None
+
+        m1 = run_egg_mode1_open_loop(
+            obs_df,
+            inj_df,
+            prior_frozen,
+            t_cut_days=int(args.t_cut_days),
+            oracle_geology_summary=oracle_geo,
+            prior_oracle_inj_summaries=prior_oracle_inj,
+        )
+        m2 = run_egg_mode2_rolling(
+            obs_df,
+            inj_df,
+            t_cut_days=int(args.t_cut_days),
+            horizons_days=(30, 90),
+            step_days=int(args.step_days),
+            seeds=tuple(int(s) for s in args.seeds),
+            max_epochs=int(args.max_epochs),
+            opm_rolling_90d_panel=roll90_df,
+        )
+        m1["scoreboard"].to_csv(out_dir / "egg_mode1_scoreboard.csv", index=False)
+        m1["per_well"].to_csv(out_dir / "egg_mode1_per_well.csv", index=False)
+        m1["posterior_weights"].to_csv(out_dir / "egg_posterior_weights.csv", index=False)
+        m2["scoreboard"].to_csv(out_dir / "egg_mode2_scoreboard.csv", index=False)
+        m2["per_well"].to_csv(out_dir / "egg_mode2_per_well.csv", index=False)
+        m2["cv_summary"].to_csv(out_dir / "egg_mode2_cv.csv", index=False)
+        pd.DataFrame.from_dict(m2["portfolio_mc"], orient="index").reset_index().rename(
+            columns={"index": "horizon"}
+        ).to_csv(out_dir / "egg_portfolio_mc.csv", index=False)
+        print(
+            f"[FROM-SUMMARIES OK] Mode 1 drift={m1['max_conservation_drift_ksm3']:.6f} kSm3 | "
+            f"Mode 2 drift={m2['max_conservation_drift_ksm3']:.6f} kSm3 | "
+            f"outputs -> {out_dir}"
+        )
+        return 0
+
     raise SystemExit(
         "Full Egg OPM benchmark requires pre-computed OPM summary CSVs from Colab. "
-        "Pass --smoke for local synthetic verification."
+        "Pass --from-summaries <dir> or --smoke for local synthetic verification."
     )
 
 

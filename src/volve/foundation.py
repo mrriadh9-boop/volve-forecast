@@ -132,11 +132,17 @@ def predict_chronos3_rolling(
     device: str = "auto",
     quantiles: Sequence[float] = (0.1, 0.5, 0.9),
     max_context_steps: int = 512,
+    keep_final_step_only: bool = True,
 ) -> pd.DataFrame:
     """Run strictly zero-future-leakage rolling forecasts with ``Chronos3Pipeline.predict_df``.
 
     Always invokes ``predict_df`` with **no ``future_df``**. Accepts an injected
     ``pipeline`` for deterministic CI unit testing without network downloads.
+
+    Emits ``horizon_step`` (``1..horizon_steps`` per ``(origin_date, well)``). When
+    ``keep_final_step_only=True`` (default), retains strictly the exact
+    ``horizon_steps``-ahead forecast so overlapping rolling origins never mix
+    intermediate horizons on the same ``(well, date)``.
     """
     if horizon_steps <= 0:
         raise ValueError(f"horizon_steps must be positive, got {horizon_steps}.")
@@ -215,13 +221,35 @@ def predict_chronos3_rolling(
             }
         )
         merged = oil_part.merge(wc_part, on=["well", "date"], how="inner")
+        merged = merged.sort_values(["well", "date"]).reset_index(drop=True)
+        merged["horizon_step"] = merged.groupby("well").cumcount() + 1
+        if keep_final_step_only:
+            merged = merged.loc[merged["horizon_step"] == int(horizon_steps)].reset_index(drop=True)
         all_rows.append(merged)
 
     if not all_rows:
         return pd.DataFrame(
-            columns=["origin_date", "well", "date", "oil_P90", "oil_P50", "oil_P10", "wc_P90", "wc_P50", "wc_P10"]
+            columns=[
+                "origin_date",
+                "well",
+                "date",
+                "horizon_step",
+                "oil_P90",
+                "oil_P50",
+                "oil_P10",
+                "wc_P90",
+                "wc_P50",
+                "wc_P10",
+            ]
         )
-    return pd.concat(all_rows, ignore_index=True).sort_values(["origin_date", "well", "date"]).reset_index(drop=True)
+    out = pd.concat(all_rows, ignore_index=True).sort_values(["origin_date", "well", "date"]).reset_index(drop=True)
+    if keep_final_step_only:
+        dups = int(out.duplicated(subset=["well", "date"]).sum())
+        if dups > 0:
+            raise AssertionError(
+                f"Duplicate (well, date) rows detected with keep_final_step_only=True ({dups} duplicates)."
+            )
+    return out
 
 
 def score_foundation_challenger(
@@ -232,7 +260,11 @@ def score_foundation_challenger(
     oil_col: str = "oil_rate_sm3d",
     wc_col: str = "wc_frac",
 ) -> Dict[str, Any]:
-    """Score a foundation challenger rolling forecast against observed producer rates and water cut."""
+    """Score a foundation challenger rolling forecast against observed producer rates and water cut.
+
+    Computes equal-well macro ``oil_wape_pct`` and ``wc_mae_pts`` (matching Volve and Egg
+    scoreboards) alongside ``oil_wape_vol_weighted_pct``.
+    """
     p = pred_df.copy()
     o = obs_df.copy()
     p["date"] = pd.to_datetime(p["date"])
@@ -251,8 +283,22 @@ def score_foundation_challenger(
     w90 = merged["wc_P90"].to_numpy(dtype=np.float64)
     w10 = merged["wc_P10"].to_numpy(dtype=np.float64)
 
-    wape = 100.0 * float(np.sum(np.abs(p_o - y_o)) / max(np.sum(np.abs(y_o)), 1e-9))
-    wc_mae_pts = 100.0 * float(np.mean(np.abs(p_w - y_w)))
+    # Equal-well macro metrics matching Volve and Egg scoreboards
+    per_well_wape: List[float] = []
+    per_well_wc_mae: List[float] = []
+    for _well, gw in merged.groupby("well", sort=True):
+        yw_o = gw[oil_col].to_numpy(dtype=np.float64)
+        pw_o = gw["oil_P50"].to_numpy(dtype=np.float64)
+        yw_w = gw[wc_col].to_numpy(dtype=np.float64)
+        pw_w = gw["wc_P50"].to_numpy(dtype=np.float64)
+        per_well_wape.append(
+            100.0 * float(np.sum(np.abs(pw_o - yw_o)) / max(float(np.sum(np.abs(yw_o))), 1e-9))
+        )
+        per_well_wc_mae.append(100.0 * float(np.mean(np.abs(pw_w - yw_w))))
+
+    oil_wape_macro = float(np.mean(per_well_wape))
+    oil_wape_vol = 100.0 * float(np.sum(np.abs(p_o - y_o)) / max(float(np.sum(np.abs(y_o))), 1e-9))
+    wc_mae_macro_pts = float(np.mean(per_well_wc_mae))
     oil_cov = 100.0 * float(np.mean((y_o >= o90) & (y_o <= o10)))
     wc_cov = 100.0 * float(np.mean((y_w >= w90) & (y_w <= w10)))
 
@@ -260,8 +306,9 @@ def score_foundation_challenger(
         "model": str(model_name),
         "horizon_days": int(horizon_days),
         "n_rows": int(len(merged)),
-        "oil_wape_pct": wape,
-        "wc_mae_pts": wc_mae_pts,
+        "oil_wape_pct": oil_wape_macro,
+        "oil_wape_vol_weighted_pct": oil_wape_vol,
+        "wc_mae_pts": wc_mae_macro_pts,
         "oil_cov_80_pct": oil_cov,
         "oil_winkler_80": winkler_interval_score(y_o, o90, o10, alpha=0.20),
         "wc_cov_80_pct": wc_cov,

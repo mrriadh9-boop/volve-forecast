@@ -8,12 +8,14 @@ import pytest
 
 from volve.egg_benchmark import generate_synthetic_egg_dataset
 from volve.opm_egg import (
+    EGG_FIELD_SUMMARY_VECTORS,
     EGG_INJECTORS,
     EGG_PRIOR_REALIZATIONS,
     EGG_PRODUCERS,
     EGG_START_DATE,
     EGG_TCUT_DAYS,
     EGG_TRUTH_REALIZATION,
+    EGG_WELL_SUMMARY_VECTORS,
     POST_TCUT_FORECAST_MARKER,
     aggregate_ensemble_forecast,
     build_egg_realization_deck,
@@ -24,6 +26,7 @@ from volve.opm_egg import (
     verify_egg_deck_zero_leakage,
     verify_egg_obs_conservation,
 )
+from volve.opm_norne import format_eclipse_date
 
 
 def _write_minimal_base_deck(path):
@@ -76,6 +79,7 @@ def test_generate_egg_injection_schedule_deterministic_and_bounded():
 def test_build_egg_deck_and_zero_leakage_guard(tmp_path):
     base = _write_minimal_base_deck(tmp_path / "BASE.DATA")
     sched = generate_egg_injection_schedule(total_days=300, step_days=10, change_interval_days=60, seed=7)
+    expected_start = format_eclipse_date(pd.Timestamp(sched["date"].iloc[0]).date())
     out_deck = tmp_path / "EGG_R1_BLIND.DATA"
     build_egg_realization_deck(
         base_deck_path=base,
@@ -86,7 +90,17 @@ def test_build_egg_deck_and_zero_leakage_guard(tmp_path):
         frozen_post_tcut=True,
     )
     text = out_deck.read_text(encoding="utf-8")
+    lines = [ln.strip() for ln in text.splitlines()]
     assert "PERM1_ECL.INC" in text
+    assert "PERM0_ECL.INC" not in text
+    assert expected_start in text
+    assert "500.0 /" in text
+    assert "420.0 /" not in text
+    for wvec in EGG_WELL_SUMMARY_VECTORS:
+        idx = lines.index(wvec)
+        assert lines[idx + 1] == "/", f"Well summary vector {wvec} must be followed by '/'"
+    for fvec in EGG_FIELD_SUMMARY_VECTORS:
+        assert fvec in lines
     assert POST_TCUT_FORECAST_MARKER in text
     res = verify_egg_deck_zero_leakage(out_deck, frozen_post_tcut=True)
     assert res["ok"] is True
@@ -97,11 +111,58 @@ def test_build_egg_deck_and_zero_leakage_guard(tmp_path):
     leaked = tmp_path / "EGG_R1_LEAKED.DATA"
     leaked_text = text.replace(
         POST_TCUT_FORECAST_MARKER,
-        POST_TCUT_FORECAST_MARKER + "\nWCONINJE\n  'INJECT1' 'WATER' 'OPEN' 'RATE' 99.0 1* 420.0 /\n/",
+        POST_TCUT_FORECAST_MARKER + "\nWCONINJE\n  'INJECT1' 'WATER' 'OPEN' 'RATE' 99.0 1* 500.0 /\n/",
     )
     leaked.write_text(leaked_text, encoding="utf-8")
     with pytest.raises(AssertionError, match="Post-T_cut leakage"):
         verify_egg_deck_zero_leakage(leaked, frozen_post_tcut=True)
+
+
+def test_build_egg_deck_rewrites_start_and_mdarcy_include(tmp_path):
+    base = tmp_path / "EGG_MDARCY.DATA"
+    base.write_text(
+        "\n".join(
+            [
+                "RUNSPEC",
+                "START",
+                "  1 JAN 2000 /",
+                "DIMENS",
+                "  60 60 7 /",
+                "OIL",
+                "WATER",
+                "METRIC",
+                "GRID",
+                "INCLUDE",
+                "  'mDARCY.INC' /",
+                "INCLUDE",
+                "  'ACTNUM.INC' /",
+                "SUMMARY",
+                "SCHEDULE",
+                "END",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sched = generate_egg_injection_schedule(
+        start_date="2010-01-01", total_days=120, step_days=10, change_interval_days=60, seed=3
+    )
+    out_deck = tmp_path / "EGG_R2.DATA"
+    build_egg_realization_deck(
+        base_deck_path=base,
+        perm_include_path="PERM/PERM2_ECL.INC",
+        output_deck_path=out_deck,
+        schedule_df=sched,
+        t_cut_days=60,
+        frozen_post_tcut=True,
+    )
+    text = out_deck.read_text(encoding="utf-8")
+    assert "1 JAN 2000" not in text
+    assert format_eclipse_date(pd.Timestamp(sched["date"].iloc[0]).date()) in text
+    assert "mDARCY.INC" not in text
+    assert "PERM/PERM2_ECL.INC" in text
+    assert "ACTNUM.INC" in text
+    assert text.count("PERM/PERM2_ECL.INC") == 1
 
 
 def test_posterior_weights_invariant_to_post_tcut_perturbations():

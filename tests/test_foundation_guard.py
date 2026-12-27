@@ -151,3 +151,43 @@ def test_predict_chronos3_rolling_never_passes_future_df_and_bounds_quantiles():
     assert score["model"] == "chronos-3-mini"
     assert score["n_rows"] == len(pred)
     assert np.isfinite(score["oil_wape_pct"])
+    assert np.isfinite(score["oil_wape_vol_weighted_pct"])
+    assert (pred["horizon_step"] == 3).all()
+
+
+def test_predict_chronos3_rolling_multi_origin_keep_final_step_only():
+    panel = _sample_panel()
+    origins = [
+        pd.Timestamp("2020-01-31"),
+        pd.Timestamp("2020-02-10"),
+        pd.Timestamp("2020-02-20"),
+    ]
+    mock = _MockChronos3Pipeline(invert_wc=False)
+    pred = predict_chronos3_rolling(
+        panel,
+        origins=origins,
+        horizon_steps=3,
+        well_col="well",
+        date_col="date",
+        oil_col="oil_rate_sm3d",
+        wc_col="wc_frac",
+        pipeline=mock,
+        keep_final_step_only=True,
+    )
+    assert len(pred) == len(origins) * 2  # 2 wells, 1 final step per origin
+    assert (pred["horizon_step"] == 3).all()
+    assert pred.duplicated(subset=["well", "date"]).sum() == 0
+
+    pred_all = predict_chronos3_rolling(
+        panel,
+        origins=origins,
+        horizon_steps=3,
+        well_col="well",
+        date_col="date",
+        oil_col="oil_rate_sm3d",
+        wc_col="wc_frac",
+        pipeline=mock,
+        keep_final_step_only=False,
+    )
+    assert len(pred_all) == len(origins) * 2 * 3
+    assert set(pred_all["horizon_step"]) == {1, 2, 3}
