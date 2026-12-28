@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares, minimize
+from scipy.signal import lfilter
 
 from volve.evaluation import atomic_save_csv, atomic_write_json
 from volve.physics import KovalFractionalFlowModel
@@ -56,6 +57,7 @@ class OptimizationConfig:
     block_size_steps: Optional[int] = None
     l2_f_reg: float = 1e-3
     seed: int = 2026
+    point_estimate_only: bool = False
 
     def __post_init__(self) -> None:
         if self.horizon_days < 1:
@@ -236,6 +238,11 @@ def _crmp_bases(dt_vec: np.ndarray, inj_mat: np.ndarray, tau: float) -> Tuple[np
     b_mat = np.zeros((t_len, n_inj), dtype=np.float64)
     e_vec[0] = 1.0
     tau_safe = max(float(tau), 1e-6)
+    if t_len > 1 and np.allclose(dt_vec[1:], dt_vec[1], rtol=1e-9, atol=1e-9):
+        a = float(np.exp(-max(float(dt_vec[1]), 0.0) / tau_safe))
+        e_vec[:] = a ** np.arange(t_len, dtype=np.float64)
+        b_mat[1:] = lfilter([1.0 - a], [1.0, -a], np.asarray(inj_mat[1:], dtype=np.float64), axis=0)
+        return e_vec, b_mat
     for k in range(1, t_len):
         a = float(np.exp(-max(float(dt_vec[k]), 0.0) / tau_safe))
         e_vec[k] = e_vec[k - 1] * a
@@ -903,12 +910,14 @@ def optimize_waterflood_allocation(
 
     lam = float(cfg.risk_aversion)
     alpha = float(cfg.cvar_alpha)
+    point_only = bool(cfg.point_estimate_only)
 
     def _risk_score(vals: np.ndarray) -> float:
-        mean_v = float(np.mean(vals))
-        if lam <= 0.0 or len(vals) == 1:
+        target_vals = vals[:1] if point_only else vals
+        mean_v = float(np.mean(target_vals))
+        if point_only or lam <= 0.0 or len(target_vals) == 1:
             return mean_v
-        return (1.0 - lam) * mean_v + lam * _cvar_value(vals, alpha)
+        return (1.0 - lam) * mean_v + lam * _cvar_value(target_vals, alpha)
 
     def _obj(x_flat: np.ndarray) -> float:
         x_mat = x_flat.reshape(k_blocks, n_inj)

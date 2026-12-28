@@ -426,3 +426,46 @@ def test_cli_optimize_subcommand_end_to_end_and_help(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0
     assert "--total-inj-cap" in proc.stdout
+
+
+def test_crmp_bases_lfilter_parity_and_point_estimate_only() -> None:
+    from volve.optimize import _crmp_bases
+
+    rng = np.random.default_rng(123)
+    t_len, n_inj = 45, 3
+    inj_mat = rng.uniform(20.0, 120.0, size=(t_len, n_inj))
+    dt_uniform = np.full(t_len, 10.0, dtype=np.float64)
+    # Perturb only index 0 (ignored by recurrence) to force the general loop path for parity comparison.
+    dt_loop_ref = dt_uniform.copy()
+    dt_loop_ref[0] = 10.0
+    tau = 85.0
+
+    # Manual exact reference loop.
+    a_ref = float(np.exp(-10.0 / tau))
+    e_ref = np.empty(t_len, dtype=np.float64)
+    b_ref = np.zeros((t_len, n_inj), dtype=np.float64)
+    e_ref[0] = 1.0
+    for k in range(1, t_len):
+        e_ref[k] = e_ref[k - 1] * a_ref
+        b_ref[k] = b_ref[k - 1] * a_ref + (1.0 - a_ref) * inj_mat[k]
+
+    e_fast, b_fast = _crmp_bases(dt_uniform, inj_mat, tau)
+    np.testing.assert_allclose(e_fast, e_ref, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(b_fast, b_ref, rtol=1e-11, atol=1e-11)
+
+    # point_estimate_only optimizes member 0 while returning full n_bootstrap member outcomes.
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    cfg = OptimizationConfig(
+        horizon_days=360,
+        step_days=10.0,
+        n_bootstrap=6,
+        risk_aversion=0.0,
+        point_estimate_only=True,
+        seed=2026,
+    )
+    res = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg)
+    assert len(res.member_outcomes_df) == 6
+    assert res.surrogate_summary["optimized_risk_obj_ksm3"] == pytest.approx(
+        float(res.member_outcomes_df["optimized_net_value_ksm3"].iloc[0]), rel=1e-12, abs=1e-12
+    )
+

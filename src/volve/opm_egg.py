@@ -1144,6 +1144,7 @@ def evaluate_egg_counterfactual_policies(
         }
         if surrogate_preds and name in surrogate_preds:
             sp = surrogate_preds[name]
+            row["surrogate_oil_mean_ksm3"] = float(sp.get("optimized_oil_mean_ksm3", np.nan))
             row["surrogate_delta_oil_ksm3"] = float(sp.get("delta_oil_mean_ksm3", np.nan))
             row["surrogate_p90_oil_ksm3"] = float(sp.get("optimized_oil_p90_ksm3", np.nan))
         if runtime_secs and name in runtime_secs:
