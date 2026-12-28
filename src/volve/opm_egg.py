@@ -957,6 +957,7 @@ def verify_counterfactual_deck_causality(
     inj_max_sm3d: float = 120.0,
     injectors: Sequence[str] = EGG_INJECTORS,
     tol: float = 1e-3,
+    equality_total_inj: bool = False,
 ) -> Dict[str, Any]:
     """Verify counterfactual deck preserves pre-``T_cut`` schedule and obeys post-``T_cut`` constraints."""
     p = Path(deck_path)
@@ -1040,6 +1041,12 @@ def verify_counterfactual_deck_causality(
                         f"Post-T_cut total injection {tot_rate:.3f} exceeds capacity "
                         f"{total_inj_cap_sm3d:.3f} (tol={tol})."
                     )
+                if equality_total_inj and len(active_rates) == len(inj_set):
+                    if abs(tot_rate - float(total_inj_cap_sm3d)) > float(tol):
+                        raise AssertionError(
+                            f"Post-T_cut total injection {tot_rate:.3f} violates equality cap "
+                            f"{total_inj_cap_sm3d:.3f} (tol={tol})."
+                        )
 
     return {
         "deck_path": str(p),

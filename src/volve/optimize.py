@@ -58,8 +58,15 @@ class OptimizationConfig:
     l2_f_reg: float = 1e-3
     seed: int = 2026
     point_estimate_only: bool = False
+    fractional_flow_model: str = "gentil_wor"  # "gentil_wor" | "koval"
+    equality_total_inj: bool = True
 
     def __post_init__(self) -> None:
+        if self.fractional_flow_model not in {"gentil_wor", "koval"}:
+            raise ValueError(
+                f"Unsupported fractional_flow_model={self.fractional_flow_model!r}. "
+                "Expected 'gentil_wor' or 'koval'."
+            )
         if self.horizon_days < 1:
             raise ValueError(f"horizon_days must be >= 1, got {self.horizon_days!r}.")
         if self.step_days is not None and self.step_days <= 0.0:
@@ -104,6 +111,10 @@ class SurrogateMember:
     use_allocated_inj: Dict[str, bool]
     producers: Tuple[str, ...]
     injectors: Tuple[str, ...]
+    wor_alpha: Dict[str, float] = field(default_factory=dict)
+    wor_beta: Dict[str, float] = field(default_factory=dict)
+    cum_liq_0: Dict[str, float] = field(default_factory=dict)
+    fractional_flow_model: str = "gentil_wor"
 
 
 @dataclass
@@ -175,19 +186,43 @@ def _project_capped_simplex(v: np.ndarray, cap: float) -> np.ndarray:
     return np.maximum(x - theta, 0.0)
 
 
-def _project_box_cap(x: np.ndarray, lo: np.ndarray, hi: np.ndarray, cap: float) -> np.ndarray:
-    """Exact projection onto ``{lo <= x <= hi, sum(x) <= cap}`` via bisection."""
+def _project_box_cap(
+    x: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    cap: float,
+    equality: bool = False,
+) -> np.ndarray:
+    """Exact projection onto ``{lo <= x <= hi, sum(x) <= cap}`` (or ``== cap`` when ``equality=True``)."""
     xc = np.clip(np.asarray(x, dtype=np.float64), lo, hi)
-    if float(np.sum(xc)) <= cap + 1e-12:
-        return xc
     if float(np.sum(lo)) > cap + 1e-9:
         raise ValueError(
             f"Infeasible capacity: sum(inj_min)={float(np.sum(lo)):.3f} > total_inj_cap={cap:.3f}."
         )
+    if equality:
+        if float(np.sum(hi)) < cap - 1e-9:
+            raise ValueError(
+                f"Infeasible equality capacity: sum(inj_max)={float(np.sum(hi)):.3f} < total_inj_cap={cap:.3f}."
+            )
+        if abs(float(np.sum(xc)) - cap) <= 1e-12:
+            return xc
+        lam_lo = float(np.min(xc - hi)) - 1.0
+        lam_hi = float(np.max(xc - lo)) + 1.0
+        for _ in range(80):
+            mid = 0.5 * (lam_lo + lam_hi)
+            s = float(np.sum(np.clip(xc - mid, lo, hi)))
+            if s > cap:
+                lam_lo = mid
+            else:
+                lam_hi = mid
+        return np.clip(xc - 0.5 * (lam_lo + lam_hi), lo, hi)
+
+    if float(np.sum(xc)) <= cap + 1e-12:
+        return xc
     # Find lambda >= 0 such that sum(clip(x - lambda, lo, hi)) == cap.
     lam_lo = 0.0
     lam_hi = float(np.max(xc - lo)) + 1.0
-    for _ in range(60):
+    for _ in range(80):
         mid = 0.5 * (lam_lo + lam_hi)
         s = float(np.sum(np.clip(xc - mid, lo, hi)))
         if s > cap:
@@ -203,23 +238,24 @@ def _project_schedule(
     hi: np.ndarray,
     cap: float,
     max_ramp: Optional[float],
+    equality: bool = False,
 ) -> np.ndarray:
-    """Project a ``(K, I)`` block schedule onto box, capacity, and optional ramp constraints."""
+    """Project a ``(K, I)`` block schedule onto box, capacity (ineq or eq), and optional ramp constraints."""
     k_blocks = x_mat.shape[0]
     out = x_mat.copy()
     for _ in range(8 if (max_ramp is not None and k_blocks > 1) else 1):
         for k in range(k_blocks):
-            out[k] = _project_box_cap(out[k], lo, hi, cap)
+            out[k] = _project_box_cap(out[k], lo, hi, cap, equality=equality)
         if max_ramp is None or k_blocks <= 1:
             break
         changed = False
         for k in range(1, k_blocks):
             lo_r = np.maximum(lo, out[k - 1] - max_ramp)
             hi_r = np.minimum(hi, out[k - 1] + max_ramp)
-            if float(np.sum(lo_r)) <= cap + 1e-9:
-                cand = _project_box_cap(out[k], lo_r, hi_r, cap)
+            if float(np.sum(lo_r)) <= cap + 1e-9 and (not equality or float(np.sum(hi_r)) >= cap - 1e-9):
+                cand = _project_box_cap(out[k], lo_r, hi_r, cap, equality=equality)
             else:
-                cand = _project_box_cap(np.clip(out[k], lo_r, hi_r), lo, hi, cap)
+                cand = _project_box_cap(np.clip(out[k], lo_r, hi_r), lo, hi, cap, equality=equality)
             if float(np.max(np.abs(cand - out[k]))) > 1e-8:
                 changed = True
             out[k] = cand
@@ -227,7 +263,7 @@ def _project_schedule(
             break
     # Final exact per-block box + capacity guarantee.
     for k in range(k_blocks):
-        out[k] = _project_box_cap(out[k], lo, hi, cap)
+        out[k] = _project_box_cap(out[k], lo, hi, cap, equality=equality)
     return out
 
 
@@ -330,6 +366,7 @@ class WaterfloodSurrogateEnsemble:
         self.cutoff_date: str = ""
         self.step_days: float = 10.0
         self.water_cost_ratio: float = 0.0
+        self.fractional_flow_model: str = "gentil_wor"
         self.frozen_inj_rates: Dict[str, float] = {}
         self.is_fitted: bool = False
 
@@ -340,6 +377,9 @@ class WaterfloodSurrogateEnsemble:
         self._vp_mat: np.ndarray = np.empty((0, 0), dtype=np.float64)
         self._q0_mat: np.ndarray = np.empty((0, 0), dtype=np.float64)
         self._td0_mat: np.ndarray = np.empty((0, 0), dtype=np.float64)
+        self._wor_alpha: np.ndarray = np.empty((0, 0), dtype=np.float64)
+        self._wor_beta: np.ndarray = np.empty((0, 0), dtype=np.float64)
+        self._cum_liq0: np.ndarray = np.empty((0, 0), dtype=np.float64)
         self._use_alloc: np.ndarray = np.empty((0, 0), dtype=bool)
         self._cutoff_ts: Optional[pd.Timestamp] = None
 
@@ -350,9 +390,10 @@ class WaterfloodSurrogateEnsemble:
         cutoff: Union[int, float, str, dt.date, pd.Timestamp],
         config: Optional[OptimizationConfig] = None,
     ) -> "WaterfloodSurrogateEnsemble":
-        """Fit bootstrap CRMP+Koval ensemble strictly on observations with ``t <= cutoff``."""
+        """Fit bootstrap CRMP + fractional-flow ensemble strictly on observations with ``t <= cutoff``."""
         cfg = config if config is not None else OptimizationConfig()
         self.water_cost_ratio = float(cfg.water_cost_ratio)
+        self.fractional_flow_model = str(cfg.fractional_flow_model)
 
         if obs_panel_df.empty:
             raise ValueError("obs_panel_df is empty.")
@@ -545,6 +586,15 @@ class WaterfloodSurrogateEnsemble:
                 init_vp=pt_vp,
                 is_point=(b == 0),
             )
+            wa_b, wb_b, cl0_b = self._fit_gentil_wor_all(
+                dt_vec,
+                q_mat,
+                wc_mat,
+                valid_mask,
+                w_step,
+                producers,
+                wc_0,
+            )
             if b == 0:
                 pt_tau, pt_q0, pt_f, pt_k, pt_vp = tau_b.copy(), q0_b.copy(), f_b.copy(), k_b.copy(), vp_b.copy()
 
@@ -567,6 +617,10 @@ class WaterfloodSurrogateEnsemble:
                     use_allocated_inj={p: bool(use_alloc_b[pj]) for pj, p in enumerate(producers)},
                     producers=producers,
                     injectors=injectors,
+                    wor_alpha={p: float(wa_b[pj]) for pj, p in enumerate(producers)},
+                    wor_beta={p: float(wb_b[pj]) for pj, p in enumerate(producers)},
+                    cum_liq_0={p: float(cl0_b[pj]) for pj, p in enumerate(producers)},
+                    fractional_flow_model=self.fractional_flow_model,
                 )
             )
 
@@ -580,6 +634,9 @@ class WaterfloodSurrogateEnsemble:
         self._vp_mat = np.array([[m.V_p[p] for p in producers] for m in self.members], dtype=np.float64)
         self._q0_mat = np.array([[m.q_liq_0[p] for p in producers] for m in self.members], dtype=np.float64)
         self._td0_mat = np.array([[m.td_0[p] for p in producers] for m in self.members], dtype=np.float64)
+        self._wor_alpha = np.array([[m.wor_alpha[p] for p in producers] for m in self.members], dtype=np.float64)
+        self._wor_beta = np.array([[m.wor_beta[p] for p in producers] for m in self.members], dtype=np.float64)
+        self._cum_liq0 = np.array([[m.cum_liq_0[p] for p in producers] for m in self.members], dtype=np.float64)
         self._use_alloc = np.array([[m.use_allocated_inj[p] for p in producers] for m in self.members], dtype=bool)
         self.is_fitted = True
         return self
@@ -601,7 +658,7 @@ class WaterfloodSurrogateEnsemble:
         """Solve coupled step-aware CRMP with column mass-balance ``sum_j f_ij <= 1.0``."""
         _, n_prod = q_mat.shape
         _, n_inj = i_mat.shape
-        tau_lo, tau_hi = 5.0, 500.0
+        tau_lo, tau_hi = 5.0, 180.0
         # Parameter vector: [tau_norm (P), q0_norm (P), f_flat (P * I)].
         bounds: List[Tuple[float, float]] = (
             [(tau_lo / 100.0, tau_hi / 100.0)] * n_prod
@@ -783,6 +840,57 @@ class WaterfloodSurrogateEnsemble:
 
         return k_out, vp_out, td0_out, use_alloc
 
+    @staticmethod
+    def _fit_gentil_wor_all(
+        dt_vec: np.ndarray,
+        q_mat: np.ndarray,
+        wc_mat: np.ndarray,
+        valid_mask: np.ndarray,
+        w_step: np.ndarray,
+        producers: Sequence[str],
+        wc_0: Dict[str, float],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Fit Gentil (2005) power-law WOR ``log(WOR) = a + beta * log(W)`` anchored at ``T_cut``."""
+        n_prod = len(producers)
+        alpha_out = np.zeros(n_prod, dtype=np.float64)
+        beta_out = np.full(n_prod, 2.0, dtype=np.float64)
+        cl0_out = np.ones(n_prod, dtype=np.float64)
+
+        for pj, p_name in enumerate(producers):
+            w_cum = np.cumsum(np.maximum(q_mat[:, pj], 0.0) * dt_vec)
+            w_0 = max(float(w_cum[-1]), 1.0)
+            cl0_out[pj] = w_0
+
+            wc_col = np.clip(wc_mat[:, pj], 0.0, 1.0)
+            ok = valid_mask[:, pj] & (wc_col >= 0.02) & (wc_col <= 0.995) & (w_cum > 0.0)
+            if int(np.sum(ok)) < 4:
+                ok = valid_mask[:, pj] & (w_cum > 0.0)
+
+            beta_val = 2.0
+            if int(np.sum(ok)) >= 2:
+                x = np.log(np.maximum(w_cum[ok], 1.0))
+                wc_clip = np.clip(wc_col[ok], 1e-4, 0.999)
+                y = np.log(wc_clip / (1.0 - wc_clip))
+                wts = np.maximum(w_step[ok], 0.0)
+                w_sum = float(np.sum(wts))
+                if w_sum > 1e-12:
+                    x_mu = float(np.sum(wts * x) / w_sum)
+                    y_mu = float(np.sum(wts * y) / w_sum)
+                    dx = x - x_mu
+                    denom = float(np.sum(wts * dx * dx))
+                    if denom > 1e-10:
+                        slope = float(np.sum(wts * dx * (y - y_mu)) / denom)
+                        if np.isfinite(slope):
+                            beta_val = float(np.clip(slope, 0.5, 6.0))
+
+            wc0_clip = float(np.clip(wc_0[p_name], 1e-4, 0.995))
+            wor_0 = wc0_clip / (1.0 - wc0_clip)
+            alpha_val = float(wor_0 / (w_0 ** beta_val))
+            alpha_out[pj] = alpha_val
+            beta_out[pj] = beta_val
+
+        return alpha_out, beta_out, cl0_out
+
     def simulate_schedule(
         self,
         inj_rates_matrix: np.ndarray,
@@ -807,6 +915,11 @@ class WaterfloodSurrogateEnsemble:
         n_steps = len(dt_arr)
         q_liq = self._q0_mat.copy()
         td = self._td0_mat.copy()
+        cum_liq = self._cum_liq0.copy()
+        use_gentil = self.fractional_flow_model == "gentil_wor"
+        log_alpha = np.log(np.maximum(self._wor_alpha, 1e-300))
+        log_wor_lo = float(np.log(1e-6))
+        log_wor_hi = float(np.log(1e6))
         cum_oil = np.zeros((n_boot, n_prod), dtype=np.float64)
         cum_wat = np.zeros((n_boot, n_prod), dtype=np.float64)
 
@@ -819,11 +932,19 @@ class WaterfloodSurrogateEnsemble:
             drive = np.einsum("bpi,i->bp", self._f_mat, i_s)
             a = np.exp(-dt_s / np.maximum(self._tau, 1e-6))
             q_liq = np.maximum(q_liq * a + (1.0 - a) * drive, 0.0)
-            d_w = np.where(self._use_alloc, drive * dt_s, q_liq * dt_s)
-            td = td + d_w / np.maximum(self._vp_mat, 1.0)
-            fw = _koval_fw_vec(td, self._k_mat)
-            q_oil = q_liq * (1.0 - fw)
-            q_wat = q_liq * fw
+            if use_gentil:
+                cum_liq = cum_liq + q_liq * dt_s
+                log_wor = np.clip(log_alpha + self._wor_beta * np.log(np.maximum(cum_liq, 1.0)), log_wor_lo, log_wor_hi)
+                wor = np.exp(log_wor)
+                fw = wor / (1.0 + wor)
+                q_oil = q_liq / (1.0 + wor)
+                q_wat = q_liq * fw
+            else:
+                d_w = q_liq * dt_s
+                td = td + d_w / np.maximum(self._vp_mat, 1.0)
+                fw = _koval_fw_vec(td, self._k_mat)
+                q_oil = q_liq * (1.0 - fw)
+                q_wat = q_liq * fw
             cum_oil += q_oil * dt_s / 1000.0
             cum_wat += q_wat * dt_s / 1000.0
             if oil_traj is not None and wat_traj is not None:
@@ -855,6 +976,9 @@ class WaterfloodSurrogateEnsemble:
                 "K_val_std": float(np.std(self._k_mat[:, pj])),
                 "V_p_mean": float(np.mean(self._vp_mat[:, pj])),
                 "V_p_std": float(np.std(self._vp_mat[:, pj])),
+                "wor_beta_mean": float(np.mean(self._wor_beta[:, pj])),
+                "wor_beta_std": float(np.std(self._wor_beta[:, pj])),
+                "cum_liq_0_sm3": float(self._cum_liq0[0, pj]),
                 "q_liq_0_sm3d": float(self._q0_mat[0, pj]),
                 "wc_0_frac": float(self.members[0].wc_0[p_name]),
             }
@@ -888,6 +1012,7 @@ def optimize_waterflood_allocation(
         if not surrogate.is_fitted:
             raise ValueError("Supplied surrogate ensemble is not fitted.")
         surrogate.water_cost_ratio = float(cfg.water_cost_ratio)
+        surrogate.fractional_flow_model = str(cfg.fractional_flow_model)
 
     injectors = surrogate.injectors
     producers = surrogate.producers
@@ -901,11 +1026,16 @@ def optimize_waterflood_allocation(
     frozen_raw = np.array([surrogate.frozen_inj_rates.get(iw, 0.0) for iw in injectors], dtype=np.float64)
     frozen_clipped = np.clip(frozen_raw, lo_vec, hi_vec)
     cap = float(cfg.total_inj_cap_sm3d) if cfg.total_inj_cap_sm3d is not None else float(np.sum(frozen_clipped))
+    equality = bool(cfg.equality_total_inj)
     if float(np.sum(lo_vec)) > cap + 1e-9:
         raise ValueError(
             f"Infeasible optimization budget: sum(inj_min)={float(np.sum(lo_vec)):.3f} > total_inj_cap={cap:.3f}."
         )
-    frozen_proj = _project_box_cap(frozen_clipped, lo_vec, hi_vec, cap)
+    if equality and float(np.sum(hi_vec)) < cap - 1e-9:
+        raise ValueError(
+            f"Infeasible equality budget: sum(inj_max)={float(np.sum(hi_vec)):.3f} < total_inj_cap={cap:.3f}."
+        )
+    frozen_proj = _project_box_cap(frozen_clipped, lo_vec, hi_vec, cap, equality=equality)
     base_block_mat = np.tile(frozen_proj[None, :], (k_blocks, 1))
 
     lam = float(cfg.risk_aversion)
@@ -925,17 +1055,25 @@ def optimize_waterflood_allocation(
         out = surrogate.simulate_schedule(step_mat, dt_steps, include_trajectories=False)
         return -_risk_score(out["net_value_ksm3"])
 
-    # SLSQP box bounds and linear inequality constraints.
+    # SLSQP box bounds and linear capacity constraints (equality for VRR=1 or inequality for water throttling).
     slsqp_bounds = [(float(lo_vec[i]), float(hi_vec[i])) for _ in range(k_blocks) for i in range(n_inj)]
     constraints: List[Dict[str, Any]] = []
     for k in range(k_blocks):
         s_idx = k * n_inj
-        constraints.append(
-            {
-                "type": "ineq",
-                "fun": lambda x, s=s_idx: cap - float(np.sum(x[s : s + n_inj])),
-            }
-        )
+        if equality:
+            constraints.append(
+                {
+                    "type": "eq",
+                    "fun": lambda x, s=s_idx: float(np.sum(x[s : s + n_inj])) - cap,
+                }
+            )
+        else:
+            constraints.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda x, s=s_idx: cap - float(np.sum(x[s : s + n_inj])),
+                }
+            )
     if cfg.max_ramp_sm3d is not None and k_blocks > 1:
         r_max = float(cfg.max_ramp_sm3d)
         for k in range(1, k_blocks):
@@ -946,7 +1084,7 @@ def optimize_waterflood_allocation(
                 constraints.append({"type": "ineq", "fun": lambda x, a=i_cur, b=i_prev: r_max - float(x[b] - x[a])})
 
     # Multi-starts: frozen baseline, equal allocation, oil-sensitivity weighted.
-    eq_vec = _project_box_cap(np.full(n_inj, cap / max(n_inj, 1), dtype=np.float64), lo_vec, hi_vec, cap)
+    eq_vec = _project_box_cap(np.full(n_inj, cap / max(n_inj, 1), dtype=np.float64), lo_vec, hi_vec, cap, equality=equality)
     eq_mat = np.tile(eq_vec[None, :], (k_blocks, 1))
 
     # Oil sensitivity wrt each injector around frozen baseline (strictly surrogate-based).
@@ -964,7 +1102,13 @@ def optimize_waterflood_allocation(
             )
             sens[i] = (p_val - base_val) / (p_vec[i] - frozen_proj[i])
     s_pos = np.maximum(sens - np.min(sens), 0.0) + 1e-3
-    sens_vec = _project_box_cap(lo_vec + (cap - float(np.sum(lo_vec))) * s_pos / float(np.sum(s_pos)), lo_vec, hi_vec, cap)
+    sens_vec = _project_box_cap(
+        lo_vec + (cap - float(np.sum(lo_vec))) * s_pos / float(np.sum(s_pos)),
+        lo_vec,
+        hi_vec,
+        cap,
+        equality=equality,
+    )
     sens_mat = np.tile(sens_vec[None, :], (k_blocks, 1))
 
     best_mat = base_block_mat.copy()
@@ -979,7 +1123,9 @@ def optimize_waterflood_allocation(
             constraints=constraints,
             options={"maxiter": 100, "ftol": 1e-6},
         )
-        cand = _project_schedule(res.x.reshape(k_blocks, n_inj), lo_vec, hi_vec, cap, cfg.max_ramp_sm3d)
+        cand = _project_schedule(
+            res.x.reshape(k_blocks, n_inj), lo_vec, hi_vec, cap, cfg.max_ramp_sm3d, equality=equality
+        )
         cand_score = _risk_score(
             surrogate.simulate_schedule(_block_to_step_matrix(cand, n_steps), dt_steps, include_trajectories=False)["net_value_ksm3"]
         )
@@ -991,7 +1137,13 @@ def optimize_waterflood_allocation(
     for k in range(k_blocks):
         assert np.all(best_mat[k] >= lo_vec - 1e-6), "Lower bound violation in optimal schedule."
         assert np.all(best_mat[k] <= hi_vec + 1e-6), "Upper bound violation in optimal schedule."
-        assert float(np.sum(best_mat[k])) <= cap + 1e-6, "Total injection cap violation in optimal schedule."
+        if equality:
+            assert abs(float(np.sum(best_mat[k])) - cap) <= 1e-5, (
+                f"Equality total injection violation in block {k}: "
+                f"sum={float(np.sum(best_mat[k])):.6f} vs cap={cap:.6f}."
+            )
+        else:
+            assert float(np.sum(best_mat[k])) <= cap + 1e-6, "Total injection cap violation in optimal schedule."
     if cfg.max_ramp_sm3d is not None and k_blocks > 1:
         for k in range(1, k_blocks):
             assert np.all(np.abs(best_mat[k] - best_mat[k - 1]) <= float(cfg.max_ramp_sm3d) + 1e-6), (

@@ -1003,6 +1003,18 @@ def _parse_optimize_args(argv: List[str]) -> argparse.Namespace:
     parser.add_argument("--total-inj-cap", type=float, default=None, help="Total field injection cap (Sm3/d; defaults to frozen baseline sum).")
     parser.add_argument("--max-ramp", type=float, default=None, help="Optional per-block rate-change cap (Sm3/d).")
     parser.add_argument("--water-cost-ratio", type=float, default=0.0, help="Water disposal cost ratio c_w in NPV proxy (default: 0.0).")
+    parser.add_argument(
+        "--fractional-flow",
+        default="gentil_wor",
+        choices=["gentil_wor", "koval"],
+        help="Fractional-flow surrogate model (default: gentil_wor).",
+    )
+    parser.add_argument(
+        "--equality-total-inj",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enforce exact voidage-preserving sum(I_i) == total_inj_cap (default: True).",
+    )
     parser.add_argument("--risk-aversion", type=float, default=0.5, help="CVaR risk-aversion weight in [0, 1] (default: 0.5).")
     parser.add_argument("--n-bootstrap", type=int, default=32, help="Number of chronological bootstrap ensemble members (default: 32).")
     parser.add_argument("--seed", type=int, default=2026, help="Random seed (default: 2026).")
@@ -1039,6 +1051,8 @@ def _run_optimize_cli(argv: List[str]) -> None:
         total_inj_cap_sm3d=args.total_inj_cap,
         max_ramp_sm3d=args.max_ramp,
         water_cost_ratio=float(args.water_cost_ratio),
+        fractional_flow_model=str(args.fractional_flow),
+        equality_total_inj=bool(args.equality_total_inj),
         risk_aversion=float(args.risk_aversion),
         n_bootstrap=int(args.n_bootstrap),
         seed=int(args.seed),

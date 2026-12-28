@@ -193,9 +193,14 @@ def test_surrogate_mass_balance_and_tcut_anchor() -> None:
             for p in ens.producers:
                 assert 0.0 <= m.f_weights[p][iw] <= 1.0
         for p in ens.producers:
-            assert 5.0 <= m.tau_days[p] <= 500.0
+            assert 5.0 <= m.tau_days[p] <= 180.0
             assert 1.05 <= m.K_val[p] <= 40.0
+            assert 0.5 <= m.wor_beta[p] <= 6.0
             assert m.V_p[p] > 0.0
+            assert m.cum_liq_0[p] > 0.0
+
+    conn_df = ens.to_connectivity_df()
+    assert {"wor_beta_mean", "wor_beta_std", "cum_liq_0_sm3"}.issubset(conn_df.columns)
 
     # Zero-step simulation anchor continuity: starting liquid rate matches trailing 30d mean.
     frozen = np.array([[ens.frozen_inj_rates[iw] for iw in ens.injectors]])
@@ -351,6 +356,12 @@ def test_counterfactual_deck_builder_and_verifier(tmp_path: Path) -> None:
     with pytest.raises(AssertionError, match="exceeds capacity"):
         verify_counterfactual_deck_causality(cf_deck, ref_deck, total_inj_cap_sm3d=600.0)
 
+    # Equality check passes at exact 640.0 and fails when total < 680.0
+    rep_eq = verify_counterfactual_deck_causality(cf_deck, ref_deck, total_inj_cap_sm3d=640.0, equality_total_inj=True)
+    assert rep_eq["ok"] is True
+    with pytest.raises(AssertionError, match="equality cap"):
+        verify_counterfactual_deck_causality(cf_deck, ref_deck, total_inj_cap_sm3d=680.0, equality_total_inj=True)
+
     # Out-of-bounds rate fails
     with pytest.raises(AssertionError, match="outside bounds"):
         verify_counterfactual_deck_causality(cf_deck, ref_deck, total_inj_cap_sm3d=800.0, inj_min_sm3d=90.0)
@@ -468,4 +479,56 @@ def test_crmp_bases_lfilter_parity_and_point_estimate_only() -> None:
     assert res.surrogate_summary["optimized_risk_obj_ksm3"] == pytest.approx(
         float(res.member_outcomes_df["optimized_net_value_ksm3"].iloc[0]), rel=1e-12, abs=1e-12
     )
+
+
+def test_gentil_and_koval_modes_equality_vs_throttling() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    # Invalid fractional_flow_model rejected
+    with pytest.raises(ValueError, match="fractional_flow_model"):
+        OptimizationConfig(fractional_flow_model="invalid")
+
+    # Default gentil_wor with equality_total_inj=True preserves exact total injection
+    cfg_g = OptimizationConfig(
+        horizon_days=360,
+        step_days=10.0,
+        n_control_blocks=2,
+        total_inj_cap_sm3d=160.0,
+        fractional_flow_model="gentil_wor",
+        equality_total_inj=True,
+        n_bootstrap=5,
+        seed=2026,
+    )
+    res_g = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg_g)
+    for tot in res_g.optimal_schedule_df["total_inj_sm3d"].to_numpy(dtype=np.float64):
+        assert abs(tot - 160.0) <= 1e-5
+
+    # koval mode with equality_total_inj=True also preserves exact total injection
+    cfg_k = OptimizationConfig(
+        horizon_days=360,
+        step_days=10.0,
+        n_control_blocks=1,
+        total_inj_cap_sm3d=160.0,
+        fractional_flow_model="koval",
+        equality_total_inj=True,
+        n_bootstrap=5,
+        seed=2026,
+    )
+    res_k = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg_k)
+    assert abs(float(res_k.optimal_schedule_df["total_inj_sm3d"].iloc[0]) - 160.0) <= 1e-5
+
+    # equality_total_inj=False allows throttling below cap under high water disposal cost
+    cfg_t = OptimizationConfig(
+        horizon_days=360,
+        step_days=10.0,
+        n_control_blocks=1,
+        total_inj_cap_sm3d=200.0,
+        water_cost_ratio=2.0,
+        fractional_flow_model="gentil_wor",
+        equality_total_inj=False,
+        n_bootstrap=5,
+        seed=2026,
+    )
+    res_t = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg_t)
+    assert float(res_t.optimal_schedule_df["total_inj_sm3d"].iloc[0]) < 200.0 - 1e-3
+    assert res_t.surrogate_summary["optimized_risk_obj_ksm3"] >= res_t.surrogate_summary["baseline_risk_obj_ksm3"] - 1e-9
 
