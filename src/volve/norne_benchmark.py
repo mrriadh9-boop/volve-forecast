@@ -20,10 +20,10 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import pandas as pd
 
+from volve.io_utils import atomic_write_csv, atomic_write_text
 from volve.norne_open_loop import (
     BG_RES_EQUIV,
     FLOWING_OIL_RATE_THRESHOLD_SM3D,
-    NORNE_CONTINUOUS_WELLS,
     NORNE_EXCLUDED_WELLS,
     NORNE_INJECTOR_WELLS,
     NORNE_INTERMITTENT_WELLS,
@@ -67,6 +67,14 @@ from volve.norne_rolling import (
     simulate_monthly_correlated_cumulative_oil,
 )
 
+__all__ = [
+    "regenerate_norne_figures_from_cache",
+    "write_norne_summary_report",
+    "run_norne_benchmark",
+    "parse_args",
+    "main",
+]
+
 def regenerate_norne_figures_from_cache(
     norne_dir: Path | str = "outputs/norne",
     t_cut: str = NORNE_TCUT,
@@ -101,6 +109,7 @@ def write_norne_summary_report(
     per_well_cmp: pd.DataFrame,
     out_path: Path,
     t_cut: str,
+    obs: Optional[pd.DataFrame] = None,
 ) -> None:
     sb1 = mode1_res["scoreboard_df"]
     sb2 = mode2_res["scoreboard_df"]
@@ -139,7 +148,7 @@ def write_norne_summary_report(
     ]
     if audit_by_h:
         audit_rows: List[Dict[str, Any]] = []
-        for h_key in sorted(audit_by_h.keys()):
+        for h_key in sorted(audit_by_h):
             ba = audit_by_h[h_key].get("blind", {})
             for split_lbl in ("tr_oil_nn", "va_oil_nn", "tr_oil_gbr"):
                 audit_rows.append(
@@ -172,9 +181,18 @@ def write_norne_summary_report(
         bm = sorted(pd.to_datetime(sample_panel["month_start"], format="mixed").unique())
         n_blind_m = len(bm)
         bm_range = f"{pd.Timestamp(bm[0]).strftime('%Y-%m-%d')} .. {pd.Timestamp(bm[-1]).strftime('%Y-%m-%d')}"
+    elif obs is not None and not obs.empty and "month_start" in obs.columns:
+        obs_m = pd.to_datetime(obs["month_start"], format="mixed")
+        blind_m = sorted(obs_m[obs_m >= pd.Timestamp(t_cut)].unique())
+        if blind_m:
+            n_blind_m = len(blind_m)
+            bm_range = f"{pd.Timestamp(blind_m[0]).strftime('%Y-%m-%d')} .. {pd.Timestamp(blind_m[-1]).strftime('%Y-%m-%d')}"
+        else:
+            n_blind_m = 0
+            bm_range = f"{t_cut} .. {pd.Timestamp(obs_m.max()).strftime('%Y-%m-%d')}"
     else:
-        n_blind_m = 15
-        bm_range = f"{t_cut} .. 2006-11-01"
+        n_blind_m = 0
+        bm_range = f"{t_cut} .. unknown"
     lines = [
         "# Norne Head-to-Head Benchmark Summary",
         f"- **Branch:** `main` | **T_cut:** `{t_cut}` (`{n_blind_m}` blind months `{bm_range}`)",
@@ -205,7 +223,7 @@ def write_norne_summary_report(
         "- **Deck Artifact (`E-3CH`):** `NORNE_ATW2013.DATA` enforces an atmospheric `1.01325 bara` BHP floor on `E-3CH`.",
         f"- **Compute Context:** OPM Flow runtimes reflect 4-rank CPU High-RAM Colab (`{h_t:.2f}s` history checkpoint + `{r_lo:.2f}–{r_hi:.2f}s` restarts); CRMP+Koval and Mode 2 ML runtimes reflect local Windows GTX 1650.",
     ]
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text("\n".join(lines) + "\n", out_path, encoding="utf-8")
 
 
 def run_norne_benchmark(
@@ -224,23 +242,30 @@ def run_norne_benchmark(
     mode2_res = run_mode2_rolling_benchmark(obs, inj, horizons=(1, 3), t_cut=t_cut, seeds=seeds, max_epochs=max_epochs)
 
     # Export clean CSVs
-    mode1_res["scoreboard_df"].to_csv(out_dir / "open_loop_scoreboard.csv", index=False)
-    mode2_res["cv_df"].to_csv(out_dir / "rolling_cv_scoreboard.csv", index=False)
-    mode2_res["scoreboard_df"].to_csv(out_dir / "rolling_scoreboard.csv", index=False)
+    atomic_write_csv(mode1_res["scoreboard_df"], out_dir / "open_loop_scoreboard.csv", index=False)
+    atomic_write_csv(mode2_res["cv_df"], out_dir / "rolling_cv_scoreboard.csv", index=False)
+    atomic_write_csv(mode2_res["scoreboard_df"], out_dir / "rolling_scoreboard.csv", index=False)
 
     pw1 = mode1_res["per_well_df"].copy()
     pw1["mode"] = "mode1_open_loop"
     pw2 = mode2_res["per_well_df"].copy()
     pw2["mode"] = pw2["horizon_months"].apply(lambda h: f"mode2_rolling_h{int(h)}m")
     per_well_cmp = pd.concat([pw1, pw2], ignore_index=True)
-    per_well_cmp.to_csv(out_dir / "per_well_comparison.csv", index=False)
+    atomic_write_csv(per_well_cmp, out_dir / "per_well_comparison.csv", index=False)
 
     # Figures
     _plot_mode1_figure(obs, mode1_res, mode2_res, out_dir / "open_loop_opm_vs_crmp.png", pd.Timestamp(t_cut))
     _plot_mode2_figure(mode1_res, mode2_res, out_dir / "rolling_cqr_and_runtime.png")
 
     # Summary report
-    write_norne_summary_report(mode1_res, mode2_res, per_well_cmp, out_dir / "summary_report.md", t_cut=t_cut)
+    write_norne_summary_report(
+        mode1_res,
+        mode2_res,
+        per_well_cmp,
+        out_dir / "summary_report.md",
+        t_cut=t_cut,
+        obs=obs,
+    )
 
     return {"mode1": mode1_res, "mode2": mode2_res, "per_well_cmp": per_well_cmp}
 

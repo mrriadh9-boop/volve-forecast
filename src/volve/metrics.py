@@ -23,27 +23,16 @@ from volve.features import (
     invert_predictions,
     slice_features_for_target,
 )
+from volve.io_utils import atomic_write_csv, atomic_write_json
 from volve.models import (
     blend_quantile_predictions,
     predict_torch_model,
     save_torch_checkpoint,
 )
 
-def atomic_write_json(obj: Any, path: Path | str) -> None:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, indent=2)
-    os.replace(tmp, p)
-
 
 def atomic_save_csv(df: pd.DataFrame, path: Path | str) -> None:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-    df.to_csv(tmp, index=False)
-    os.replace(tmp, p)
+    atomic_write_csv(df, path, index=False)
 
 
 def atomic_save_joblib(obj: Any, path: Path | str) -> None:

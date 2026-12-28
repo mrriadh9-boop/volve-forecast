@@ -548,7 +548,6 @@ def score_foundation_challenger(
     o10 = merged["oil_P10"].to_numpy(dtype=np.float64)
 
     y_w = merged[wc_col].to_numpy(dtype=np.float64)
-    p_w = merged["wc_P50"].to_numpy(dtype=np.float64)
     w90 = merged["wc_P90"].to_numpy(dtype=np.float64)
     w10 = merged["wc_P10"].to_numpy(dtype=np.float64)
 

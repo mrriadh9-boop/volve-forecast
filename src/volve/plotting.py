@@ -97,61 +97,6 @@ def plot_field_history_and_gauges(
     plt.close(fig)
 
 
-def plot_raw_forecast(
-    pred_df: pd.DataFrame,
-    scoreboard_df: pd.DataFrame,
-    out_path: Path,
-    show: bool = False,
-) -> None:
-    """Plot raw 5-seed P90/P50/P10 oil and water-cut forecasts vs. actual and naive."""
-    plt = _get_plt(show)
-    order = pred_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
-    fig, axes = plt.subplots(len(order), 2, figsize=(15, 3.6 * len(order)))
-    if len(order) == 1:
-        axes = np.array([axes])
-
-    for i, name in enumerate(order):
-        te = pred_df[pred_df["well"] == name].sort_values("target_date")
-        r = scoreboard_df[scoreboard_df["Well"] == name].iloc[0]
-
-        d, o_act = break_gaps(te["target_date"], te["oil_actual"].values)
-        _, o_lo = break_gaps(te["target_date"], te["oil_P90_low"].values)
-        _, o_mid = break_gaps(te["target_date"], te["oil_P50_mid"].values)
-        _, o_hi = break_gaps(te["target_date"], te["oil_P10_high"].values)
-        _, o_nai = break_gaps(te["target_date"], te["anchor_oil"].values)
-
-        axes[i, 0].fill_between(d, o_lo, o_hi, color="#dc2626", alpha=0.18, label=f"Raw P90–P10 ({r['Oil Band Cov (%)']:.0f}% cov)")
-        axes[i, 0].plot(d, o_act, color="black", linewidth=1.35, label="Actual oil")
-        axes[i, 0].plot(d, o_nai, color="gray", linestyle=":", linewidth=1.3, label=f"Naive ({r['Oil Naive (%)']:.1f}%)")
-        axes[i, 0].plot(d, o_mid, color="#dc2626", linewidth=1.4, label=f"P50 ({r['Oil P50 Ens (%)']:.1f}%)")
-        axes[i, 0].set_title(f"{name} ({r['Regime']}) — 30-Day Oil (Raw P90 / P50 / P10)")
-        axes[i, 0].set_ylabel("Oil (Sm³/24h)")
-        axes[i, 0].grid(alpha=0.2)
-        axes[i, 0].tick_params(axis="x", labelsize=8)
-        axes[i, 0].legend(loc="best", fontsize=8)
-
-        _, w_act = break_gaps(te["target_date"], te["wc_actual"].values * 100.0)
-        _, w_lo = break_gaps(te["target_date"], te["wc_P90_low"].values * 100.0)
-        _, w_mid = break_gaps(te["target_date"], te["wc_P50_mid"].values * 100.0)
-        _, w_hi = break_gaps(te["target_date"], te["wc_P10_high"].values * 100.0)
-
-        axes[i, 1].fill_between(d, w_lo, w_hi, color="#0d9488", alpha=0.18, label=f"Raw P90–P10 ({r['WC Band Cov (%)']:.0f}% cov)")
-        axes[i, 1].plot(d, w_act, color="black", linewidth=1.35, label="Actual WC")
-        axes[i, 1].plot(d, w_mid, color="#0d9488", linewidth=1.4, label=f"P50 ({r['WC P50 Ens (pts)']:.1f} pts)")
-        axes[i, 1].set_title(f"{name} — 30-Day Water Cut (Raw P90 / P50 / P10)")
-        axes[i, 1].set_ylabel("Water Cut (%)")
-        axes[i, 1].set_ylim(-2, 102)
-        axes[i, 1].grid(alpha=0.2)
-        axes[i, 1].tick_params(axis="x", labelsize=8)
-        axes[i, 1].legend(loc="best", fontsize=8)
-
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
-    if show:
-        plt.show()
-    plt.close(fig)
-
-
 def plot_cqr_intervals(
     cal_df: pd.DataFrame,
     scoreboard_df: pd.DataFrame,

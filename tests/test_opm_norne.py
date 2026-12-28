@@ -618,7 +618,7 @@ def test_dead_sim_well_returns_nan_wc_not_zero() -> None:
     assert np.isnan(sm["wc_mean_error_pts"])
     assert np.isnan(pwm["wc_mae_pts"].iloc[0])
 
-    obs_n = extract_native_step_panel(df_obs, ["D-X"], include_history=True)
+    extract_native_step_panel(df_obs, ["D-X"], include_history=True)
     pred_n = extract_native_step_panel(df_dead, ["D-X"], include_history=False)
     assert pred_n["wc_sim"].isna().all()
 

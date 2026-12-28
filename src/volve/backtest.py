@@ -23,6 +23,7 @@ from volve.features import (
     make_targets,
     slice_features_for_target,
 )
+from volve.io_utils import atomic_write_text
 from volve.metrics import (
     _hash_pruning_spec,
     _preds_to_df,
@@ -988,5 +989,5 @@ def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
     _append_csv("Coupled Calendar-Day Portfolio MC (Test Split)", "calendar_portfolio_mc.csv")
     _append_csv("Multi-Origin Expanding Backtest", "multi_origin_backtest.csv")
 
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text("\n".join(lines) + "\n", out_path, encoding="utf-8")
     return out_path

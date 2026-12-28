@@ -405,7 +405,7 @@ def test_multi_origin_backtest_causality_and_schema(synthetic_volve_data, tmp_pa
     from volve.physics import build_per_injector_daily
 
     raw, _, _ = synthetic_volve_data
-    t_cut = pd.Timestamp("2015-03-01")
+    t_cut = pd.Timestamp("2014-12-01")
 
     def _run_on(raw_df: pd.DataFrame, out_name: str) -> pd.DataFrame:
         wi_d = build_field_water_injection(raw_df)
@@ -441,7 +441,7 @@ def test_multi_origin_backtest_causality_and_schema(synthetic_volve_data, tmp_pa
     assert len(df1) == 2
     assert (df1["n_rows"] > 0).all()
 
-    # Mutate all data strictly >= 2015-03-01 -> Origin 1 (2014-09-01..2014-12-01) must remain bit-for-bit identical
+    # Mutate all data >= 2014-12-01 -> Origin 1 (2014-09-01..2014-12-01) must remain bit-for-bit identical
     raw_mut = raw.copy()
     fut = raw_mut["DATEPRD"] >= t_cut
     raw_mut.loc[fut, "BORE_OIL_VOL"] = raw_mut.loc[fut, "BORE_OIL_VOL"].fillna(0.0) + 5000.0

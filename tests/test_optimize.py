@@ -368,7 +368,6 @@ def test_counterfactual_deck_builder_and_verifier(tmp_path: Path) -> None:
 
     # Altered pre-T_cut line fails
     tampered = tmp_path / "cf_tampered.DATA"
-    txt = cf_deck.read_text(encoding="utf-8").replace("'INJECT1' 'WATER' 'OPEN' 'RATE'", "'INJECT1' 'WATER' 'OPEN' 'RATE' ", 1)
     # Specifically alter first WCONINJE numeric rate
     parts = cf_deck.read_text(encoding="utf-8").splitlines()
     for idx, ln in enumerate(parts):
@@ -446,12 +445,12 @@ def test_crmp_bases_lfilter_parity_and_point_estimate_only() -> None:
     t_len, n_inj = 45, 3
     inj_mat = rng.uniform(20.0, 120.0, size=(t_len, n_inj))
     dt_uniform = np.full(t_len, 10.0, dtype=np.float64)
-    # Perturb only index 0 (ignored by recurrence) to force the general loop path for parity comparison.
     dt_loop_ref = dt_uniform.copy()
-    dt_loop_ref[0] = 10.0
+    dt_loop_ref[1::2] = 7.5
+    dt_loop_ref[2::2] = 12.5
     tau = 85.0
 
-    # Manual exact reference loop.
+    # Manual exact reference loops (uniform and genuinely non-uniform dt).
     a_ref = float(np.exp(-10.0 / tau))
     e_ref = np.empty(t_len, dtype=np.float64)
     b_ref = np.zeros((t_len, n_inj), dtype=np.float64)
@@ -460,9 +459,21 @@ def test_crmp_bases_lfilter_parity_and_point_estimate_only() -> None:
         e_ref[k] = e_ref[k - 1] * a_ref
         b_ref[k] = b_ref[k - 1] * a_ref + (1.0 - a_ref) * inj_mat[k]
 
+    e_loop_ref = np.empty(t_len, dtype=np.float64)
+    b_loop_ref = np.zeros((t_len, n_inj), dtype=np.float64)
+    e_loop_ref[0] = 1.0
+    for k in range(1, t_len):
+        a_k = float(np.exp(-dt_loop_ref[k] / tau))
+        e_loop_ref[k] = e_loop_ref[k - 1] * a_k
+        b_loop_ref[k] = b_loop_ref[k - 1] * a_k + (1.0 - a_k) * inj_mat[k]
+
     e_fast, b_fast = _crmp_bases(dt_uniform, inj_mat, tau)
     np.testing.assert_allclose(e_fast, e_ref, rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(b_fast, b_ref, rtol=1e-11, atol=1e-11)
+
+    e_var, b_var = _crmp_bases(dt_loop_ref, inj_mat, tau)
+    np.testing.assert_allclose(e_var, e_loop_ref, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(b_var, b_loop_ref, rtol=1e-11, atol=1e-11)
 
     # point_estimate_only optimizes member 0 while returning full n_bootstrap member outcomes.
     obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
@@ -754,5 +765,92 @@ def test_b08_max_ramp_block0_and_zero_surrogate_mutation() -> None:
 
     assert surrogate.water_cost_ratio == 0.0
     assert surrogate.fractional_flow_model == "gentil_wor"
+
+
+# ---------------------------------------------------------------------------
+# Per-Injector Bounds, Validation Errors & FieldDataset Auto-Cutoff Tests
+# ---------------------------------------------------------------------------
+
+
+def test_optimize_per_injector_bounds_and_validation_errors() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+
+    # Unfitted surrogate rejected
+    with pytest.raises(ValueError, match="not fitted"):
+        optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, surrogate=WaterfloodSurrogateEnsemble())
+
+    # Infeasible capacity: sum(inj_min) > total_inj_cap_sm3d
+    cfg_min_infeas = OptimizationConfig(
+        horizon_days=360,
+        step_days=10.0,
+        inj_min_sm3d=60.0,
+        inj_max_sm3d=120.0,
+        total_inj_cap_sm3d=100.0,
+        n_bootstrap=3,
+        seed=42,
+    )
+    with pytest.raises(ValueError, match="Infeasible"):
+        optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg_min_infeas)
+
+    # Infeasible equality capacity: sum(inj_max) < total_inj_cap_sm3d
+    cfg_max_infeas = OptimizationConfig(
+        horizon_days=360,
+        step_days=10.0,
+        inj_min_sm3d=40.0,
+        inj_max_sm3d=70.0,
+        total_inj_cap_sm3d=160.0,
+        equality_total_inj=True,
+        n_bootstrap=3,
+        seed=42,
+    )
+    with pytest.raises(ValueError, match="Infeasible equality"):
+        optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg_max_infeas)
+
+    # Per-injector inj_bounds overrides global inj_min_sm3d / inj_max_sm3d on both ends
+    cfg_bounds = OptimizationConfig(
+        horizon_days=360,
+        step_days=10.0,
+        n_control_blocks=2,
+        inj_min_sm3d=40.0,
+        inj_max_sm3d=120.0,
+        inj_bounds={"I1": (15.0, 35.0), "I2": (105.0, 140.0)},
+        total_inj_cap_sm3d=150.0,
+        equality_total_inj=True,
+        n_bootstrap=4,
+        seed=2026,
+    )
+    res = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg_bounds)
+    sched = res.optimal_schedule_df
+    assert len(sched) == 2
+    assert (sched["I1"] >= 15.0 - 1e-6).all() and (sched["I1"] <= 35.0 + 1e-6).all()
+    assert (sched["I2"] >= 105.0 - 1e-6).all() and (sched["I2"] <= 140.0 + 1e-6).all()
+    assert np.allclose(sched["total_inj_sm3d"].to_numpy(dtype=np.float64), 150.0, atol=1e-5)
+
+
+def test_optimize_field_dataset_auto_cutoff(tmp_path: Path) -> None:
+    from volve.adapter import load_field_csv
+    from volve.optimize import optimize_field_dataset
+
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    p_csv = tmp_path / "fd_prod.csv"
+    i_csv = tmp_path / "fd_inj.csv"
+    obs_df[["date", "well", "oil_rate_sm3d", "wat_rate_sm3d"]].rename(
+        columns={"oil_rate_sm3d": "oil_rate", "wat_rate_sm3d": "water_rate"}
+    ).to_csv(p_csv, index=False)
+    inj_df[["date", "well", "winj_rate_sm3d"]].rename(
+        columns={"winj_rate_sm3d": "water_inj_rate"}
+    ).to_csv(i_csv, index=False)
+
+    ds = load_field_csv(p_csv, injectors_csv=i_csv)
+    u_dates = sorted(pd.Timestamp(d) for d in pd.to_datetime(ds.obs_panel_df["date"]).dropna().unique())
+    expected_cutoff = u_dates[int(np.clip(round(0.70 * (len(u_dates) - 1)), 2, len(u_dates) - 1))].strftime("%Y-%m-%d")
+
+    cfg = OptimizationConfig(horizon_days=360, step_days=float(ds.step_days), n_bootstrap=4, seed=2026)
+    res = optimize_field_dataset(ds, cutoff_date=None, config=cfg)
+
+    assert res.cutoff_date == expected_cutoff
+    assert len(res.optimal_schedule_df) == 1
+    assert not res.connectivity_df.empty
+    assert len(res.member_outcomes_df) == 4
 
 

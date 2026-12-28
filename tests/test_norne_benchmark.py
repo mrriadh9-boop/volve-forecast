@@ -35,7 +35,6 @@ def _make_synthetic_norne_monthly(
     months = pd.date_range(start=start_m, periods=n_months, freq="MS")
     days_arr = np.array([float(m.days_in_month) for m in months], dtype=np.float64)
 
-    inj_wells = ["INJ-1", "INJ-2"]
     inj_rows = []
     for t, m in enumerate(months):
         w1 = 4000.0 + 500.0 * np.sin(t / 4.0)
@@ -218,8 +217,7 @@ def test_non_crossing_quantiles_and_cqr_aci_h_month_delay() -> None:
 
 
 def test_monthly_portfolio_mc_conservation_and_no_leakage() -> None:
-    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42)
-    t_cut_ts = pd.Timestamp("2005-09-01")
+    _obs_df, _inj_df, wells, _rmap = _make_synthetic_norne_monthly(n_months=42)
     oof_months = pd.date_range("2004-09-01", "2005-08-01", freq="MS")
     pred_months = pd.date_range("2005-09-01", "2006-08-01", freq="MS")
 
@@ -434,7 +432,6 @@ def test_monthly_crmp_koval_convergence_and_zero_injection() -> None:
     from volve.physics import _crm_exp_filter
 
     tau_true = 3.0
-    a = np.exp(-1.0 / tau_true)
     q_w1 = 4000.0 * np.exp(-np.arange(48) / tau_true) + 0.55 * _crm_exp_filter(i1, tau_true) + 0.05 * _crm_exp_filter(i2, tau_true)
     q_w1 = np.clip(q_w1 + rng.normal(0.0, 80.0, size=48), 50.0, None)
     q_w2 = 2500.0 * np.exp(-np.arange(48) / tau_true) + 0.05 * _crm_exp_filter(i1, tau_true) + 0.50 * _crm_exp_filter(i2, tau_true)

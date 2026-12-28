@@ -57,12 +57,44 @@ def test_curated_public_api_all_symbols_importable() -> None:
 
 
 def test_import_volve_has_zero_optional_dependencies_loaded() -> None:
+    modules = (
+        "volve",
+        "volve.adapter",
+        "volve.adapter_io",
+        "volve.adapter_forecast",
+        "volve.optimize",
+        "volve.cli",
+        "volve.volve_pipeline",
+        "volve.io_utils",
+        "volve.opm_egg",
+        "volve.egg_decks",
+        "volve.egg_eval",
+        "volve.opm_norne",
+        "volve.norne_deck",
+        "volve.norne_scoring",
+        "volve.eclipse_parser",
+        "volve.opm_io",
+        "volve.egg_benchmark",
+        "volve.egg_mode1",
+        "volve.egg_mode2",
+        "volve.norne_benchmark",
+        "volve.foundation",
+        "volve.calibration",
+        "volve.cqr",
+        "volve.portfolio_mc",
+        "volve.calendar_mc",
+        "volve.cv",
+        "volve.cv_folds",
+        "volve.cv_ablations",
+        "volve.importance",
+    )
     code = (
-        "import sys, volve; "
+        f"import sys, importlib; "
+        f"[importlib.import_module(m) for m in {modules!r}]; "
         "forbidden = ('opm', 'resdata', 'res2df', 'chronos'); "
         "loaded = [m for m in sys.modules if any(m == f or m.startswith(f + '.') for f in forbidden)]; "
         "assert not loaded, f'Optional modules imported at top level: {loaded}'; "
-        "print(volve.__version__)"
+        f"import volve; print(volve.__version__)"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -72,6 +104,42 @@ def test_import_volve_has_zero_optional_dependencies_loaded() -> None:
     )
     assert proc.returncode == 0, f"Subprocess failed: stdout={proc.stdout!r}, stderr={proc.stderr!r}"
     assert proc.stdout.strip() == volve.__version__
+
+
+@pytest.mark.parametrize(
+    ("mod_name", "expected_private_helpers"),
+    [
+        ("volve.opm_norne", ("_build_wconprod_block", "_cumulative_from_vector_or_trapezoid")),
+        ("volve.opm_egg", ("_as_dt64_ns", "_summary_to_producer_panel")),
+        (
+            "volve.egg_benchmark",
+            ("_simulate_toy_egg_summary", "_panel_to_monthly_crmp_inputs", "_train_predict_torch_quantile", "_portfolio_mc_bands"),
+        ),
+        ("volve.cv", ("_build_cv_folds", "_eval_oof_bundle", "_run_cv_model_family", "_H90_STALE_SELECTED_KEYS")),
+        (
+            "volve.calibration",
+            ("_dynamic_oil_log_floor", "_extract_log_scales", "_cap_mc_log_scales", "_clipped_split_lognormal_log_shift"),
+        ),
+        ("volve.cli", ("_apply_selected_config", "_train_or_resume_torch", "_export_pre_cutoff_physics", "_load_cached_artifacts")),
+        ("volve.adapter", ("_build_multiday_features", "_build_multiday_sequences")),
+        (
+            "volve.norne_benchmark",
+            ("_build_norne_ml_split_masks", "_load_opm_runtime_sec", "_plot_mode1_figure", "_scale_seq_stat_pre_split"),
+        ),
+    ],
+)
+def test_split_facades_export_all_and_tested_private_helpers(
+    mod_name: str, expected_private_helpers: tuple[str, ...]
+) -> None:
+    import importlib
+
+    mod = importlib.import_module(mod_name)
+    exported = getattr(mod, "__all__", None)
+    assert isinstance(exported, (list, tuple)) and len(exported) > 0, f"{mod_name} missing non-empty __all__"
+    for sym in exported:
+        assert hasattr(mod, sym) and getattr(mod, sym) is not None, f"{mod_name}.{sym} missing"
+    for sym in expected_private_helpers:
+        assert hasattr(mod, sym) and getattr(mod, sym) is not None, f"{mod_name}.{sym} private helper missing"
 
 
 @pytest.mark.parametrize(
