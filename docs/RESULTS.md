@@ -335,6 +335,7 @@ Source CSVs live under `outputs/egg/` and `outputs/tables/foundation_challenger.
 | Arps DCA | 38.4% | 35.1% | 2.28 | -35.1% | — | 0.02 s |
 | Last-30d Median | 46.2% | 49.3% | 2.31 | +47.9% | — | 0.02 s |
 
+- **Runtime accounting:** Mode 1 OPM table runtimes (`1.32–2.52 s`) measure ensemble aggregation and scoring over cached OPM summaries; upstream single-rank OPM Flow simulations on Colab CPU High-RAM took `149.3 s` (Oracle-Geology) and `208.1–229.2 s` per 3,600-day realization (~20 min parallelized across 4 workers for `N = 20`).
 - **Posterior ESS degeneracy (`outputs/egg/egg_posterior_weights.csv`):** Pre-`T_cut` likelihood weighting lowers macro oil WAPE from **55.3%** (prior) to **35.3%** (posterior), versus **7.1%** with oracle geology. However, weight concentrates sharply (`ESS = 1.85`): `r05` (`0.696`), `r02` (`0.234`), `r13` (`0.049`), and `r17` (`0.017`) absorb `99.6%` of total mass, collapsing ensemble spread and driving raw posterior coverage down to `8.3% / 10.4%`.
 - **High water-cut Koval leverage:** Because the mature Egg waterflood operates near high water cut, small errors in predicted `wc_frac` are amplified into large relative oil-rate errors in `CRMP + Koval` (`83.3%` Mode 1, `48.1%` / `74.9%` Mode 2), whereas observed-only decline/ML models directly anchor oil rate.
 

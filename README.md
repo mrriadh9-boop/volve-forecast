@@ -123,7 +123,7 @@ VOLVE_SKIP_REAL_DATA=1 python -m pytest -v
 
 The skipped-real-data test command and `python -m volve.norne_benchmark` run on a fresh clone, while `--skip-train` requires prior model checkpoints in `models/`.
 
-With `Volve production data.xlsx` placed in `data/raw/`, run all 139 tests and regenerate cached post-processing tables or evaluations without retraining.
+With `Volve production data.xlsx` placed in `data/raw/`, run all 167 tests and regenerate cached post-processing tables or evaluations without retraining.
 
 ```powershell
 python -m pytest -v
@@ -140,7 +140,7 @@ python -u -m volve.cli --steps physics cv train eval calibrate portfolio_mc impo
 python -m volve.norne_benchmark
 ```
 
-For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks/`: `volve_cv.ipynb`, `volve_train.ipynb`, and `norne_opm_benchmark.ipynb`.
+For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks/`: `volve_cv.ipynb`, `volve_train.ipynb`, `norne_opm_benchmark.ipynb`, `egg_opm_benchmark_v090.ipynb`, and `egg_ml_and_foundation_v090.ipynb`.
 
 ```text
 .
