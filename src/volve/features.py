@@ -393,6 +393,7 @@ def build_horizon_dataset(
     crmp_refine_tau: bool = False,
     koval_throughput_mode: str = "produced_liquid",
     koval_k_ridge: float = 0.0,
+    require_surface_sensors: bool = True,
 ) -> HorizonDataset:
     """Build strictly causal H-day-ahead sequence + tabular dataset across producers.
 
@@ -555,7 +556,9 @@ def build_horizon_dataset(
                 continue
             lag_pos = lag_lo + int(valid[-1])
 
-            if not (np.isfinite(whp_arr[lag_pos]) and np.isfinite(wht_arr[lag_pos]) and np.isfinite(chk_arr[lag_pos])):
+            if require_surface_sensors and not (
+                np.isfinite(whp_arr[lag_pos]) and np.isfinite(wht_arr[lag_pos]) and np.isfinite(chk_arr[lag_pos])
+            ):
                 continue
 
             anchor_oil = float(oil_7d_arr[lag_pos])
@@ -1315,10 +1318,18 @@ class PreCutoffScaler:
         self.scale_static_idx = list(dataset.scale_static_indices)
 
         x_fit = dataset.X_seq_raw[fit_mask][:, :, self.cont_seq_idx]
-        mean_s = np.nanmean(x_fit, axis=(0, 1))
-        std_s = np.nanstd(x_fit, axis=(0, 1))
-        mean_s = np.where(np.isfinite(mean_s), mean_s, 0.0)
-        std_s = np.where(np.isfinite(std_s) & (std_s >= 1e-6), std_s, 1.0)
+        n_cont = x_fit.shape[2]
+        mean_s = np.zeros(n_cont, dtype=x_fit.dtype)
+        std_s = np.ones(n_cont, dtype=x_fit.dtype)
+        for ci in range(n_cont):
+            col = x_fit[:, :, ci]
+            if np.isfinite(col).any():
+                mu = np.nanmean(col)
+                sd = np.nanstd(col)
+                if np.isfinite(mu):
+                    mean_s[ci] = mu
+                if np.isfinite(sd) and sd >= 1e-6:
+                    std_s[ci] = sd
         self.seq_mean = mean_s.astype(np.float32)
         self.seq_std = std_s.astype(np.float32)
 
@@ -1327,10 +1338,11 @@ class PreCutoffScaler:
         st_std = np.ones(st_fit.shape[1], dtype=np.float32)
         for ci in self.scale_static_idx:
             col = st_fit[:, ci]
-            mu = float(np.nanmean(col))
-            sd = float(np.nanstd(col))
-            st_mean[ci] = mu if np.isfinite(mu) else 0.0
-            st_std[ci] = sd if (np.isfinite(sd) and sd >= 1e-6) else 1.0
+            if np.isfinite(col).any():
+                mu = float(np.nanmean(col))
+                sd = float(np.nanstd(col))
+                st_mean[ci] = mu if np.isfinite(mu) else 0.0
+                st_std[ci] = sd if (np.isfinite(sd) and sd >= 1e-6) else 1.0
         self.static_mean = st_mean
         self.static_std = st_std
 
