@@ -537,13 +537,21 @@ def _project_psd_corr(mat: np.ndarray, eps: float = 1e-4) -> np.ndarray:
     return corr
 
 
+def _dynamic_oil_log_floor(p50_vals: np.ndarray) -> float:
+    """Compute a scale-aware positive log floor (<= 1.0 Sm3/d; exact 1.0 on high-rate wells)."""
+    arr = np.asarray(p50_vals, dtype=np.float64)
+    pos = arr[np.isfinite(arr) & (arr > 0.0)]
+    return min(1.0, max(1e-3, 0.1 * float(np.median(pos)))) if pos.size > 0 else 1.0
+
+
 def _extract_log_scales(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract (mid_log, sig_lo, sig_hi) from calibrated (preferred) or raw oil quantile bands."""
     lo_col = "oil_P90_cal" if "oil_P90_cal" in df.columns else "oil_P90_low"
     hi_col = "oil_P10_cal" if "oil_P10_cal" in df.columns else "oil_P10_high"
-    mid_log = np.log(df["oil_P50_mid"].clip(lower=1.0).to_numpy(dtype=np.float64))
-    lo_log = np.log(df[lo_col].clip(lower=1.0).to_numpy(dtype=np.float64))
-    hi_log = np.log(df[hi_col].clip(lower=1.0).to_numpy(dtype=np.float64))
+    floor = _dynamic_oil_log_floor(df["oil_P50_mid"].to_numpy(dtype=np.float64))
+    mid_log = np.log(df["oil_P50_mid"].clip(lower=floor).to_numpy(dtype=np.float64))
+    lo_log = np.log(df[lo_col].clip(lower=floor).to_numpy(dtype=np.float64))
+    hi_log = np.log(df[hi_col].clip(lower=floor).to_numpy(dtype=np.float64))
     sig_lo = np.maximum((mid_log - lo_log) / Z_90, 0.02)
     sig_hi = np.maximum((hi_log - mid_log) / Z_90, 0.02)
     return mid_log, sig_lo, sig_hi
@@ -715,7 +723,8 @@ def fit_residual_correlation_model(
             )
 
     mid_log, sig_lo, sig_hi = _extract_log_scales(df)
-    y_log = np.log(df["oil_actual"].clip(lower=1.0).to_numpy(dtype=np.float64))
+    floor = _dynamic_oil_log_floor(df["oil_P50_mid"].to_numpy(dtype=np.float64))
+    y_log = np.log(df["oil_actual"].clip(lower=floor).to_numpy(dtype=np.float64))
     diff = y_log - mid_log
     z_vals = np.where(diff >= 0.0, diff / sig_hi, diff / sig_lo)
     z_vals = np.clip(z_vals, -4.0, 4.0)
@@ -1026,7 +1035,8 @@ def simulate_correlated_cumulative_oil(
                 shift_emp = _clipped_split_lognormal_log_shift(sl_1d, sh_1d)[None, :]
             log_y = np.clip(ml - shift_emp + sigma * zw, ml + MC_LOG_CLIP_LO, ml + MC_LOG_CLIP_HI)
 
-        y_ksm3 = np.exp(log_y) / 1e3
+        p50_w = df["oil_P50_mid"].to_numpy(dtype=np.float64)[mask][None, :]
+        y_ksm3 = np.where(p50_w > 0.0, np.exp(log_y), 0.0) / 1e3
         well_totals[:, wi] = y_ksm3.sum(axis=1)
         np.add.at(field_daily_sim, (slice(None), ti), y_ksm3)
 

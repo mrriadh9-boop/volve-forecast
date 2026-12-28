@@ -450,6 +450,8 @@ def train_torch_model(
                 batch_iter = train_loader  # type: ignore[assignment]
 
             for bx, bs, by, bw in batch_iter:
+                if is_conv and bx.shape[0] == 1 and bx.shape[1] == 1:
+                    continue
                 if not use_gpu_cache:
                     bx = bx.to(device, non_blocking=use_cuda)
                     bs = bs.to(device, non_blocking=use_cuda)
@@ -554,6 +556,20 @@ def predict_torch_model(
     """Run batched inference and return (predictions_np, latency_ms)."""
     model = model.to(device)
     model.eval()
+    if len(X_seq) == 0:
+        if isinstance(model, (QuantileMultiWellGRU, QuantileMultiWellTCN)):
+            empty = np.empty((0, 2, int(model.n_q)), dtype=np.float32)
+        elif isinstance(model, (SingleTargetQuantileGRU, SingleTargetQuantileTCN)):
+            empty = np.empty((0, int(model.n_q)), dtype=np.float32)
+        elif isinstance(model, MultiWellGRU):
+            empty = np.empty((0, 2), dtype=np.float32)
+        else:
+            with torch.no_grad():
+                dx = torch.zeros((1, *X_seq.shape[1:]), dtype=torch.float32, device=device)
+                ds = torch.zeros((1, *static_all.shape[1:]), dtype=torch.float32, device=device)
+                dout = model(dx, ds)
+            empty = np.empty((0, *dout.shape[1:]), dtype=np.float32)
+        return empty, 0.0
     is_conv = any(isinstance(mod, nn.Conv1d) for mod in model.modules())
     use_cudnn_toggle = bool(is_conv and device.type == "cuda" and torch.cuda.is_available())
     prev_det = torch.backends.cudnn.deterministic if use_cudnn_toggle else None

@@ -1099,9 +1099,11 @@ def _portfolio_mc_bands(
         naive_lo += float(np.sum(p90 * dt_a)) / 1000.0
         naive_hi += float(np.sum(p10 * dt_a)) / 1000.0
 
-        mid_log = np.log(np.maximum(p50, 1.0))
-        sig_lo = np.maximum((mid_log - np.log(np.maximum(p90, 1.0))) / Z_90, 0.02)
-        sig_hi = np.maximum((np.log(np.maximum(p10, 1.0)) - mid_log) / Z_90, 0.02)
+        pos_p50 = p50[np.isfinite(p50) & (p50 > 0.0)]
+        floor = min(1.0, max(1e-3, 0.1 * float(np.median(pos_p50)))) if pos_p50.size > 0 else 1.0
+        mid_log = np.log(np.maximum(p50, floor))
+        sig_lo = np.maximum((mid_log - np.log(np.maximum(p90, floor))) / Z_90, 0.02)
+        sig_hi = np.maximum((np.log(np.maximum(p10, floor)) - mid_log) / Z_90, 0.02)
         sl_1d, sh_1d = _cap_mc_log_scales(sig_lo, sig_hi)
         shift = _clipped_split_lognormal_log_shift(sl_1d, sh_1d)[None, :]
 
@@ -1791,21 +1793,48 @@ def _load_realization_csvs(summary_dir: Path, pattern: str) -> Dict[int, pd.Data
     return out
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, prog: Optional[str] = None) -> int:
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="Run Egg Model OPM Twin-Experiment Mode 1 & Mode 2 benchmarks."
     )
-    parser.add_argument("--egg-dir", type=Path, default=Path("outputs/egg"))
+    parser.add_argument(
+        "--egg-dir",
+        type=Path,
+        default=Path("outputs/egg"),
+        help="Output directory for Egg Model benchmark artifacts (default: outputs/egg).",
+    )
     parser.add_argument(
         "--from-summaries",
         type=Path,
         default=None,
         help="Load pre-computed plain CSV summaries (egg_observed_panel.csv, egg_injector_panel.csv, prior_frozen_r*.csv, etc.).",
     )
-    parser.add_argument("--t-cut-days", type=int, default=EGG_TCUT_DAYS)
-    parser.add_argument("--step-days", type=int, default=EGG_STEP_DAYS)
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44, 45, 46])
-    parser.add_argument("--max-epochs", type=int, default=60)
+    parser.add_argument(
+        "--t-cut-days",
+        type=int,
+        default=EGG_TCUT_DAYS,
+        help=f"Blind forecast cutoff time in days (default: {EGG_TCUT_DAYS}).",
+    )
+    parser.add_argument(
+        "--step-days",
+        type=int,
+        default=EGG_STEP_DAYS,
+        help=f"Simulation reporting step size in days (default: {EGG_STEP_DAYS}).",
+    )
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=[42, 43, 44, 45, 46],
+        help="Random seeds for Mode 2 ML ensembles (default: 42 43 44 45 46).",
+    )
+    parser.add_argument(
+        "--max-epochs",
+        type=int,
+        default=60,
+        help="Maximum training epochs for Mode 2 neural models (default: 60).",
+    )
     parser.add_argument("--smoke", action="store_true", help="Run fast synthetic smoke benchmark (<10s).")
     args = parser.parse_args(argv)
 

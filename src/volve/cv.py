@@ -184,9 +184,15 @@ def _run_cv_model_family(
     model_type: str,
     seeds: Sequence[int] = (42, 43, 44),
     wc_target_mode: str = "anchor_delta",
+    wc_residual_bound: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Train & return per-fold OOF raw quantile predictions (N_val, 2, 3) for a model family."""
-    Y_all = make_targets(dataset.meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
+    Y_all = make_targets(
+        dataset.meta,
+        target_mode=target_mode,
+        wc_target_mode=wc_target_mode,
+        wc_residual_bound=wc_residual_bound,
+    )
     results = []
     for f in folds:
         scaler = PreCutoffScaler().fit(
@@ -338,7 +344,10 @@ def run_pre_cutoff_cv(
     exp1_results: Dict[str, List[Dict[str, Any]]] = {}
     exp1_scores: Dict[str, float] = {}
     for tm in ("median_log", "median_log1p", "last_log1p"):
-        res = _run_cv_model_family(ds_v1, folds_v1, cfg, device, target_mode=tm, model_type="gru", seeds=cv_seeds)
+        res = _run_cv_model_family(
+            ds_v1, folds_v1, cfg, device, target_mode=tm, model_type="gru", seeds=cv_seeds,
+            wc_residual_bound=cfg.features.wc_residual_bound,
+        )
         exp1_results[tm] = res
         row = _eval_oof_bundle([r["df"] for r in res], "Exp1_Target", tm, fold_counts_str, fold_well_cols)
         exp_rows.append(row)
@@ -358,7 +367,10 @@ def run_pre_cutoff_cv(
     row_v1 = _eval_oof_bundle([r["df"] for r in exp2_res_v1], "Exp2_Features", "v1_baseline", fold_counts_str, fold_well_cols)
     exp_rows.append(row_v1)
 
-    exp2_res_v2 = _run_cv_model_family(ds_v2, folds_v2, cfg, device, target_mode=best_target, model_type="gru", seeds=cv_seeds)
+    exp2_res_v2 = _run_cv_model_family(
+        ds_v2, folds_v2, cfg, device, target_mode=best_target, model_type="gru", seeds=cv_seeds,
+        wc_residual_bound=cfg.features.wc_residual_bound,
+    )
     row_v2 = _eval_oof_bundle([r["df"] for r in exp2_res_v2], "Exp2_Features", "v2_physics", fold_counts_str, fold_well_cols)
     exp_rows.append(row_v2)
 
@@ -384,8 +396,14 @@ def run_pre_cutoff_cv(
 
     # ---- Experiment 3: Model Diversity & Convex Blending ----
     print(f"\n[CV Exp 3] Model Diversity & Blending ({best_feat_set}, {best_target})", flush=True)
-    gbr_cv = _run_cv_model_family(best_ds, best_folds, cfg, device, target_mode=best_target, model_type="gbr", seeds=cv_seeds)
-    tcn_cv = _run_cv_model_family(best_ds, best_folds, cfg, device, target_mode=best_target, model_type="tcn", seeds=cv_seeds)
+    gbr_cv = _run_cv_model_family(
+        best_ds, best_folds, cfg, device, target_mode=best_target, model_type="gbr", seeds=cv_seeds,
+        wc_residual_bound=cfg.features.wc_residual_bound,
+    )
+    tcn_cv = _run_cv_model_family(
+        best_ds, best_folds, cfg, device, target_mode=best_target, model_type="tcn", seeds=cv_seeds,
+        wc_residual_bound=cfg.features.wc_residual_bound,
+    )
 
     candidates: Dict[str, Tuple[Tuple[float, float, float], List[pd.DataFrame]]] = {
         "gru_only": ((1.0, 0.0, 0.0), [r["df"] for r in gru_cv]),
@@ -405,7 +423,15 @@ def run_pre_cutoff_cv(
                 [rg["pred_q_raw"], rt["pred_q_raw"], rb["pred_q_raw"]],
                 [w_gru, w_tcn, w_gbr],
             )
-            dfs_b.append(_preds_to_df(rg["meta_va"], rg["reg_va"], bq, target_mode=best_target))
+            dfs_b.append(
+                _preds_to_df(
+                    rg["meta_va"],
+                    rg["reg_va"],
+                    bq,
+                    target_mode=best_target,
+                    wc_residual_bound=cfg.features.wc_residual_bound,
+                )
+            )
         candidates[label] = ((w_gru, w_tcn, w_gbr), dfs_b)
 
     exp3_scores: Dict[str, float] = {}
@@ -734,14 +760,17 @@ def run_pre_cutoff_cqr_and_dca_checks(
         gru_cv = _run_cv_model_family(
             ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gru",
             seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+            wc_residual_bound=cfg.features.wc_residual_bound,
         )
         tcn_cv = _run_cv_model_family(
             ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="tcn",
             seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+            wc_residual_bound=cfg.features.wc_residual_bound,
         )
         gbr_cv = _run_cv_model_family(
             ds, folds, cfg, device, target_mode=cfg.features.target_mode, model_type="gbr",
             seeds=cv_seeds, wc_target_mode=cfg.features.wc_target_mode,
+            wc_residual_bound=cfg.features.wc_residual_bound,
         )
 
     oof_folds = []
@@ -757,6 +786,7 @@ def run_pre_cutoff_cqr_and_dca_checks(
                 bq,
                 target_mode=cfg.features.target_mode,
                 wc_target_mode=cfg.features.wc_target_mode,
+                wc_residual_bound=cfg.features.wc_residual_bound,
             )
         )
 
@@ -863,6 +893,7 @@ def run_blend_permutation_importance(
     tcn_wc_models: Optional[Sequence[nn.Module]] = None,
     custom_pruning_spec: Optional[Dict[str, Any]] = None,
     wc_target_mode: str = "anchor_delta",
+    wc_residual_bound: Optional[float] = None,
 ) -> pd.DataFrame:
     """Within-well grouped permutation importance on the full CV-selected blend."""
     wg, wt, wb = blend_weights
@@ -925,7 +956,11 @@ def run_blend_permutation_importance(
                 weights_use.append(wb)
             blended = blend_quantile_predictions(preds_list, weights_use)
         oil_q, wc_q = invert_predictions(
-            blended, meta_te, target_mode=target_mode, wc_target_mode=wc_target_mode
+            blended,
+            meta_te,
+            target_mode=target_mode,
+            wc_target_mode=wc_target_mode,
+            wc_residual_bound=wc_residual_bound,
         )
         p_oil = oil_q[:, 1]
         p_wc = wc_q[:, 1]
@@ -997,6 +1032,7 @@ def run_permutation_importance(
     gru_wc_models: Optional[Sequence[nn.Module]] = None,
     custom_pruning_spec: Optional[Dict[str, Any]] = None,
     wc_target_mode: str = "anchor_delta",
+    wc_residual_bound: Optional[float] = None,
 ) -> pd.DataFrame:
     """Within-well grouped permutation importance on the P50 ensemble."""
     X_seq_all, static_all, _, _ = scaler.transform(dataset)
@@ -1034,7 +1070,11 @@ def run_permutation_importance(
             raw_preds = [predict_torch_model(m, xs, st, device)[0] for m in models]
             ens = np.sort(np.mean(raw_preds, axis=0), axis=-1)
         oil_q, wc_q = invert_predictions(
-            ens, meta_te, target_mode=target_mode, wc_target_mode=wc_target_mode
+            ens,
+            meta_te,
+            target_mode=target_mode,
+            wc_target_mode=wc_target_mode,
+            wc_residual_bound=wc_residual_bound,
         )
         p_oil = oil_q[:, 1]
         p_wc = wc_q[:, 1]
@@ -2310,7 +2350,12 @@ def compute_pre_cutoff_cv_group_importance(
 
     target_mode = cfg.features.target_mode
     wc_target_mode = getattr(cfg.features, "wc_target_mode", "anchor_delta")
-    Y_all = make_targets(dataset.meta, target_mode=target_mode, wc_target_mode=wc_target_mode)
+    Y_all = make_targets(
+        dataset.meta,
+        target_mode=target_mode,
+        wc_target_mode=wc_target_mode,
+        wc_residual_bound=cfg.features.wc_residual_bound,
+    )
     rng = np.random.default_rng(seed)
 
     deltas_by_group: Dict[str, Dict[str, List[float]]] = {
@@ -2343,7 +2388,13 @@ def compute_pre_cutoff_cv_group_importance(
 
         def _eval_tab(xt: pd.DataFrame) -> Tuple[float, float]:
             pq = gbr.predict(xt)
-            oq, wq = invert_predictions(pq, meta_va, target_mode=target_mode, wc_target_mode=wc_target_mode)
+            oq, wq = invert_predictions(
+                pq,
+                meta_va,
+                target_mode=target_mode,
+                wc_target_mode=wc_target_mode,
+                wc_residual_bound=cfg.features.wc_residual_bound,
+            )
             po = oq[:, 1]
             pw = wq[:, 1]
             o_e, w_e = [], []

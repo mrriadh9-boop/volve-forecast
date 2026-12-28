@@ -597,3 +597,107 @@ def test_multiday_offset_injector_dates_align_causally(tmp_path: Path) -> None:
         ds.obs_panel_df, ds.inj_panel_df, feat_df.head(5), seq_len=6, wells=ds.producers
     )
     assert (x_seq[:, :, 3] > 0.0).all()
+
+
+# ---------------------------------------------------------------------------
+# Sprint 3A Targeted Regression Tests (B-05, B-06, B-14)
+# ---------------------------------------------------------------------------
+
+
+def test_b05_roleless_unified_csv_shutin_injector_partitioning(tmp_path: Path) -> None:
+    dates = pd.date_range("2022-01-01", periods=10, freq="D")
+    p1 = pd.DataFrame(
+        {"date": dates.strftime("%Y-%m-%d"), "well": "P1", "oil_rate": 200.0, "water_rate": 50.0, "water_inj_rate": 0.0}
+    )
+    p2 = pd.DataFrame(
+        {"date": dates.strftime("%Y-%m-%d"), "well": "P2", "oil_rate": 150.0, "water_rate": 80.0, "water_inj_rate": 0.0}
+    )
+    # Injector has 6 active injection days and 4 shut-in (0.0) days; no role column provided.
+    wi_rates = [500.0] * 6 + [0.0] * 4
+    inj = pd.DataFrame(
+        {"date": dates.strftime("%Y-%m-%d"), "well": "INJ-SI", "oil_rate": 0.0, "water_rate": 0.0, "water_inj_rate": wi_rates}
+    )
+    p = tmp_path / "unified_shutin_inj.csv"
+    pd.concat([p1, p2, inj], ignore_index=True).to_csv(p, index=False)
+
+    ds = load_field_csv(p)
+    assert "INJ-SI" not in set(ds.obs_panel_df["well"])
+    assert set(ds.producers) == {"P1", "P2"}
+    assert ds.injectors == ("INJ-SI",)
+    inj_rows = ds.inj_panel_df.loc[ds.inj_panel_df["well"] == "INJ-SI", "winj_rate_sm3d"]
+    assert len(inj_rows) == 10
+    assert int((inj_rows == 0.0).sum()) == 4
+
+
+def test_b06_water_cut_one_caps_spike_and_warns(tmp_path: Path) -> None:
+    dates = pd.date_range("2022-01-01", periods=4, freq="D")
+    p = tmp_path / "wc_only_extreme.csv"
+    pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "well": "P1",
+            "oil_rate": [100.0, 100.0, 100.0, 100.0],
+            "water_cut": [0.2, 0.999, 1.0, 0.5],
+        }
+    ).to_csv(p, index=False)
+
+    with pytest.warns(UserWarning, match="water_cut >= 0.995"):
+        ds = load_field_csv(p)
+
+    active = ds.prod_df.loc[ds.prod_df["is_active"] == 1.0]
+    assert len(active) == 4
+    assert np.isfinite(active["wat_24h"]).all()
+    assert (active["wat_24h"] <= 100.0 * active["oil_24h"] + 1e-9).all()
+
+
+def test_b14_seq_len_lte_lag_tolerance_retains_early_rows() -> None:
+    from volve.features import build_calendar_stage2_dataset, build_horizon_dataset
+
+    n_days = 45
+    dates = pd.date_range("2021-01-01", periods=n_days, freq="D")
+    prod_df = pd.DataFrame(
+        {
+            "DATEPRD": dates,
+            "NPD_WELL_BORE_NAME": "W1",
+            "ON_STREAM_HRS": 24.0,
+            "BORE_OIL_VOL": np.linspace(500.0, 420.0, n_days),
+            "BORE_WAT_VOL": np.linspace(100.0, 140.0, n_days),
+            "AVG_DOWNHOLE_PRESSURE": 230.0,
+            "AVG_WHP_P": 40.0,
+            "AVG_WHT_P": 65.0,
+            "AVG_CHOKE_SIZE_P": 50.0,
+        }
+    )
+    field_wi_df = pd.DataFrame(
+        {"field_wi_30d": 1000.0, "cum_wi_mm3": np.linspace(0.01, 0.05, n_days)},
+        index=dates,
+    )
+    horizon_days = 5
+    seq_len = 5
+    lag_tol = 10
+    expected_first = dates[0] + pd.Timedelta(days=horizon_days + seq_len - 1)
+
+    ds_h = build_horizon_dataset(
+        prod_df,
+        field_wi_df,
+        horizon_days=horizon_days,
+        seq_len=seq_len,
+        lag_tolerance_days=lag_tol,
+        min_well_samples=10,
+        excluded_producers=(),
+    )
+    assert not ds_h.meta.empty
+    assert ds_h.meta["target_date"].min() == expected_first
+
+    ds_cal = build_calendar_stage2_dataset(
+        prod_df,
+        field_wi_df,
+        horizon_days=horizon_days,
+        seq_len=seq_len,
+        lag_tolerance_days=lag_tol,
+        min_well_samples=10,
+        excluded_producers=(),
+    )
+    assert not ds_cal.meta.empty
+    assert ds_cal.meta["target_date"].min() == expected_first
+

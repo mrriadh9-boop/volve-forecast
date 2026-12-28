@@ -379,13 +379,35 @@ def predict_chronos3_rolling(
             target=wc_col,
         )
 
-        o90 = np.maximum(_extract_quantile_column(raw_oil, q_lo), 0.0)
-        o50 = np.maximum(_extract_quantile_column(raw_oil, q_mid), o90)
-        o10 = np.maximum(_extract_quantile_column(raw_oil, q_hi), o50)
+        raw_o90 = _extract_quantile_column(raw_oil, q_lo)
+        raw_o50 = _extract_quantile_column(raw_oil, q_mid)
+        raw_o10 = _extract_quantile_column(raw_oil, q_hi)
 
-        w90 = np.clip(_extract_quantile_column(raw_wc, q_lo), 0.0, 1.0)
-        w50 = np.clip(_extract_quantile_column(raw_wc, q_mid), w90, 1.0)
-        w10 = np.clip(_extract_quantile_column(raw_wc, q_hi), w50, 1.0)
+        raw_w90 = _extract_quantile_column(raw_wc, q_lo)
+        raw_w50 = _extract_quantile_column(raw_wc, q_mid)
+        raw_w10 = _extract_quantile_column(raw_wc, q_hi)
+
+        for label, arr in (
+            (f"{oil_col} q={q_lo}", raw_o90),
+            (f"{oil_col} q={q_mid}", raw_o50),
+            (f"{oil_col} q={q_hi}", raw_o10),
+            (f"{wc_col} q={q_lo}", raw_w90),
+            (f"{wc_col} q={q_mid}", raw_w50),
+            (f"{wc_col} q={q_hi}", raw_w10),
+        ):
+            if not np.isfinite(arr).all():
+                raise ValueError(
+                    f"Non-finite (NaN/Inf) Chronos forecast detected at origin {orig_ts.date()} "
+                    f"for target/quantile {label!r}."
+                )
+
+        o90 = np.maximum(raw_o90, 0.0)
+        o50 = np.maximum(raw_o50, o90)
+        o10 = np.maximum(raw_o10, o50)
+
+        w90 = np.clip(raw_w90, 0.0, 1.0)
+        w50 = np.clip(raw_w50, w90, 1.0)
+        w10 = np.clip(raw_w10, w50, 1.0)
 
         oil_part = pd.DataFrame(
             {
@@ -468,11 +490,17 @@ def score_foundation_challenger(
     oil_col: str = "oil_rate_sm3d",
     wc_col: str = "wc_frac",
     strict_coverage: bool = False,
+    matched_keys_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """Score a foundation challenger rolling forecast against observed producer rates and water cut.
 
-    Computes equal-well macro ``oil_wape_pct`` and ``wc_mae_pts`` (matching Volve and Egg
-    scoreboards) alongside ``oil_wape_vol_weighted_pct``.
+    Computes equal-well macro ``oil_wape_pct``, ``wc_mae_pts``, ``oil_cov_80_macro_pct``,
+    and ``wc_cov_80_macro_pct`` (matching Volve and Egg scoreboards) alongside pooled
+    ``oil_wape_vol_weighted_pct``, ``oil_cov_80_pct``, and ``wc_cov_80_pct``.
+
+    Notes on Winkler score units:
+    - ``oil_winkler_80`` is computed in linear ``Sm3/d`` units.
+    - ``wc_winkler_80`` is computed in water-cut fraction units (``[0, 1]``).
     """
     p = pred_df.copy()
     o = obs_df.copy()
@@ -490,12 +518,23 @@ def score_foundation_challenger(
     )
     o_valid = o_valid.loc[obs_finite].copy()
 
+    keys: Optional[pd.DataFrame] = None
+    if matched_keys_df is not None:
+        if not {"well", "date"}.issubset(matched_keys_df.columns):
+            raise ValueError("matched_keys_df must contain 'well' and 'date' columns.")
+        keys = matched_keys_df[["well", "date"]].copy()
+        keys["date"] = _as_dt64_ns(keys["date"])
+        keys = keys.drop_duplicates(subset=["well", "date"]).reset_index(drop=True)
+        o_valid = o_valid.merge(keys, on=["well", "date"], how="inner")
+
     merged = o_valid.merge(p, on=["well", "date"], how="inner")
     if merged.empty:
         raise ValueError(f"Zero overlapping rows between {model_name!r} predictions and observations.")
-    if strict_coverage and len(merged) != len(p):
+    expected_n = len(keys) if keys is not None else len(p)
+    if strict_coverage and len(merged) != expected_n:
+        target_label = "matched key" if keys is not None else "predicted"
         raise ValueError(
-            f"Strict coverage violation for {model_name!r}: matched {len(merged)} of {len(p)} predicted rows."
+            f"Strict coverage violation for {model_name!r}: matched {len(merged)} of {expected_n} {target_label} rows."
         )
 
     for col in ("oil_P90", "oil_P50", "oil_P10", "wc_P90", "wc_P50", "wc_P10"):
@@ -516,22 +555,33 @@ def score_foundation_challenger(
     # Equal-well macro metrics matching Volve and Egg scoreboards
     per_well_wape: List[float] = []
     per_well_wc_mae: List[float] = []
+    per_well_oil_cov: List[float] = []
+    per_well_wc_cov: List[float] = []
     for _well, gw in merged.groupby("well", sort=True):
         yw_o = gw[oil_col].to_numpy(dtype=np.float64)
         pw_o = gw["oil_P50"].to_numpy(dtype=np.float64)
+        ow90 = gw["oil_P90"].to_numpy(dtype=np.float64)
+        ow10 = gw["oil_P10"].to_numpy(dtype=np.float64)
         yw_w = gw[wc_col].to_numpy(dtype=np.float64)
         pw_w = gw["wc_P50"].to_numpy(dtype=np.float64)
+        ww90 = gw["wc_P90"].to_numpy(dtype=np.float64)
+        ww10 = gw["wc_P10"].to_numpy(dtype=np.float64)
         per_well_wape.append(
             100.0 * float(np.sum(np.abs(pw_o - yw_o)) / max(float(np.sum(np.abs(yw_o))), 1e-9))
         )
         per_well_wc_mae.append(100.0 * float(np.mean(np.abs(pw_w - yw_w))))
+        per_well_oil_cov.append(100.0 * float(np.mean((yw_o >= ow90) & (yw_o <= ow10))))
+        per_well_wc_cov.append(100.0 * float(np.mean((yw_w >= ww90) & (yw_w <= ww10))))
 
     oil_wape_macro = float(np.mean(per_well_wape))
     oil_wape_vol = 100.0 * float(np.sum(np.abs(p_o - y_o)) / max(float(np.sum(np.abs(y_o))), 1e-9))
     wc_mae_macro_pts = float(np.mean(per_well_wc_mae))
     oil_cov = 100.0 * float(np.mean((y_o >= o90) & (y_o <= o10)))
     wc_cov = 100.0 * float(np.mean((y_w >= w90) & (y_w <= w10)))
+    oil_cov_macro = float(np.mean(per_well_oil_cov))
+    wc_cov_macro = float(np.mean(per_well_wc_cov))
 
+    # Winkler scores: oil_winkler_80 in linear Sm3/d units; wc_winkler_80 in fraction [0, 1] units.
     return {
         "model": str(model_name),
         "horizon_days": int(horizon_days),
@@ -540,7 +590,9 @@ def score_foundation_challenger(
         "oil_wape_vol_weighted_pct": oil_wape_vol,
         "wc_mae_pts": wc_mae_macro_pts,
         "oil_cov_80_pct": oil_cov,
+        "oil_cov_80_macro_pct": oil_cov_macro,
         "oil_winkler_80": winkler_interval_score(y_o, o90, o10, alpha=0.20),
         "wc_cov_80_pct": wc_cov,
+        "wc_cov_80_macro_pct": wc_cov_macro,
         "wc_winkler_80": winkler_interval_score(y_w, w90, w10, alpha=0.20),
     }

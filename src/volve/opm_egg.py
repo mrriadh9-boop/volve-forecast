@@ -992,6 +992,26 @@ def verify_counterfactual_deck_causality(
     forbidden_kws = {"WCONHIST", "GCONHIST", "INCLUDE"}
     inj_set = {w.upper() for w in injectors}
     active_rates: Dict[str, float] = {}
+    pre_lines = lines[:m_idx]
+    j = 0
+    n_pre = len(pre_lines)
+    while j < n_pre:
+        kw_pre = _extract_keyword(pre_lines[j])
+        j += 1
+        if kw_pre == "WCONINJE":
+            while j < n_pre:
+                ln = pre_lines[j]
+                j += 1
+                cleaned = strip_eclipse_comment(ln).strip()
+                if not cleaned:
+                    continue
+                if cleaned == "/":
+                    break
+                toks = tokenize_record(cleaned)
+                if len(toks) >= 5 and toks[0] is not None and toks[4] is not None:
+                    w_name = str(toks[0]).strip().upper()
+                    if w_name in inj_set:
+                        active_rates[w_name] = float(toks[4])
     n_blocks = 0
     max_block_total = 0.0
     min_rate_seen = float("inf")
@@ -1041,7 +1061,12 @@ def verify_counterfactual_deck_causality(
                         f"Post-T_cut total injection {tot_rate:.3f} exceeds capacity "
                         f"{total_inj_cap_sm3d:.3f} (tol={tol})."
                     )
-                if equality_total_inj and len(active_rates) == len(inj_set):
+                if equality_total_inj:
+                    if len(active_rates) != len(inj_set):
+                        missing = sorted(inj_set - set(active_rates.keys()))
+                        raise AssertionError(
+                            f"Post-T_cut equality check incomplete; missing active injector rates for: {missing}."
+                        )
                     if abs(tot_rate - float(total_inj_cap_sm3d)) > float(tol):
                         raise AssertionError(
                             f"Post-T_cut total injection {tot_rate:.3f} violates equality cap "
@@ -1386,6 +1411,11 @@ def compute_pre_tcut_posterior_weights(
     obs_key = obs_pre[["well", "days", "oil_rate_sm3d", "wc_frac"]].rename(
         columns={"oil_rate_sm3d": "oil_obs", "wc_frac": "wc_obs"}
     )
+    if not (
+        np.isfinite(obs_key["oil_obs"].to_numpy(dtype=np.float64)).all()
+        and np.isfinite(obs_key["wc_obs"].to_numpy(dtype=np.float64)).all()
+    ):
+        raise ValueError("obs_df contains non-finite oil_rate_sm3d or wc_frac values in pre-T_cut rows.")
     sigma_oil_floor = max(float(obs_key["oil_obs"].median()) * float(oil_sigma_rel), 1.0)
 
     records: List[Dict[str, Any]] = []
@@ -1413,15 +1443,20 @@ def compute_pre_tcut_posterior_weights(
         wc_obs = merged["wc_obs"].to_numpy(dtype=np.float64)
         wc_sim = merged["wc_sim"].to_numpy(dtype=np.float64)
 
-        oil_denom = max(float(np.sum(np.abs(oil_obs))), 1e-9)
-        oil_wape = 100.0 * float(np.sum(np.abs(oil_sim - oil_obs)) / oil_denom)
-        wc_mae_pts = 100.0 * float(np.mean(np.abs(wc_sim - wc_obs)))
+        if not (np.isfinite(oil_sim).all() and np.isfinite(wc_sim).all()):
+            oil_wape = float("inf")
+            wc_mae_pts = float("inf")
+            nll = float("inf")
+        else:
+            oil_denom = max(float(np.sum(np.abs(oil_obs))), 1e-9)
+            oil_wape = 100.0 * float(np.sum(np.abs(oil_sim - oil_obs)) / oil_denom)
+            wc_mae_pts = 100.0 * float(np.mean(np.abs(wc_sim - wc_obs)))
 
-        sig_oil = np.maximum(np.abs(oil_obs) * float(oil_sigma_rel), sigma_oil_floor)
-        sig_wc = max(float(wc_sigma_abs), 1e-4)
-        z_oil = (oil_sim - oil_obs) / sig_oil
-        z_wc = (wc_sim - wc_obs) / sig_wc
-        nll = 0.5 * float(np.mean(z_oil * z_oil + z_wc * z_wc))
+            sig_oil = np.maximum(np.abs(oil_obs) * float(oil_sigma_rel), sigma_oil_floor)
+            sig_wc = max(float(wc_sigma_abs), 1e-4)
+            z_oil = (oil_sim - oil_obs) / sig_oil
+            z_wc = (wc_sim - wc_obs) / sig_wc
+            nll = 0.5 * float(np.mean(z_oil * z_oil + z_wc * z_wc))
 
         records.append(
             {
@@ -1434,9 +1469,14 @@ def compute_pre_tcut_posterior_weights(
 
     out = pd.DataFrame(records)
     nll_arr = out["neg_log_lik"].to_numpy(dtype=np.float64)
-    logits = -(nll_arr - np.min(nll_arr)) / temp
-    w = np.exp(np.clip(logits, -700.0, 0.0))
-    w = w / np.sum(w)
+    finite_mask = np.isfinite(nll_arr)
+    if not np.any(finite_mask):
+        raise ValueError("Zero finite prior realizations remain for posterior weighting.")
+    w = np.zeros(len(nll_arr), dtype=np.float64)
+    nll_fin = nll_arr[finite_mask]
+    logits = -(nll_fin - np.min(nll_fin)) / temp
+    w_fin = np.exp(np.clip(logits, -700.0, 0.0))
+    w[finite_mask] = w_fin / np.sum(w_fin)
     out["weight"] = w
     ess = float(1.0 / np.sum(w * w))
     out["effective_sample_size"] = ess

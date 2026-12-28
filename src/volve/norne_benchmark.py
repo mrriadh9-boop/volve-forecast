@@ -245,9 +245,10 @@ def run_norne_benchmark(
     return {"mode1": mode1_res, "mode2": mode2_res, "per_well_cmp": per_well_cmp}
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None, prog: Optional[str] = None) -> argparse.Namespace:
     """Parse CLI arguments for the Norne Mode 1 + Mode 2 benchmark runner."""
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="Run the Norne head-to-head benchmark (Mode 1 open-loop + Mode 2 rolling monthly)."
     )
     parser.add_argument(
@@ -281,9 +282,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> None:
+def main(argv: Optional[Sequence[str]] = None, prog: Optional[str] = None) -> None:
     """CLI entrypoint for `python -m volve.norne_benchmark`."""
-    args = parse_args(argv)
+    args = parse_args(argv, prog=prog)
     t_start = time.perf_counter()
     run_norne_benchmark(
         norne_dir=args.norne_dir,

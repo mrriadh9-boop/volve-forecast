@@ -828,7 +828,7 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
     }
 
 
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> argparse.Namespace:
     epilog = (
         "Subcommands:\n"
         "  forecast          Run generic waterflood CSV forecasting & calibration\n"
@@ -839,6 +839,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "Legacy invocation (`volve --steps ...`) remains fully supported."
     )
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="Zero-leakage multi-well oil & water cut forecasting CLI.",
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1071,33 +1072,43 @@ def _run_optimize_cli(argv: List[str]) -> None:
 
 def main(argv: Optional[List[str]] = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] in SUBCOMMANDS:
-        subcmd = raw_argv[0]
-        rest = raw_argv[1:]
-        if subcmd == "forecast":
-            _run_forecast_cli(rest)
-            return
-        if subcmd == "optimize":
-            _run_optimize_cli(rest)
-            return
-        if subcmd == "benchmark-volve":
-            _run_volve_benchmark(rest)
-            return
-        if subcmd == "benchmark-egg":
-            from volve.egg_benchmark import main as egg_main
+    if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in SUBCOMMANDS:
+        print(
+            f"Error: Unknown subcommand '{raw_argv[0]}'. Valid subcommands: {', '.join(SUBCOMMANDS)}.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    try:
+        if raw_argv and raw_argv[0] in SUBCOMMANDS:
+            subcmd = raw_argv[0]
+            rest = raw_argv[1:]
+            if subcmd == "forecast":
+                _run_forecast_cli(rest)
+                return
+            if subcmd == "optimize":
+                _run_optimize_cli(rest)
+                return
+            if subcmd == "benchmark-volve":
+                _run_volve_benchmark(rest, prog="volve benchmark-volve")
+                return
+            if subcmd == "benchmark-egg":
+                from volve.egg_benchmark import main as egg_main
 
-            egg_main(rest)
-            return
-        if subcmd == "benchmark-norne":
-            from volve.norne_benchmark import main as norne_main
+                egg_main(rest, prog="volve benchmark-egg")
+                return
+            if subcmd == "benchmark-norne":
+                from volve.norne_benchmark import main as norne_main
 
-            norne_main(rest)
-            return
-    _run_volve_benchmark(raw_argv)
+                norne_main(rest, prog="volve benchmark-norne")
+                return
+        _run_volve_benchmark(raw_argv)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
-def _run_volve_benchmark(argv: Optional[List[str]] = None) -> None:
-    args = parse_args(argv)
+def _run_volve_benchmark(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
+    args = parse_args(argv, prog=prog)
     cfg = PipelineConfig()
     cfg.model.use_amp = bool(args.amp)
     cfg.model.device = str(args.device)
@@ -1368,6 +1379,7 @@ def _run_volve_benchmark(argv: Optional[List[str]] = None) -> None:
                         meta_te,
                         target_mode=cfg.features.target_mode,
                         wc_target_mode=cfg.features.wc_target_mode,
+                        wc_residual_bound=cfg.features.wc_residual_bound,
                     )[0][:, 1]
                     for s in range(len(artifacts["gru_models"]))
                 ],
@@ -1386,10 +1398,18 @@ def _run_volve_benchmark(argv: Optional[List[str]] = None) -> None:
         inf_timings["PooledQuantileHistGBR (6 trees)"] = gbr_ms
 
         gru_oil_q, gru_wc_q = invert_predictions(
-            gru_ens_raw, meta_te, target_mode=cfg.features.target_mode, wc_target_mode=cfg.features.wc_target_mode
+            gru_ens_raw,
+            meta_te,
+            target_mode=cfg.features.target_mode,
+            wc_target_mode=cfg.features.wc_target_mode,
+            wc_residual_bound=cfg.features.wc_residual_bound,
         )
         gbr_oil_q, gbr_wc_q = invert_predictions(
-            gbr_raw, meta_te, target_mode=cfg.features.target_mode, wc_target_mode=cfg.features.wc_target_mode
+            gbr_raw,
+            meta_te,
+            target_mode=cfg.features.target_mode,
+            wc_target_mode=cfg.features.wc_target_mode,
+            wc_residual_bound=cfg.features.wc_residual_bound,
         )
 
         # Refresh Test Inf (ms) in operational_metrics.csv while preserving training metrics
@@ -2016,6 +2036,7 @@ def _run_volve_benchmark(argv: Optional[List[str]] = None) -> None:
             tcn_wc_models=artifacts.get("tcn_wc_models"),
             custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
             wc_target_mode=cfg.features.wc_target_mode,
+            wc_residual_bound=cfg.features.wc_residual_bound,
         )
         perm_blend_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "permutation_importance.csv", index=False)
         plot_permutation_importance(
@@ -2041,6 +2062,7 @@ def _run_volve_benchmark(argv: Optional[List[str]] = None) -> None:
             gru_wc_models=artifacts.get("gru_wc_models"),
             custom_pruning_spec=artifacts.get("cv_pruning_spec") or cfg.model.cv_pruning_spec,
             wc_target_mode=cfg.features.wc_target_mode,
+            wc_residual_bound=cfg.features.wc_residual_bound,
         )
         perm_gru_df.drop(columns=["Short Label"]).to_csv(cfg.paths.tables_dir / "permutation_importance_gru.csv", index=False)
         print("\n=== Within-Well Grouped Permutation Importance (Ensemble) ===")

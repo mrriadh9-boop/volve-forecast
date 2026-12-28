@@ -7,6 +7,7 @@ causal CQR+ACI uncertainty quantification, and correlated Portfolio Monte Carlo 
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
@@ -561,7 +562,12 @@ def load_field_csv(
                 }
             ).sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"]).reset_index(drop=True)
     elif wi_in_all is not None:
-        inj_mask = (wi_in_all.fillna(0.0) > 0.0) & (oil_all.fillna(0.0) <= 0.0)
+        wi_clean = wi_in_all.fillna(0.0)
+        oil_clean = oil_all.fillna(0.0)
+        well_max_wi = wi_clean.groupby(wells_all).transform("max")
+        well_max_oil = oil_clean.groupby(wells_all).transform("max")
+        pure_inj_well = (well_max_wi > 0.0) & (well_max_oil <= 0.0)
+        inj_mask = pure_inj_well | ((wi_clean > 0.0) & (oil_clean <= 0.0))
         prod_mask = ~inj_mask
         if bool(inj_mask.any()):
             inj_dates = dates_all.loc[inj_mask]
@@ -572,7 +578,7 @@ def load_field_csv(
                     "DATEPRD": inj_dates.to_numpy(),
                     "NPD_WELL_BORE_NAME": inj_wells.to_numpy(),
                     "FLOW_KIND": "injection",
-                    "BORE_WI_VOL": wi_in_all.loc[inj_mask].fillna(0.0).to_numpy(dtype=np.float64),
+                    "BORE_WI_VOL": wi_clean.loc[inj_mask].to_numpy(dtype=np.float64),
                     "_wi_basis": _detect_basis(cfg.input_basis, wi_c),
                 }
             ).sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"]).reset_index(drop=True)
@@ -632,10 +638,24 @@ def load_field_csv(
         wat_raw_arr = p_wat.to_numpy(dtype=np.float64)
     else:
         assert p_wc is not None
-        wc_safe = np.clip(p_wc.to_numpy(dtype=np.float64), 0.0, 0.999999)
+        wc_raw_arr = p_wc.to_numpy(dtype=np.float64)
+        extreme_wc = (
+            np.isfinite(oil_raw_arr)
+            & (oil_raw_arr > 0.0)
+            & np.isfinite(wc_raw_arr)
+            & (wc_raw_arr >= 0.995)
+        )
+        if np.any(extreme_wc):
+            warnings.warn(
+                f"Detected {int(np.sum(extreme_wc))} row(s) with oil > 0 and water_cut >= 0.995 "
+                "during water-cut-only inversion; capping denominator at max(1 - wc, 0.01) to prevent spikes.",
+                UserWarning,
+                stacklevel=2,
+            )
+        wc_safe = np.clip(wc_raw_arr, 0.0, 1.0)
         wat_raw_arr = np.where(
             np.isfinite(oil_raw_arr) & np.isfinite(wc_safe),
-            np.maximum(oil_raw_arr, 0.0) * wc_safe / np.maximum(1.0 - wc_safe, 1e-6),
+            np.maximum(oil_raw_arr, 0.0) * wc_safe / np.maximum(1.0 - wc_safe, 0.01),
             np.nan,
         )
 
@@ -1593,9 +1613,11 @@ def _multiday_portfolio_mc_df(
         nhi_k = float(np.sum(p10 * dt_a)) / 1000.0
         n_wid = nhi_k - nlo_k
 
-        mid_log = np.log(np.maximum(p50, 1.0))
-        sig_lo = np.maximum((mid_log - np.log(np.maximum(p90, 1.0))) / Z_90, 0.02)
-        sig_hi = np.maximum((np.log(np.maximum(p10, 1.0)) - mid_log) / Z_90, 0.02)
+        pos_p50 = p50[np.isfinite(p50) & (p50 > 0.0)]
+        floor = min(1.0, max(1e-3, 0.1 * float(np.median(pos_p50)))) if pos_p50.size > 0 else 1.0
+        mid_log = np.log(np.maximum(p50, floor))
+        sig_lo = np.maximum((mid_log - np.log(np.maximum(p90, floor))) / Z_90, 0.02)
+        sig_hi = np.maximum((np.log(np.maximum(p10, floor)) - mid_log) / Z_90, 0.02)
         sl_1d, sh_1d = _cap_mc_log_scales(sig_lo, sig_hi)
         shift = _clipped_split_lognormal_log_shift(sl_1d, sh_1d)[None, :]
 

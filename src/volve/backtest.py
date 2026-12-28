@@ -589,6 +589,14 @@ def run_multi_origin_backtest(
     wb = float(cfg.model.blend_gbr_weight)
     if wg + wt + wb <= 0.0:
         wg, wt, wb = 1.0, 0.0, 0.0
+    wc_bw_raw = getattr(cfg.model, "wc_blend_weights", None)
+    if wc_bw_raw is None:
+        wc_bw_raw = resolve_horizon_config(cfg, cfg.features.horizon_days).get("wc_blend_weights")
+    wc_bw: Optional[Tuple[float, float, float]] = (
+        (float(wc_bw_raw[0]), float(wc_bw_raw[1]), float(wc_bw_raw[2]))
+        if wc_bw_raw is not None
+        else None
+    )
 
     fs = str(cfg.features.feature_set)
     tm = str(cfg.features.target_mode)
@@ -800,24 +808,29 @@ def run_multi_origin_backtest(
         es_parts: List[np.ndarray] = []
         ev_parts: List[np.ndarray] = []
         w_parts: List[float] = []
-        if wg > 0.0:
+        wc_w_parts: List[float] = []
+        wg_w, wt_w, wb_w = wc_bw if wc_bw is not None else (0.0, 0.0, 0.0)
+        if wg > 0.0 or wg_w > 0.0:
             pe, pv = _fit_pred_family("gru")
             es_parts.append(pe)
             ev_parts.append(pv)
             w_parts.append(wg)
-        if wt > 0.0:
+            wc_w_parts.append(wg_w)
+        if wt > 0.0 or wt_w > 0.0:
             pe, pv = _fit_pred_family("tcn")
             es_parts.append(pe)
             ev_parts.append(pv)
             w_parts.append(wt)
-        if wb > 0.0:
+            wc_w_parts.append(wt_w)
+        if wb > 0.0 or wb_w > 0.0:
             pe, pv = _fit_pred_family("gbr")
             es_parts.append(pe)
             ev_parts.append(pv)
             w_parts.append(wb)
+            wc_w_parts.append(wb_w)
 
-        es_raw = blend_quantile_predictions(es_parts, w_parts)
-        ev_raw = blend_quantile_predictions(ev_parts, w_parts)
+        es_raw = blend_quantile_predictions(es_parts, w_parts, wc_weights=wc_w_parts if wc_bw is not None else None)
+        ev_raw = blend_quantile_predictions(ev_parts, w_parts, wc_weights=wc_w_parts if wc_bw is not None else None)
 
         meta_es = ds_o.meta.loc[inner_es].reset_index(drop=True)
         reg_es = reg_o.loc[inner_es].reset_index(drop=True)

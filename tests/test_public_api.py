@@ -91,3 +91,58 @@ def test_cli_help_subcommands_exit_zero(cli_args: list[str]) -> None:
     )
     assert proc.returncode == 0, f"CLI {cli_args} failed: stderr={proc.stderr!r}"
     assert proc.stdout.strip() != ""
+
+
+@pytest.mark.parametrize("subcmd", ["benchmark-volve", "benchmark-egg", "benchmark-norne"])
+def test_cli_benchmark_help_prog_names(subcmd: str) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "volve.cli", subcmd, "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI {subcmd} --help failed: stderr={proc.stderr!r}"
+    assert f"usage: volve {subcmd}" in proc.stdout
+    if subcmd == "benchmark-egg":
+        for flag in ("--egg-dir", "--t-cut-days", "--step-days", "--seeds", "--max-epochs"):
+            assert flag in proc.stdout, f"Missing {flag} in benchmark-egg --help"
+
+
+def test_cli_unknown_subcommand_exits_two() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "volve.cli", "nope"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    for subcmd in ("forecast", "optimize", "benchmark-volve", "benchmark-egg", "benchmark-norne"):
+        assert subcmd in proc.stderr
+
+
+def test_cli_clean_errors_without_traceback(tmp_path: Path) -> None:
+    missing = subprocess.run(
+        [sys.executable, "-m", "volve.cli", "forecast", "--csv", "does_not_exist_12345.csv"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode == 1
+    assert "Error:" in missing.stderr
+    assert "Traceback" not in missing.stderr
+
+    valid_csv = tmp_path / "valid.csv"
+    valid_csv.write_text(
+        "date,well,oil_rate,water_rate,water_inj\n"
+        "2020-01-01,PROD1,100.0,20.0,0.0\n",
+        encoding="utf-8",
+    )
+    bad_horizon = subprocess.run(
+        [sys.executable, "-m", "volve.cli", "forecast", "--csv", str(valid_csv), "--horizon", "0"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_horizon.returncode == 1
+    assert "Error:" in bad_horizon.stderr
+    assert "Traceback" not in bad_horizon.stderr

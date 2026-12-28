@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,7 +12,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import volve.foundation as foundation
 from volve.foundation import (
     _infer_freq_str,
     build_causal_chronos_context,
@@ -89,7 +89,13 @@ def _sample_panel() -> pd.DataFrame:
 
 
 def test_foundation_import_has_no_chronos_dependency():
-    assert "chronos" not in sys.modules or foundation is not None
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, volve.foundation; assert 'chronos' not in sys.modules"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed: stdout={proc.stdout!r}, stderr={proc.stderr!r}"
 
 
 def test_load_chronos3_pipeline_raises_actionable_importerror(monkeypatch):
@@ -367,3 +373,113 @@ def test_v090_notebooks_valid_json_and_static_hygiene():
         "strict_coverage=True",
     ):
         assert required in ml_text, f"Missing {required!r} in egg_ml_and_foundation_v090.ipynb"
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
+def test_predict_chronos3_rejects_nonfinite_quantiles(bad_val):
+    class _BadQuantileMock(_MockChronos3Pipeline):
+        def predict_df(self, df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs):
+            out = super().predict_df(df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs)
+            out.loc[out.index[0], str(quantile_levels[1])] = bad_val
+            return out
+
+    panel = _sample_panel()
+    with pytest.raises(ValueError, match="Non-finite"):
+        predict_chronos3_rolling(
+            panel,
+            origins=[pd.Timestamp("2020-02-10")],
+            horizon_steps=3,
+            pipeline=_BadQuantileMock(),
+            freq="10D",
+        )
+
+
+def test_score_foundation_matched_keys_and_macro_coverage():
+    dates = pd.date_range("2020-01-01", periods=5, freq="D")
+    pred_rows = []
+    obs_rows = []
+    # PROD1: 4 matched rows inside band (100% cov) + 1 unmatched row outside band
+    for i, d in enumerate(dates):
+        in_band = i < 4
+        pred_rows.append(
+            {
+                "well": "PROD1",
+                "date": d,
+                "oil_P90": 90.0,
+                "oil_P50": 100.0,
+                "oil_P10": 110.0,
+                "wc_P90": 0.30,
+                "wc_P50": 0.40,
+                "wc_P10": 0.50,
+            }
+        )
+        obs_rows.append(
+            {
+                "well": "PROD1",
+                "date": d,
+                "oil_rate_sm3d": 100.0 if in_band else 250.0,
+                "wc_frac": 0.40 if in_band else 0.90,
+            }
+        )
+    # PROD2: 1 matched row outside band (0% cov)
+    pred_rows.append(
+        {
+            "well": "PROD2",
+            "date": dates[0],
+            "oil_P90": 90.0,
+            "oil_P50": 100.0,
+            "oil_P10": 110.0,
+            "wc_P90": 0.30,
+            "wc_P50": 0.40,
+            "wc_P10": 0.50,
+        }
+    )
+    obs_rows.append(
+        {
+            "well": "PROD2",
+            "date": dates[0],
+            "oil_rate_sm3d": 200.0,
+            "wc_frac": 0.85,
+        }
+    )
+    pred = pd.DataFrame(pred_rows)
+    obs = pd.DataFrame(obs_rows)
+    matched_keys = pd.DataFrame(
+        [{"well": "PROD1", "date": d} for d in dates[:4]] + [{"well": "PROD2", "date": dates[0]}]
+    )
+
+    score = score_foundation_challenger(
+        pred,
+        obs,
+        model_name="chronos-3-mini",
+        horizon_days=30,
+        strict_coverage=True,
+        matched_keys_df=matched_keys,
+    )
+    assert score["n_rows"] == 5
+    assert score["oil_cov_80_macro_pct"] == pytest.approx(50.0)
+    assert score["oil_cov_80_pct"] == pytest.approx(80.0)
+    assert score["wc_cov_80_macro_pct"] == pytest.approx(50.0)
+    assert score["wc_cov_80_pct"] == pytest.approx(80.0)
+    assert np.isfinite(score["oil_winkler_80"])
+    assert np.isfinite(score["wc_winkler_80"])
+
+
+def test_egg_notebooks_branch_main_and_valid_json():
+    repo_root = Path(__file__).resolve().parents[1]
+    for nb_name in (
+        "egg_opm_benchmark_v090.ipynb",
+        "egg_ml_and_foundation_v090.ipynb",
+        "egg_counterfactual_opt_v100.ipynb",
+    ):
+        nb_path = repo_root / "notebooks" / nb_name
+        nb_text = nb_path.read_text(encoding="utf-8")
+        nb_json = json.loads(nb_text)
+        assert nb_json["nbformat"] == 4, f"Unexpected nbformat in {nb_name}"
+        source_text = "\n".join(
+            "".join(cell.get("source", [])) if isinstance(cell.get("source"), list) else str(cell.get("source", ""))
+            for cell in nb_json["cells"]
+        )
+        assert 'GIT_BRANCH = "main"' in source_text, f'Missing GIT_BRANCH = "main" in {nb_name}'
+        for stale_branch in ("feat/v090-egg-benchmark", "feat/v100-counterfactual-opt"):
+            assert stale_branch not in nb_text, f"Stale branch {stale_branch!r} found in {nb_name}"

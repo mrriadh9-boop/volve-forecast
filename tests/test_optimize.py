@@ -532,3 +532,227 @@ def test_gentil_and_koval_modes_equality_vs_throttling() -> None:
     assert float(res_t.optimal_schedule_df["total_inj_sm3d"].iloc[0]) < 200.0 - 1e-3
     assert res_t.surrogate_summary["optimized_risk_obj_ksm3"] >= res_t.surrogate_summary["baseline_risk_obj_ksm3"] - 1e-9
 
+
+# ---------------------------------------------------------------------------
+# Sprint 3A Targeted Regression Tests (B-01, B-02, B-07, B-08)
+# ---------------------------------------------------------------------------
+
+
+def test_b01_koval_use_alloc_simulation_parity() -> None:
+    from volve.optimize import _koval_fw_vec
+
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    cfg = OptimizationConfig(
+        horizon_days=120,
+        step_days=10.0,
+        n_bootstrap=2,
+        seed=42,
+        fractional_flow_model="koval",
+    )
+    ens = WaterfloodSurrogateEnsemble().fit(obs_df, inj_df, cutoff=1080, config=cfg)
+
+    # Choose injection rates far from equilibrium q_liq_0 so drive != q_liq across steps.
+    inj_rates = np.array(
+        [[180.0, 20.0], [160.0, 30.0], [190.0, 15.0], [170.0, 25.0], [150.0, 35.0], [180.0, 20.0]],
+        dtype=np.float64,
+    )
+    dt_steps = np.full(len(inj_rates), 10.0, dtype=np.float64)
+    # Place initial dimensionless times firmly inside the Koval transition zone (1/K, K).
+    ens._td0_mat[:] = 1.0 / np.maximum(ens._k_mat, 1.0 + 1e-6) + 0.08
+
+    def _manual_koval(use_alloc: bool) -> Tuple[np.ndarray, np.ndarray]:
+        n_boot, n_prod = ens._tau.shape
+        q_liq = ens._q0_mat.copy()
+        td = ens._td0_mat.copy()
+        cum_oil = np.zeros((n_boot, n_prod), dtype=np.float64)
+        cum_wat = np.zeros((n_boot, n_prod), dtype=np.float64)
+        for s in range(len(dt_steps)):
+            dt_s = float(dt_steps[s])
+            i_s = np.maximum(inj_rates[s], 0.0)
+            drive = np.einsum("bpi,i->bp", ens._f_mat, i_s)
+            a = np.exp(-dt_s / np.maximum(ens._tau, 1e-6))
+            q_liq = np.maximum(q_liq * a + (1.0 - a) * drive, 0.0)
+            d_w = np.maximum(drive, 0.0) * dt_s if use_alloc else q_liq * dt_s
+            td = td + d_w / np.maximum(ens._vp_mat, 1.0)
+            fw = _koval_fw_vec(td, ens._k_mat)
+            cum_oil += q_liq * (1.0 - fw) * dt_s / 1000.0
+            cum_wat += q_liq * fw * dt_s / 1000.0
+        return np.sum(cum_oil, axis=1), np.sum(cum_wat, axis=1)
+
+    ens._use_alloc[:] = True
+    sim_alloc = ens.simulate_schedule(inj_rates, dt_steps, fractional_flow_model="koval")
+    exp_oil_alloc, exp_wat_alloc = _manual_koval(use_alloc=True)
+    np.testing.assert_allclose(sim_alloc["cum_oil_ksm3"], exp_oil_alloc, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(sim_alloc["cum_wat_ksm3"], exp_wat_alloc, rtol=1e-12, atol=1e-12)
+
+    ens._use_alloc[:] = False
+    sim_liq = ens.simulate_schedule(inj_rates, dt_steps, fractional_flow_model="koval")
+    exp_oil_liq, exp_wat_liq = _manual_koval(use_alloc=False)
+    np.testing.assert_allclose(sim_liq["cum_oil_ksm3"], exp_oil_liq, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(sim_liq["cum_wat_ksm3"], exp_wat_liq, rtol=1e-12, atol=1e-12)
+
+    assert not np.allclose(sim_alloc["cum_oil_ksm3"], sim_liq["cum_oil_ksm3"], rtol=1e-4, atol=1e-4)
+    assert not np.allclose(sim_alloc["cum_wat_ksm3"], sim_liq["cum_wat_ksm3"], rtol=1e-4, atol=1e-4)
+
+
+def test_b02_string_vs_numeric_cutoff_parity_shifted_origin() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    obs_s = obs_df.copy()
+    inj_s = inj_df.copy()
+    obs_s["days"] = obs_s["days"] + 50.0
+    inj_s["days"] = inj_s["days"] + 50.0
+
+    cut_d = 1080.0 + 50.0
+    cut_date = pd.Timestamp(obs_s.loc[obs_s["days"] == cut_d, "date"].iloc[0]).strftime("%Y-%m-%d")
+    cfg = OptimizationConfig(horizon_days=360, step_days=10.0, n_bootstrap=3, seed=19)
+
+    ens_num = WaterfloodSurrogateEnsemble().fit(obs_s, inj_s, cutoff=cut_d, config=cfg)
+    ens_str = WaterfloodSurrogateEnsemble().fit(obs_s, inj_s, cutoff=cut_date, config=cfg)
+
+    assert ens_num.cutoff_days == pytest.approx(ens_str.cutoff_days, rel=1e-9, abs=1e-9)
+    assert ens_num.producers == ens_str.producers
+    assert ens_num.injectors == ens_str.injectors
+    for iw in ens_num.injectors:
+        assert ens_num.frozen_inj_rates[iw] == pytest.approx(ens_str.frozen_inj_rates[iw], rel=1e-9, abs=1e-9)
+    np.testing.assert_allclose(ens_num._tau, ens_str._tau, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(ens_num._f_mat, ens_str._f_mat, rtol=1e-9, atol=1e-9)
+
+    inj_bad = inj_s.copy()
+    inj_bad["days"] = inj_bad["days"] + 5.0
+    with pytest.raises(ValueError, match="Inconsistent 'days' origin"):
+        WaterfloodSurrogateEnsemble().fit(obs_s, inj_bad, cutoff=cut_date, config=cfg)
+
+
+def test_b07_slsqp_convergence_metadata_and_post_projection_ranking(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scipy.optimize import OptimizeResult
+    import volve.optimize as opt_mod
+    from volve.optimize import _crmp_bases
+
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    cfg = OptimizationConfig(horizon_days=360, step_days=10.0, n_bootstrap=3, seed=42)
+    res = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg)
+    for conv_key, tot_key in (
+        ("crmp_converged_count", "crmp_total_fits"),
+        ("koval_converged_count", "koval_total_fits"),
+        ("opt_converged_starts", "opt_total_starts"),
+    ):
+        assert conv_key in res.surrogate_summary
+        assert tot_key in res.surrogate_summary
+        conv = res.surrogate_summary[conv_key]
+        tot = res.surrogate_summary[tot_key]
+        assert tot >= 1
+        assert 0 <= conv <= tot
+
+    # Build a small noiseless 2-producer, 2-injector CRMP dataset.
+    t_len = 30
+    dt_vec = np.full(t_len, 10.0, dtype=np.float64)
+    rng = np.random.default_rng(7)
+    i_mat = rng.uniform(30.0, 120.0, size=(t_len, 2))
+    tau_true = np.array([60.0, 80.0], dtype=np.float64)
+    f_true = np.array([[0.7, 0.2], [0.2, 0.7]], dtype=np.float64)
+    q0_true = np.array([70.0, 75.0], dtype=np.float64)
+    q_mat = np.zeros((t_len, 2), dtype=np.float64)
+    for pj in range(2):
+        e_v, b_m = _crmp_bases(dt_vec, i_mat, float(tau_true[pj]))
+        q_mat[:, pj] = q0_true[pj] * e_v + b_m @ f_true[pj]
+    valid_mask = np.ones((t_len, 2), dtype=bool)
+    w_step = np.ones(t_len, dtype=np.float64)
+    q_scales = np.median(q_mat, axis=0)
+
+    # First candidate is infeasible (column sum = 1.9 > 1.0) with fake low res.fun and success=False.
+    x_infeas = np.concatenate([tau_true / 100.0, q0_true / q_scales, np.array([0.95, 0.95, 0.95, 0.95])])
+    # Second candidate is exact feasible optimum with fake high res.fun and success=True.
+    x_feas = np.concatenate([tau_true / 100.0, q0_true / q_scales, f_true.ravel()])
+    mock_results = iter(
+        [
+            OptimizeResult(x=x_infeas, fun=-1e9, success=False, status=8, message="mock infeasible fail"),
+            OptimizeResult(x=x_feas, fun=1e9, success=True, status=0, message="mock feasible ok"),
+        ]
+    )
+    monkeypatch.setattr(opt_mod, "minimize", lambda *args, **kwargs: next(mock_results))
+    diag: dict = {}
+    tau_out, q0_out, f_out = WaterfloodSurrogateEnsemble._fit_crmp_coupled(
+        dt_vec,
+        i_mat,
+        q_mat,
+        valid_mask,
+        w_step,
+        q_scales,
+        l2_f_reg=0.0,
+        init_tau=None,
+        init_q0=None,
+        init_f=f_true,
+        is_point=True,
+        diag=diag,
+    )
+    np.testing.assert_allclose(f_out, f_true, atol=1e-9)
+    np.testing.assert_allclose(tau_out, tau_true, atol=1e-9)
+    np.testing.assert_allclose(q0_out, q0_true, atol=1e-9)
+    assert diag["crmp_converged"] == 1
+    assert diag["crmp_total"] == 1
+
+    # When the winning candidate has success=False, a UserWarning must be emitted.
+    monkeypatch.setattr(
+        opt_mod,
+        "minimize",
+        lambda *args, **kwargs: OptimizeResult(
+            x=x_feas, fun=0.0, success=False, status=9, message="mock non-converged winner"
+        ),
+    )
+    diag_warn: dict = {}
+    with pytest.warns(UserWarning, match="did not report convergence"):
+        WaterfloodSurrogateEnsemble._fit_crmp_coupled(
+            dt_vec,
+            i_mat,
+            q_mat,
+            valid_mask,
+            w_step,
+            q_scales,
+            l2_f_reg=0.0,
+            init_tau=tau_true,
+            init_q0=q0_true,
+            init_f=f_true,
+            is_point=False,
+            diag=diag_warn,
+        )
+    assert diag_warn["crmp_converged"] == 0
+    assert diag_warn["crmp_total"] == 1
+
+
+def test_b08_max_ramp_block0_and_zero_surrogate_mutation() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    fit_cfg = OptimizationConfig(
+        horizon_days=360,
+        step_days=10.0,
+        n_bootstrap=4,
+        seed=2026,
+        water_cost_ratio=0.0,
+        fractional_flow_model="gentil_wor",
+    )
+    surrogate = WaterfloodSurrogateEnsemble().fit(obs_df, inj_df, cutoff=1080, config=fit_cfg)
+
+    for k_blocks in (1, 2):
+        cfg = OptimizationConfig(
+            horizon_days=360,
+            step_days=10.0,
+            n_control_blocks=k_blocks,
+            inj_min_sm3d=40.0,
+            inj_max_sm3d=120.0,
+            total_inj_cap_sm3d=160.0,
+            max_ramp_sm3d=5.0,
+            water_cost_ratio=0.25,
+            fractional_flow_model="koval",
+            n_bootstrap=4,
+            seed=2026,
+        )
+        res = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg, surrogate=surrogate)
+        rates = res.optimal_schedule_df[list(res.injectors)].to_numpy(dtype=np.float64)
+        frozen = np.array([res.frozen_rates_sm3d[w] for w in res.injectors], dtype=np.float64)
+        assert np.all(np.abs(rates[0] - frozen) <= 5.0 + 1e-6)
+        if k_blocks == 2:
+            assert np.all(np.abs(rates[1] - rates[0]) <= 5.0 + 1e-6)
+
+    assert surrogate.water_cost_ratio == 0.0
+    assert surrogate.fractional_flow_model == "gentil_wor"
+
+

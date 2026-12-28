@@ -548,7 +548,7 @@ def build_horizon_dataset(
             if is_act_arr[pos] != 1.0 or not np.isfinite(wc_raw_arr[pos]):
                 continue
 
-            lag_lo = pos - horizon_days - lag_tolerance_days
+            lag_lo = max(0, pos - horizon_days - lag_tolerance_days)
             lag_hi = pos - horizon_days + 1
             recent = oil_7d_arr[lag_lo:lag_hi]
             valid = np.where(np.isfinite(recent))[0]
@@ -937,7 +937,7 @@ def build_calendar_stage2_dataset(
         start_pos = horizon_days + seq_len - 1
         for pos in range(start_pos, len(idx)):
             w_end_pos = pos - horizon_days
-            lag_lo = w_end_pos - lag_tolerance_days
+            lag_lo = max(0, w_end_pos - lag_tolerance_days)
             lag_hi = w_end_pos + 1
             recent = oil_7d_arr[lag_lo:lag_hi]
             valid = np.where(np.isfinite(recent))[0]

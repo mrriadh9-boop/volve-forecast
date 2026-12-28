@@ -690,3 +690,99 @@ def test_calendar_mc_full_uptime_history_bias_and_method_selector():
         ]
     )
     assert select_calendar_mc_method(fake_val) == "moving_block_uptime"
+
+
+@pytest.mark.parametrize("method", ["gaussian_ar1", "gaussian_ar1_bias", "moving_block"])
+def test_portfolio_mc_zero_p50_produces_no_phantom_oil(method):
+    oof_df, te_df = _make_multiwell_mc_frames(seed=17)
+    te_zero = te_df.copy()
+    z_mask = te_zero["well"] == "15/9-F-14"
+    for col in ("oil_P50_mid", "oil_P90_cal", "oil_P10_cal"):
+        te_zero.loc[z_mask, col] = 0.0
+    te_zero.loc[z_mask, "oil_actual"] = 0.0
+
+    sum_df, _ = simulate_correlated_cumulative_oil(
+        te_zero, oof_df, n_sims=300, seed=42, method=method, block_days=14
+    )
+    z_row = sum_df.loc[sum_df["Well"] == "15/9-F-14"].iloc[0]
+    assert z_row["P90_mc (kSm3)"] == 0.0
+    assert z_row["P50_mc (kSm3)"] == 0.0
+    assert z_row["P10_mc (kSm3)"] == 0.0
+
+    from volve.egg_benchmark import _portfolio_mc_bands
+
+    egg_zero = pd.DataFrame(
+        {
+            "well": ["P1"] * 5,
+            "days": [10.0, 20.0, 30.0, 40.0, 50.0],
+            "dt_days": [10.0] * 5,
+            "oil_P90": [0.0] * 5,
+            "oil_P50": [0.0] * 5,
+            "oil_P10": [0.0] * 5,
+        }
+    )
+    res_egg = _portfolio_mc_bands(egg_zero, oof_df=None, n_paths=200, seed=42)
+    assert res_egg["mc_cum_oil_p90_ksm3"] == 0.0
+    assert res_egg["mc_cum_oil_p50_ksm3"] == 0.0
+    assert res_egg["mc_cum_oil_p10_ksm3"] == 0.0
+
+
+def test_dynamic_oil_log_floor_and_stripper_well_mc():
+    from volve.calibration import _dynamic_oil_log_floor, _extract_log_scales
+    from volve.egg_benchmark import _portfolio_mc_bands
+
+    assert _dynamic_oil_log_floor(np.array([100.0, 200.0, 500.0])) == 1.0
+    assert _dynamic_oil_log_floor(np.array([0.4, 0.4, 0.4])) == pytest.approx(0.04)
+
+    oof_d = pd.date_range("2015-01-01", "2015-05-31", freq="D")
+    te_d = pd.date_range("2015-06-01", periods=90, freq="D")
+    rng = np.random.default_rng(13)
+    oof_strip = pd.DataFrame(
+        {
+            "well": "STRIP-1",
+            "regime": "Continuous",
+            "target_date": oof_d,
+            "lag_date": oof_d - pd.Timedelta(days=30),
+            "oil_actual": np.clip(0.4 + rng.normal(0.0, 0.03, size=len(oof_d)), 0.1, None),
+            "oil_P90_low": 0.3,
+            "oil_P50_mid": 0.4,
+            "oil_P10_high": 0.5,
+        }
+    )
+    te_strip = pd.DataFrame(
+        {
+            "well": "STRIP-1",
+            "regime": "Continuous",
+            "target_date": te_d,
+            "lag_date": te_d - pd.Timedelta(days=30),
+            "oil_actual": 0.4,
+            "oil_P90_low": 0.3,
+            "oil_P50_mid": 0.4,
+            "oil_P10_high": 0.5,
+        }
+    )
+    mid_log, sig_lo, sig_hi = _extract_log_scales(te_strip)
+    np.testing.assert_allclose(np.exp(mid_log), 0.4, rtol=1e-6)
+    assert np.all(sig_lo > 0.02) and np.all(sig_hi > 0.02)
+
+    sum_df, _ = simulate_correlated_cumulative_oil(
+        te_strip, oof_strip, n_sims=500, seed=42, method="gaussian_ar1"
+    )
+    row = sum_df.loc[sum_df["Well"] == "STRIP-1"].iloc[0]
+    p50_expected = 0.4 * len(te_d) / 1000.0
+    assert row["P50_daily_sum (kSm3)"] == pytest.approx(p50_expected, rel=1e-9)
+    assert abs(row["P50_mc (kSm3)"] - p50_expected) / p50_expected < 0.05
+
+    egg_strip = pd.DataFrame(
+        {
+            "well": ["STRIP-1"] * 10,
+            "days": np.arange(10, 110, 10, dtype=np.float64),
+            "dt_days": [10.0] * 10,
+            "oil_P90": [0.3] * 10,
+            "oil_P50": [0.4] * 10,
+            "oil_P10": [0.5] * 10,
+        }
+    )
+    res_egg = _portfolio_mc_bands(egg_strip, oof_df=None, n_paths=500, seed=42)
+    egg_expected = 0.4 * 100.0 / 1000.0
+    assert abs(res_egg["mc_cum_oil_p50_ksm3"] - egg_expected) / egg_expected < 0.05
