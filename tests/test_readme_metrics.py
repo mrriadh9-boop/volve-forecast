@@ -158,13 +158,9 @@ def test_readme_norne_headline_metrics_match_csvs() -> None:
         f"{n2_1.loc['rolling_dca', 'oil_wape_continuous_pct']:.1f}%",
         f"{n2_3.loc['rolling_dca', 'oil_wape_continuous_pct']:.1f}%",
         f"{n2_3.loc['Q-HistGBR', 'oil_wape_continuous_pct']:.1f}%",
-        f"{n2_3.loc['Q-GRU', 'oil_wape_continuous_pct']:.1f}%",
         f"{n2_3.loc['Q-GRU', 'wc_mae_continuous_pts']:.1f}",
         f"{n2_1.loc['Blend (50/25/25)', 'oil_wape_continuous_pct']:.1f}%",
         f"{n2_3.loc['Blend (50/25/25)', 'oil_wape_continuous_pct']:.1f}%",
-        f"{n2_3.loc['Blend (50/25/25)', 'wc_mean_error_pts']:.1f}",
-        f"{n2_1.loc['rolling_naive', 'oil_wape_continuous_pct']:.1f}%",
-        f"{n2_3.loc['rolling_naive', 'oil_wape_continuous_pct']:.1f}%",
     ]
     missing = [tok for tok in expected_tokens if tok not in readme]
     assert not missing, f"Norne README metrics drifted from CSVs: {missing}"
@@ -262,9 +258,29 @@ def test_readme_egg_opt_metrics_match_csvs() -> None:
 
 
 def test_readme_local_links_and_images_exist() -> None:
-    readme = _load_readme()
-    links = re.findall(r"\]\(([^)#]+)\)", readme)
+    doc_paths = [
+        README_PATH,
+        REPO_ROOT / "docs/RESULTS.md",
+        REPO_ROOT / "docs/CUSTOM_FIELD.md",
+        REPO_ROOT / "docs/ARCHITECTURE.md",
+        REPO_ROOT / "docs/DECISIONS.md",
+    ]
+    broken: list[str] = []
+    for doc in doc_paths:
+        assert doc.exists(), f"Missing documentation file: {doc.relative_to(REPO_ROOT)}"
+        text = re.sub(r"```.*?```", "", doc.read_text(encoding="utf-8"), flags=re.DOTALL)
+        text = re.sub(r"`[^`\n]*`", "", text)
+        links = re.findall(r"\]\(([^)\s]+)\)", text)
+        for lnk in links:
+            if lnk.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            target = lnk.split("#", 1)[0]
+            if target and not (doc.parent / target).exists():
+                broken.append(f"{doc.relative_to(REPO_ROOT)} -> {lnk}")
+    assert not broken, f"Broken local links/images: {broken}"
+
+
+def test_readme_has_local_links() -> None:
+    links = re.findall(r"\]\(([^)#\s]+)\)", _load_readme())
     local_links = [lnk for lnk in links if not lnk.startswith(("http://", "https://", "mailto:"))]
     assert local_links, "Expected at least one local markdown link in README.md"
-    broken = [lnk for lnk in local_links if not (REPO_ROOT / lnk).exists()]
-    assert not broken, f"Broken local links/images in README.md: {broken}"

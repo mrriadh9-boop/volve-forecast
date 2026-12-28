@@ -75,3 +75,8 @@ outputs/norne/opm_report.md
 ZERO_TRUST_*
 ANTIGRAVITY_TOOLS.md
 scripts/zero_trust_*
+
+# Local AI agent workflow instructions & hooks (kept locally, not tracked publicly)
+AGENTS.md
+.agents/
+scripts/hooks/

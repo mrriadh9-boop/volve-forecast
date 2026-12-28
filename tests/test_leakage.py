@@ -461,30 +461,6 @@ def test_multi_origin_backtest_causality_and_schema(synthetic_volve_data, tmp_pa
     pd.testing.assert_series_equal(df1.iloc[0], df2.iloc[0])
 
 
-def test_raw_data_hook_blocks_raw_and_allows_src():
-    """Verify scripts/hooks/block_raw_data_edits.py denies data/raw/ and allows src/."""
-    import json
-    import subprocess
-
-    hook_script = Path(__file__).resolve().parents[1] / "scripts" / "hooks" / "block_raw_data_edits.py"
-    assert hook_script.is_file()
-    for target, expect in (
-        ("data/raw/Volve production data.xlsx", "deny"),
-        (r"C:\repo\data\raw\Volve production data.xlsx", "deny"),
-        ("src/volve/metrics.py", "allow"),
-    ):
-        payload = json.dumps({"toolCall": {"name": "write_file", "args": {"Path": target}}, "cwd": r"C:\repo"})
-        proc = subprocess.run(
-            ["python", str(hook_script)],
-            input=payload,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
-        assert json.loads(proc.stdout)["decision"] == expect
-
-
 def test_prepare_producer_daily_masks_known_f12_water_anomalies():
     """Verify verified 15/9-F-12 May 2008 water-spike rows mask BORE_WAT_VOL/wat_24h/water_cut and propagate cleanly."""
     dates = pd.date_range("2008-03-01", periods=180, freq="D")

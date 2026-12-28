@@ -346,7 +346,7 @@ def plot_horizon_decay(
 
     fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.7))
     axes[0].plot(
-        h_all["Horizon (days)"], h_all["Oil Naive (%)"], "o:", color="gray", linewidth=1.9, label="Last observed"
+        h_all["Horizon (days)"], h_all["Oil Naive (%)"], "o:", color="gray", linewidth=1.9, label="7d median baseline"
     )
     if "Oil CRMP+Koval (%)" in h_all.columns:
         axes[0].plot(
@@ -378,7 +378,7 @@ def plot_horizon_decay(
     axes[0].legend(loc="best", fontsize=8.8)
 
     axes[1].plot(
-        h_all["Horizon (days)"], h_all["WC Naive (pts)"], "o:", color="gray", linewidth=1.9, label="Last observed"
+        h_all["Horizon (days)"], h_all["WC Naive (pts)"], "o:", color="gray", linewidth=1.9, label="7d median baseline"
     )
     if "WC Koval (pts)" in h_all.columns:
         axes[1].plot(
@@ -587,7 +587,7 @@ def plot_calendar_oil(
     w_bar = 0.20
     ax0 = axes[0]
     ax0.bar(x - 1.5 * w_bar, well_df["Actual Booked (kSm3)"], width=w_bar, color="#0f172a", label="Actual")
-    ax0.bar(x - 0.5 * w_bar, well_df["Naive Booked (kSm3)"], width=w_bar, color="#94a3b8", label="Last observed")
+    ax0.bar(x - 0.5 * w_bar, well_df["Naive Booked (kSm3)"], width=w_bar, color="#94a3b8", label="7d median baseline")
     ax0.bar(x + 0.5 * w_bar, well_df["CV-Selected 2-Stage (kSm3)"], width=w_bar, color="#0f766e", label=two_stage_label)
     ax0.bar(
         x + 1.5 * w_bar,

@@ -345,8 +345,8 @@ def test_score_foundation_strict_coverage_and_datetime_us_compat():
 
 def test_v090_notebooks_valid_json_and_static_hygiene():
     repo_root = Path(__file__).resolve().parents[1]
-    nb_opm = repo_root / "notebooks" / "egg_opm_benchmark_v090.ipynb"
-    nb_ml = repo_root / "notebooks" / "egg_ml_and_foundation_v090.ipynb"
+    nb_opm = repo_root / "notebooks" / "egg_opm_benchmark.ipynb"
+    nb_ml = repo_root / "notebooks" / "egg_ml_and_foundation.ipynb"
 
     opm_text = nb_opm.read_text(encoding="utf-8")
     ml_text = nb_ml.read_text(encoding="utf-8")
@@ -362,10 +362,10 @@ def test_v090_notebooks_valid_json_and_static_hygiene():
         "opm_quarterly_open_loop_posterior.csv",
         "opm_rolling_90d_exact_posterior.csv",
     ):
-        assert required in opm_text, f"Missing {required!r} in egg_opm_benchmark_v090.ipynb"
+        assert required in opm_text, f"Missing {required!r} in egg_opm_benchmark.ipynb"
 
     for forbidden in ("BLIND_CUTOFF_DATE", "load_volve_data"):
-        assert forbidden not in ml_text, f"Forbidden stale symbol {forbidden!r} in egg_ml_and_foundation_v090.ipynb"
+        assert forbidden not in ml_text, f"Forbidden stale symbol {forbidden!r} in egg_ml_and_foundation.ipynb"
     for required in (
         "SplitConfig",
         "load_raw_volve",
@@ -374,7 +374,7 @@ def test_v090_notebooks_valid_json_and_static_hygiene():
         "egg_mode2_h90_exact_parity.csv",
         "strict_coverage=True",
     ):
-        assert required in ml_text, f"Missing {required!r} in egg_ml_and_foundation_v090.ipynb"
+        assert required in ml_text, f"Missing {required!r} in egg_ml_and_foundation.ipynb"
 
 
 @pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
@@ -472,9 +472,9 @@ def test_score_foundation_matched_keys_and_macro_coverage():
 def test_egg_notebooks_branch_main_and_valid_json():
     repo_root = Path(__file__).resolve().parents[1]
     for nb_name in (
-        "egg_opm_benchmark_v090.ipynb",
-        "egg_ml_and_foundation_v090.ipynb",
-        "egg_counterfactual_opt_v100.ipynb",
+        "egg_opm_benchmark.ipynb",
+        "egg_ml_and_foundation.ipynb",
+        "egg_counterfactual_opt.ipynb",
     ):
         nb_path = repo_root / "notebooks" / nb_name
         nb_text = nb_path.read_text(encoding="utf-8")

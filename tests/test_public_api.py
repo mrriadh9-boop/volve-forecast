@@ -26,9 +26,6 @@ def test_version_sync_across_repo_metadata() -> None:
     m_cit = re.search(r'^version:\s*"([^"]+)"', citation_txt, flags=re.MULTILINE)
     assert m_cit is not None and m_cit.group(1) == expected
 
-    agents_txt = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert f"version `{expected}`" in agents_txt
-
 
 def test_curated_public_api_all_symbols_importable() -> None:
     expected_symbols = {

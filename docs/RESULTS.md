@@ -1,6 +1,14 @@
 # Detailed Results and Benchmark Reference
 
-This document contains the per-well tables, cross-validation logs, metric definitions, and diagnostics behind [README.md](../README.md). All Volve results reflect the v0.8.0 run (standard well features at 7 and 30 days, bounded `±0.15` Koval-residual physics-assisted features with `[0.25, 0.25, 0.50]` water-cut blend weights at 90 days), and all Norne results reflect the CSV scoreboards in `outputs/norne/`.
+This document contains the per-well tables, cross-validation logs, metric definitions, and diagnostics behind [README.md](../README.md). Frozen Volve outputs (`outputs/tables/`, `outputs/figures/`) come from the `v0.8.0` run (standard well features at 7 and 30 days, bounded `±0.15` Koval-residual physics-assisted features with `[0.25, 0.25, 0.50]` water-cut blend weights at 90 days). Egg Model and Chronos-3 outputs come from `v0.9.0`, counterfactual optimization outputs from `v1.0.0`, and Norne results reflect the CSV scoreboards in `outputs/norne/`.
+
+**Reconciliation notes**
+
+- **Bootstrap files:** `bootstrap_cis.csv` (30-day evaluation run) and `horizon_bootstrap_cis.csv` (horizon run) resample independently; their 30-day estimates differ by about `0.004%` (e.g. `+2.21` vs. `+2.22` pts margin rounds differently in the tables below).
+- **`v0.7.0` to `v0.8.0` at 90 days:** the bounded Koval-residual head cut water-cut MAE from `9.27` to `7.33 pts` but raised 90-day oil WAPE from `28.66%` to `29.20%` (`+0.54 pts`). It is an exploratory configuration introduced after `v0.7.0` lost on water cut, and both 90-day paired 95% CIs straddle zero.
+- **Calendar-day Monte Carlo:** the P50 (`798.5 kSm³`) is `+0.8%` above the deterministic two-stage forecast (`792.0 kSm³`, `+8.9%` vs. actual) and `+9.8%` above actual booked oil (`727.4 kSm³`).
+- **5-origin backtest:** 2 origins (`2014-09`, `2015-03`) overlap pre-cutoff CV windows, 1 (`2014-03`) is an independent pre-cutoff origin, and 2 (`2015-06`, `2015-12`) are halves of the `>= 2015-06-01` blind window.
+- **Chronos-3 row counts and units:** Volve foundation rows use `n = 1,767` active blind well-days, versus `1,724` in `test_scoreboard.csv` and `1,672` under the stricter mask; foundation Winkler scores are in linear `Sm³/d`, whereas Volve calibration Winkler scores are in log-space for oil, so the two are not comparable.
 
 ---
 
