@@ -429,7 +429,45 @@ All models ran strictly with `future_df=None`, regular frequency enforcement (`1
 
 ---
 
-## 8. Assumptions and Known Limitations
+## 8. Counterfactual Waterflood Optimization Verified in 3D OPM Flow (`v1.0.0`)
+
+To test whether a fast, strictly pre-cutoff analytical surrogate can recommend actionable waterflood injection reallocations that improve true 3D reservoir performance, `v1.0.0` introduces `src/volve/optimize.py` (`WaterfloodSurrogateEnsemble` + `optimize_waterflood_allocation`) and verifies every policy independently inside 3D OPM Flow (`flow 2026.10`) on Egg Model `Realization 0`.
+
+### Experimental Setup and Strict Causality Controls
+
+- **Zero-leakage surrogate fit:** Fit exclusively on noisy pre-`T_cut` observed producer and injector series (`seed = 2026`), combining a step-aware CRMP (`tau_j in [5, 180] d`, `f_ij >= 0`, `sum_j f_ij <= 1.0`) with a **state-anchored Gentil (2005) power-law WOR** fractional-flow model (`WOR(t) = alpha_j * W_j(t)^beta_j`, anchored exactly at the trailing 30-day `T_cut` liquid rate and water cut) across a 32-member chronological Bayesian block-weighted bootstrap ensemble.
+- **Constraints & objective:** Per-injector bounds `40 <= I_i <= 120 Sm³/d`. Sweep reallocation policies enforce exact voidage maintenance (`VRR=1`: `sum_i I_i(k) == Q_base`, where `Q_base = 645.60 Sm³/d` at `T_cut = 2160d` and `638.47 Sm³/d` at `T_cut = 1440d`), while the NPV policy relaxes equality (`sum_i I_i <= Q_base`) with water disposal cost ratio `c_w = 0.05` (`V = N_p - 0.05 * W_p`). Risk-adjusted policies maximize `(1 - lambda) * E[V] + lambda * CVaR_0.10[V]` (`lambda = 0.5`).
+- **Pre-`T_cut` deck verification & conservation:** Every generated Eclipse `.DATA` deck passes `verify_counterfactual_deck_causality(...)` before running `flow`, confirming byte-identical pre-`T_cut` schedules, zero post-`T_cut` history-match keywords, and exact feasibility. Across all 12 3D OPM Flow runs, pre-`T_cut` cumulative oil drift is `0.000 kSm³` (`464.232 kSm³` at `2160d`; `430.421 kSm³` at `1440d`).
+
+### 3D OPM Flow Counterfactual Scoreboard (`outputs/egg/egg_opt_scoreboard.csv`, 12 Rows)
+
+| Cutoff | Policy | OPM Oil (`kSm³`) | Delta Oil (`kSm³`) | Delta Oil (`%`) | OPM Water (`kSm³`) | Water Delta (`%`) | NPV Proxy (`kSm³`) | Delta NPV (`kSm³`) | Surr. Oil Mean (`kSm³`) | Surr. Delta (`kSm³`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `2160d` | Frozen Pre-`T_cut` | 33.59 | 0.00 | 0.00% | 896.09 | 0.00% | -11.22 | 0.00 | 33.02 | 0.00 |
+| `2160d` | Equal Allocation | 33.21 | -0.37 | -1.12% | 896.46 | +0.04% | -11.61 | -0.39 | 32.96 | -0.06 |
+| `2160d` | CRMP+Gentil Deterministic Opt (`point, VRR=1, K=1`) | 33.72 | +0.13 | +0.39% | 895.96 | -0.01% | -11.08 | +0.14 | 34.86 | +1.85 |
+| `2160d` | **CRMP+Gentil P90-Aware Opt (`lambda=0.5, VRR=1, K=1`)** | **34.02** | **+0.43** | **+1.27%** | 895.66 | -0.05% | -10.77 | +0.45 | 34.85 | +1.84 |
+| `2160d` | CRMP+Gentil P90-Aware Staged Opt (`lambda=0.5, VRR=1, K=4`) | 33.96 | +0.37 | +1.11% | 895.72 | -0.04% | -10.83 | +0.39 | 34.84 | +1.83 |
+| `2160d` | CRMP+Gentil P90-Aware NPV Opt (`lambda=0.5, c_w=0.05, K=1`) | 20.17 | -13.42 | -39.95% | 440.67 | -50.82% | -1.87 | **+9.35** | 20.88 | -12.13 |
+| `1440d` | Frozen Pre-`T_cut` | 65.02 | 0.00 | 0.00% | 1,314.09 | 0.00% | -0.69 | 0.00 | 52.83 | 0.00 |
+| `1440d` | Equal Allocation | 66.15 | +1.14 | +1.75% | 1,312.95 | -0.09% | 0.51 | +1.19 | 52.64 | -0.19 |
+| `1440d` | CRMP+Gentil Deterministic Opt (`point, VRR=1, K=1`) | 66.21 | +1.19 | +1.83% | 1,312.90 | -0.09% | 0.56 | +1.25 | 57.05 | +4.22 |
+| `1440d` | CRMP+Gentil P90-Aware Opt (`lambda=0.5, VRR=1, K=1`) | 66.21 | +1.19 | +1.83% | 1,312.90 | -0.09% | 0.56 | +1.25 | 57.05 | +4.22 |
+| `1440d` | **CRMP+Gentil P90-Aware Staged Opt (`lambda=0.5, VRR=1, K=4`)** | **66.31** | **+1.29** | **+1.98%** | 1,312.80 | -0.10% | 0.67 | +1.35 | 56.99 | +4.16 |
+| `1440d` | CRMP+Gentil P90-Aware NPV Opt (`lambda=0.5, c_w=0.05, K=1`) | 45.26 | -19.76 | -30.39% | 645.99 | -50.84% | 12.96 | **+13.65** | 38.18 | -14.64 |
+
+### Schedule Reallocation & Surrogate-vs-OPM Findings (`outputs/egg/egg_opt_schedules.csv`, `outputs/egg/egg_opt_connectivity.csv`)
+
+- **Reallocation mechanics (`T_cut = 2160d`):** Bootstrap CRMP identifies strong connectivity from `INJECT4/5/6` into lower-water-cut `PROD2` (`wc_0 = 92.6%`, `f_INJECT6 = 0.971`, `f_INJECT5 = 0.742`, `f_INJECT4 = 0.670`), while `INJECT1/2/3` primarily feed mature high-WC wells (`PROD1` `96.9%`, `PROD4` `95.2%`). Both deterministic and P90-aware `VRR=1` optimizers push `INJECT4/5/6` to `120.0 Sm³/d` and cut `INJECT1/2/3` to `40.0 Sm³/d`.
+- **P90-CVaR risk hedging payoff:** Where the deterministic point optimizer allocates aggressively to `INJECT8` (`120.0 Sm³/d`) and cuts `INJECT7` (`45.6 Sm³/d`) for `+0.39%` (`+0.13 kSm³`) OPM oil, the P90-aware CVaR optimizer hedges parameter uncertainty across both (`INJECT7 = 92.7 Sm³/d`, `INJECT8 = 72.9 Sm³/d`) and delivers **`+1.27%` (`+0.43 kSm³`)** OPM oil—more than triple the deterministic gain. At `T_cut = 1440d`, staged `K=4` control achieves **`+1.98%` (`+1.29 kSm³`)** OPM oil.
+- **Economic water-throttling (`c_w = 0.05`):** Relaxing `VRR=1` equality pins all 8 injectors to `40.0 Sm³/d` (`320.0 Sm³/d` total), cutting produced water by **`-50.8%`** at both cutoffs (`-50.82%` at `2160d`, `-50.84%` at `1440d`) and lifting NPV proxy by **`+9.35 kSm³`** (`2160d`) and **`+13.65 kSm³`** (`1440d`).
+- **Surrogate accuracy and 0D-vs-3D magnitude caveat:** State-anchored Gentil WOR predicts 4-year frozen baseline oil within ~1.7% (`33.02` vs. `33.59 kSm³` at `2160d`, eliminating the `-67.5%` unanchored Koval bias from `v0.9.0`). However, the 0D surrogate overestimates the *magnitude* of `VRR=1` incremental oil (`+1.84` vs. `+0.43 kSm³` at `2160d`; `+4.16` vs. `+1.29 kSm³` at `1440d`) because a 0D lumped tank cannot resolve 3D streamline re-routing and channelized sweep efficiency—confirming that fast 0D optimization is best used as a candidate generator verified by 3D physics simulation.
+
+![Egg Model 3D OPM Flow counterfactual waterflood optimization](../outputs/egg/egg_opt_diagnostics.png)
+
+---
+
+## 9. Assumptions and Known Limitations
 
 - **Unpredictable shut-ins:** Operational choke changes and interventions dominate calendar-day oil error on intermittent Volve wells (`15/9-F-15 D`: `87.7%` shut-in error share; `15/9-F-1 C`: `44.4%` actual uptime), which is why trailing 60-day average uptime beats tree-based classifiers. In Norne Mode 1, open-loop models cannot see post-cutoff shut-ins (`B-1H` active 2/15 months, `E-2AH` 6/15, `D-4AH` 8/15).
 - **0D physics and deck observability limits:** On Volve, `15/9-F-12` lost its downhole pressure gauge after `2010-10-11` (`J_bhp = 0.0`, liquid fit `R² = -0.053`), verified `+8,000 Sm³` water spikes on `2008-05-24` / `2008-05-25` are masked to `NaN`, young wells hit Koval `K = 25.0`, and `F-1 C`, `F-11`, and `F-12` sit on `tau` bounds. On Norne, zero historical water injection rates in the schedule require extracting achieved injection from the OPM history run (`WWIT`/`WGIT`, with `C-1H` capped at 600 bara on 78/281 pre-cutoff steps); the 10-well CRMP mass balance omits roughly 10 abandoned older producers; the linear gas equivalence factor (`Bg = 0.004 rm³/Sm³`) approximates 3-phase black-oil gas dissolution; and `E-3CH` carries an atmospheric `1.01325 bara` floor in `NORNE_ATW2013.DATA`.

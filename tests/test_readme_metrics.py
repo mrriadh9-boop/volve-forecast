@@ -233,6 +233,38 @@ def test_readme_egg_and_foundation_metrics_match_csvs() -> None:
         assert not missing, f"{doc_name} missing Foundation challenger tokens: {missing}"
 
 
+def test_readme_egg_opt_metrics_match_csvs() -> None:
+    readme = _load_readme()
+    results = _load_results()
+
+    sb = pd.read_csv(REPO_ROOT / "outputs/egg/egg_opt_scoreboard.csv")
+    assert len(sb) == 12, f"Expected 12 rows (6 policies x 2 cutoffs), got {len(sb)}"
+    assert (sb["pre_tcut_drift_ksm3"] <= 1e-3).all(), "Pre-T_cut cumulative oil drift exceeded 1e-3 kSm3"
+
+    idx = sb.set_index(["t_cut_days", "policy"])
+    p_froz = "Frozen Pre-T_cut"
+    p_p90_k1 = "CRMP+Gentil P90-Aware Opt (lambda=0.5, VRR=1, K=1)"
+    p_p90_k4 = "CRMP+Gentil P90-Aware Staged Opt (lambda=0.5, VRR=1, K=4)"
+    p_npv = "CRMP+Gentil P90-Aware NPV Opt (lambda=0.5, c_w=0.05, K=1)"
+
+    expected_tokens = [
+        f"{idx.loc[(2160, p_froz), 'cum_oil_ksm3']:.2f}",
+        f"{idx.loc[(2160, p_p90_k1), 'cum_oil_ksm3']:.2f}",
+        f"{idx.loc[(2160, p_p90_k1), 'delta_oil_pct']:+.2f}%",
+        f"{idx.loc[(2160, p_p90_k1), 'delta_oil_ksm3']:+.2f}",
+        f"{idx.loc[(2160, p_npv), 'delta_npv_ksm3']:+.2f}",
+        f"{idx.loc[(1440, p_froz), 'cum_oil_ksm3']:.2f}",
+        f"{idx.loc[(1440, p_p90_k4), 'cum_oil_ksm3']:.2f}",
+        f"{idx.loc[(1440, p_p90_k4), 'delta_oil_pct']:+.2f}%",
+        f"{idx.loc[(1440, p_p90_k4), 'delta_oil_ksm3']:+.2f}",
+        f"{idx.loc[(1440, p_npv), 'delta_npv_ksm3']:+.2f}",
+        f"{idx.loc[(2160, p_npv), 'delta_wat_pct']:+.1f}%",
+    ]
+    for doc_name, doc in (("README.md", readme), ("docs/RESULTS.md", results)):
+        missing = [tok for tok in expected_tokens if tok not in doc]
+        assert not missing, f"{doc_name} missing Egg optimization tokens: {missing}"
+
+
 def test_readme_local_links_and_images_exist() -> None:
     readme = _load_readme()
     links = re.findall(r"\]\(([^)#]+)\)", readme)

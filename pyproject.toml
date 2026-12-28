@@ -4,16 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volve-forecast"
-version = "0.9.0"
-description = "Zero-leakage multi-well oil & water cut forecasting on the Equinor Volve field with causal CQR + ACI uncertainty quantification."
+version = "1.0.0"
+description = "Zero-leakage multi-well oil & water-cut forecasting, causal CQR + ACI uncertainty quantification, generic field CSV adapter, and counterfactual waterflood optimization."
 readme = "README.md"
 authors = [{ name = "Muhammad Radhi bin Mohd Riadh" }]
 license = { file = "LICENSE" }
 keywords = [
     "reservoir-engineering",
     "oil-forecasting",
+    "waterflood-optimization",
     "volve",
     "norne",
+    "egg-model",
     "opm-flow",
     "conformal-prediction",
     "uncertainty-quantification",
