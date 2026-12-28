@@ -3,7 +3,7 @@
 [![CI](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml/badge.svg)](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`volve-forecast` forecasts daily oil rate and water cut (water fraction) 7, 30, and 90 days ahead for individual offshore wells, with 80% uncertainty ranges to support production planning, water-handling capacity, and well-intervention decisions. On the Volve test split starting June 2015, it beats a **7-day trailing active-median baseline** (`anchor_oil`, not a single-day carry-forward) on **both oil rate and water cut across all three horizons** (**18.3% vs. 20.6%** 30-day oil WAPE, **+2.21 pts** improvement, 95% paired block-bootstrap CI **+0.98 to +3.54 pts**; **7.3 vs. 7.9 pts** 90-day water cut after promoting a bounded `±0.15` Koval-residual head strictly on pre-cutoff CV), reaches **76.6% / 79.0%** calibrated coverage on 80% intervals, and adds coupled calendar-day Monte Carlo intervals (**689.0–919.7 kSm³** vs. **727.4 kSm³** actual) plus a 5-origin expanding backtest (**4/5** oil wins, **5/5** water-cut wins). Unpredictable well shut-ins still dominate calendar-day volume errors, and 90-day paired 95% bootstrap CIs straddle zero (`-0.02` to `+3.36` pts oil; `-0.16` to `+1.26` pts water cut). The same workflow is benchmarked against the 3D OPM Flow simulator on Norne, and in `v0.9.0` we retire Norne's history-match caveat via an **uncontaminated Egg Model 3D OPM Flow twin experiment** (`Realization 0` hidden truth, `Realizations 1..20` prior ensemble, `3,600` days, `T_cut = 2160`) plus a **5-model zero-shot `chronos-3` (`25M–1.5B`) scaling study** (`[foundation]` optional extra, strictly `future_df=None`).
+`volve-forecast` (`v1.0.0`) forecasts oil rate and water cut (water fraction) with calibrated 80% uncertainty ranges, adapts to arbitrary custom waterflood CSVs via `volve forecast` and `volve optimize`, and verifies counterfactual waterflood optimization directly in 3D OPM Flow. On the Volve test split starting June 2015, it beats a **7-day trailing active-median baseline** (`anchor_oil`, not a single-day carry-forward) on **both oil rate and water cut across all three horizons** (**18.3% vs. 20.6%** 30-day oil WAPE, **+2.21 pts** improvement, 95% paired block-bootstrap CI **+0.98 to +3.54 pts**; **7.3 vs. 7.9 pts** 90-day water cut after promoting a bounded `±0.15` Koval-residual head strictly on pre-cutoff CV), reaches **76.6% / 79.0%** calibrated coverage on 80% intervals, and adds coupled calendar-day Monte Carlo intervals (**689.0–919.7 kSm³** vs. **727.4 kSm³** actual) plus a 5-origin expanding backtest (**4/5** oil wins, **5/5** water-cut wins). Unpredictable well shut-ins still dominate calendar-day volume errors, and 90-day paired 95% bootstrap CIs straddle zero (`-0.02` to `+3.36` pts oil; `-0.16` to `+1.26` pts water cut). The same workflow is benchmarked against the 3D OPM Flow simulator on Norne, retires Norne's history-match caveat via an **uncontaminated Egg Model 3D OPM Flow twin experiment** (`Realization 0` hidden truth, `Realizations 1..20` prior ensemble, `3,600` days, `T_cut = 2160`) plus a **5-model zero-shot `chronos-3` (`25M–1.5B`) scaling study** (`[foundation]` optional extra, strictly `future_df=None`), and validates **state-anchored CRMP + Gentil WOR P90-aware injection optimization** independently inside 3D OPM Flow across two blind cutoffs (`T_cut = 2160d` and `1440d`).
 
 ## Results
 
@@ -103,6 +103,28 @@ All five `chronos-3` checkpoints ran strictly zero-shot with `future_df=None`, r
 
 ![Chronos-3 zero-shot scaling on Egg Model and Volve](outputs/egg/foundation_scaling.png)
 
+### Counterfactual waterflood optimization (`v1.0.0`)
+
+Using strictly pre-`T_cut` observed producer and injector history on Egg Model `Realization 0`, `volve optimize` fits a 32-member chronological block-bootstrap **state-anchored CRMP + Gentil power-law WOR** surrogate and optimizes post-cutoff injection rates under box bounds (`40–120 Sm³/d`) and voidage-preserving equality (`VRR=1`, `sum(I_i) == Q_base`) or water-cost-penalized NPV throttling (`c_w = 0.05`). Every candidate schedule is verified independently in 3D OPM Flow (`pre_tcut_drift_ksm3 = 0.000 kSm³` across all 12 runs; [egg_opt_scoreboard.csv](outputs/egg/egg_opt_scoreboard.csv)).
+
+| Cutoff | Policy (3D OPM Flow verified) | Cum. Oil (`kSm³`) | Delta Oil (`kSm³` / `%`) | Water Delta | Delta NPV (`kSm³`) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `T_cut = 2160d` | Frozen Pre-`T_cut` | 33.59 | 0.00 / 0.00% | 0.0% | 0.00 |
+| `T_cut = 2160d` | Equal Allocation (`VRR=1`) | 33.21 | -0.37 / -1.12% | +0.04% | -0.39 |
+| `T_cut = 2160d` | Deterministic Opt (`point, VRR=1, K=1`) | 33.72 | +0.13 / +0.39% | -0.01% | +0.14 |
+| `T_cut = 2160d` | **P90-Aware Opt (`lambda=0.5, VRR=1, K=1`)** | **34.02** | **+0.43 / +1.27%** | **-0.05%** | **+0.45** |
+| `T_cut = 2160d` | P90-Aware Staged (`lambda=0.5, VRR=1, K=4`) | 33.96 | +0.37 / +1.11% | -0.04% | +0.39 |
+| `T_cut = 2160d` | P90-Aware NPV Opt (`c_w=0.05, K=1`) | 20.17 | -13.42 / -39.95% | **-50.8%** | **+9.35** |
+| `T_cut = 1440d` | Frozen Pre-`T_cut` | 65.02 | 0.00 / 0.00% | 0.0% | 0.00 |
+| `T_cut = 1440d` | Equal Allocation (`VRR=1`) | 66.15 | +1.14 / +1.75% | -0.09% | +1.19 |
+| `T_cut = 1440d` | Deterministic & P90-Aware (`VRR=1, K=1`) | 66.21 | +1.19 / +1.83% | -0.09% | +1.25 |
+| `T_cut = 1440d` | **P90-Aware Staged (`lambda=0.5, VRR=1, K=4`)** | **66.31** | **+1.29 / +1.98%** | **-0.10%** | **+1.35** |
+| `T_cut = 1440d` | P90-Aware NPV Opt (`c_w=0.05, K=1`) | 45.26 | -19.76 / -30.39% | **-50.8%** | **+13.65** |
+
+![Egg Model 3D OPM Flow counterfactual waterflood optimization](outputs/egg/egg_opt_diagnostics.png)
+
+*Caveat: While the 0D surrogate tracks 4-year frozen baseline cumulative oil closely (`33.02` vs. `33.59 kSm³` at `2160d`) and picks winning reallocation directions on both cutoffs, it overestimates the magnitude of `VRR=1` incremental oil (`+1.84` vs. `+0.43 kSm³` at `2160d`) because 0D models omit 3D sweep heterogeneity—underscoring why independent 3D OPM Flow grading is required.*
+
 See [docs/RESULTS.md](docs/RESULTS.md) for per-well tables, cross-validation logs, equations, and full diagnostics.
 
 ## Quick start
@@ -121,9 +143,18 @@ On Linux/macOS:
 VOLVE_SKIP_REAL_DATA=1 python -m pytest -v
 ```
 
+### Bring your own field (`volve forecast` / `volve optimize`)
+
+Run zero-leakage probabilistic forecasting or risk-adjusted injection optimization directly on any daily or multi-day field CSV (see [docs/CUSTOM_FIELD.md](docs/CUSTOM_FIELD.md) for schemas, aliases, and the Python API):
+
+```powershell
+volve forecast --csv producers.csv --injectors-csv injectors.csv --cutoff 2024-01-01 --horizon 30 --output-dir outputs_custom/forecast
+volve optimize --csv producers.csv --injectors-csv injectors.csv --cutoff 2024-01-01 --horizon 1440 --blocks 4 --output-dir outputs_custom/opt
+```
+
 The skipped-real-data test command and `python -m volve.norne_benchmark` run on a fresh clone, while `--skip-train` requires prior model checkpoints in `models/`.
 
-With `Volve production data.xlsx` placed in `data/raw/`, run all 167 tests and regenerate cached post-processing tables or evaluations without retraining.
+With `Volve production data.xlsx` placed in `data/raw/`, run all 197 tests and regenerate cached post-processing tables or evaluations without retraining.
 
 ```powershell
 python -m pytest -v
@@ -140,20 +171,20 @@ python -u -m volve.cli --steps physics cv train eval calibrate portfolio_mc impo
 python -m volve.norne_benchmark
 ```
 
-For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks/`: `volve_cv.ipynb`, `volve_train.ipynb`, `norne_opm_benchmark.ipynb`, `egg_opm_benchmark_v090.ipynb`, and `egg_ml_and_foundation_v090.ipynb`.
+For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks/`: `volve_cv.ipynb`, `volve_train.ipynb`, `norne_opm_benchmark.ipynb`, `egg_opm_benchmark_v090.ipynb`, `egg_ml_and_foundation_v090.ipynb`, and `egg_counterfactual_opt_v100.ipynb`.
 
 ```text
 .
-├── src/volve/      # Data, physics, models, calibration, OPM helpers, CLI
-├── tests/          # Leakage, physics, calibration, uptime, Norne, and README tests
-├── notebooks/      # Active Colab notebooks for CV, training, and OPM Flow
+├── src/volve/      # Data, physics, models, calibration, adapter, optimizer, OPM helpers, CLI
+├── tests/          # Leakage, physics, calibration, adapter, optimizer, public API, and drift tests
+├── notebooks/      # Active Colab notebooks for CV, training, OPM Flow, and counterfactual opt
 ├── outputs/        # Saved CSV scoreboards, figures, Norne, and egg/ outputs
-├── docs/           # Detailed results reference (RESULTS.md)
+├── docs/           # Detailed results reference (RESULTS.md) and custom field guide (CUSTOM_FIELD.md)
 ├── data/raw/       # Place Volve production data.xlsx here (gitignored)
 ├── models/         # Cached checkpoints and scalers (gitignored)
 ├── CITATION.cff    # Citation metadata (CFF 1.2.0)
 ├── LICENSE         # MIT License for source code
-├── pyproject.toml  # Package metadata (v0.9.0)
+├── pyproject.toml  # Package metadata (v1.0.0)
 └── requirements.txt
 ```
 

@@ -1,0 +1,599 @@
+"""Deterministic CI-safe tests for generic field CSV adapter and CLI subcommands."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Tuple
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from volve.adapter import (
+    FieldForecastConfig,
+    FieldSchema,
+    load_field_csv,
+    run_field_forecast,
+)
+from volve.cli import main as cli_main
+from volve.cli import parse_args
+
+
+# ---------------------------------------------------------------------------
+# Synthetic Field Generators
+# ---------------------------------------------------------------------------
+
+
+def _make_daily_field_frames(
+    n_days: int = 320,
+    start_date: str = "2020-01-01",
+    with_injectors: bool = True,
+    with_sensors: bool = True,
+    seed: int = 7,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range(start_date, periods=n_days, freq="D")
+    t = np.arange(n_days, dtype=np.float64)
+
+    prod_parts = []
+    for idx, (well, q0, wc0) in enumerate((("P-A", 800.0, 0.15), ("P-B", 550.0, 0.25))):
+        oil = np.maximum(q0 * np.exp(-0.0012 * t) + rng.normal(0.0, q0 * 0.02, size=n_days), 20.0)
+        wc = np.clip(wc0 + 0.0005 * t + rng.normal(0.0, 0.01, size=n_days), 0.05, 0.90)
+        wat = oil * wc / (1.0 - wc)
+        df = pd.DataFrame(
+            {
+                "date": dates.strftime("%Y-%m-%d"),
+                "well": well,
+                "oil_rate": oil,
+                "water_rate": wat,
+            }
+        )
+        if with_sensors:
+            df["on_stream_hrs"] = 23.0 + rng.uniform(-1.0, 1.0, size=n_days)
+            df["bhp"] = 240.0 - 0.04 * t + rng.normal(0.0, 1.0, size=n_days)
+            df["whp"] = 40.0 + rng.normal(0.0, 0.8, size=n_days)
+            df["wht"] = 68.0 + rng.normal(0.0, 0.5, size=n_days)
+            df["choke"] = 50.0 + 2.0 * idx + rng.normal(0.0, 1.0, size=n_days)
+        prod_parts.append(df)
+    prod_df = pd.concat(prod_parts, ignore_index=True)
+
+    if with_injectors:
+        inj_parts = []
+        for well, rate in (("I-1", 1000.0), ("I-2", 750.0)):
+            wi = np.maximum(rate + rng.normal(0.0, 30.0, size=n_days), 100.0)
+            inj_parts.append(
+                pd.DataFrame(
+                    {
+                        "date": dates.strftime("%Y-%m-%d"),
+                        "well": well,
+                        "water_inj_rate": wi,
+                    }
+                )
+            )
+        inj_df = pd.concat(inj_parts, ignore_index=True)
+    else:
+        inj_df = pd.DataFrame(columns=["date", "well", "water_inj_rate"])
+
+    return prod_df, inj_df
+
+
+def _make_multiday_field_frames(
+    n_steps: int = 80,
+    step_days: int = 10,
+    start_date: str = "2020-01-01",
+    with_injectors: bool = True,
+    seed: int = 11,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range(start_date, periods=n_steps, freq=f"{step_days}D")
+    t = np.arange(n_steps, dtype=np.float64) * float(step_days)
+
+    prod_parts = []
+    for well, q0, wc0 in (("M-1", 600.0, 0.10), ("M-2", 420.0, 0.20)):
+        oil = np.maximum(q0 * np.exp(-0.0010 * t) + rng.normal(0.0, q0 * 0.02, size=n_steps), 15.0)
+        wc = np.clip(wc0 + 0.0004 * t + rng.normal(0.0, 0.01, size=n_steps), 0.02, 0.92)
+        wat = oil * wc / (1.0 - wc)
+        prod_parts.append(
+            pd.DataFrame(
+                {
+                    "date": dates.strftime("%Y-%m-%d"),
+                    "well": well,
+                    "oil_rate": oil,
+                    "water_rate": wat,
+                }
+            )
+        )
+    prod_df = pd.concat(prod_parts, ignore_index=True)
+
+    if with_injectors:
+        inj_df = pd.DataFrame(
+            {
+                "date": dates.strftime("%Y-%m-%d"),
+                "well": "MI-1",
+                "water_inj_rate": np.maximum(900.0 + rng.normal(0.0, 25.0, size=n_steps), 100.0),
+            }
+        )
+    else:
+        inj_df = pd.DataFrame(columns=["date", "well", "water_inj_rate"])
+    return prod_df, inj_df
+
+
+def _assert_non_crossing(df: pd.DataFrame) -> None:
+    assert (df["oil_P90_low"] >= 0.0).all()
+    assert (df["oil_P90_low"] <= df["oil_P50_mid"] + 1e-9).all()
+    assert (df["oil_P50_mid"] <= df["oil_P10_high"] + 1e-9).all()
+    assert (df["oil_P90_cal"] >= 0.0).all()
+    assert (df["oil_P90_cal"] <= df["oil_P50_mid"] + 1e-9).all()
+    assert (df["oil_P50_mid"] <= df["oil_P10_cal"] + 1e-9).all()
+
+    assert (df["wc_P90_low"] >= 0.0).all()
+    assert (df["wc_P90_low"] <= df["wc_P50_mid"] + 1e-9).all()
+    assert (df["wc_P50_mid"] <= df["wc_P10_high"] + 1e-9).all()
+    assert (df["wc_P10_high"] <= 1.0 + 1e-9).all()
+    assert (df["wc_P90_cal"] >= 0.0).all()
+    assert (df["wc_P90_cal"] <= df["wc_P50_mid"] + 1e-9).all()
+    assert (df["wc_P50_mid"] <= df["wc_P10_cal"] + 1e-9).all()
+    assert (df["wc_P10_cal"] <= 1.0 + 1e-9).all()
+
+
+# ---------------------------------------------------------------------------
+# Schema Validation & Ingestion Tests
+# ---------------------------------------------------------------------------
+
+
+def test_load_field_csv_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        load_field_csv(tmp_path / "does_not_exist.csv")
+
+
+def test_load_field_csv_missing_required_cols(tmp_path: Path) -> None:
+    p = tmp_path / "bad.csv"
+    pd.DataFrame({"date": ["2020-01-01"], "well": ["W1"], "oil_rate": [100.0]}).to_csv(p, index=False)
+    with pytest.raises(ValueError, match="water"):
+        load_field_csv(p)
+
+    p2 = tmp_path / "bad2.csv"
+    pd.DataFrame({"well": ["W1"], "oil_rate": [100.0], "water_rate": [20.0]}).to_csv(p2, index=False)
+    with pytest.raises(ValueError, match="date"):
+        load_field_csv(p2)
+
+
+def test_load_field_csv_validation_errors(tmp_path: Path) -> None:
+    # Unparseable dates
+    p_date = tmp_path / "bad_date.csv"
+    pd.DataFrame(
+        {"date": ["not-a-date", "2020-01-02"], "well": ["W1", "W1"], "oil_rate": [100.0, 99.0], "water_rate": [10.0, 11.0]}
+    ).to_csv(p_date, index=False)
+    with pytest.raises(ValueError, match="Unparseable date"):
+        load_field_csv(p_date)
+
+    # Negative oil
+    p_neg = tmp_path / "neg_oil.csv"
+    pd.DataFrame(
+        {"date": ["2020-01-01", "2020-01-02"], "well": ["W1", "W1"], "oil_rate": [-5.0, 99.0], "water_rate": [10.0, 11.0]}
+    ).to_csv(p_neg, index=False)
+    with pytest.raises(ValueError, match="Negative"):
+        load_field_csv(p_neg)
+
+    # Out-of-range water_cut
+    p_wc = tmp_path / "bad_wc.csv"
+    pd.DataFrame(
+        {"date": ["2020-01-01", "2020-01-02"], "well": ["W1", "W1"], "oil_rate": [100.0, 99.0], "water_cut": [1.2, 0.2]}
+    ).to_csv(p_wc, index=False)
+    with pytest.raises(ValueError, match="water_cut"):
+        load_field_csv(p_wc)
+
+    # Duplicate (well, date) in producers
+    p_dup = tmp_path / "dup.csv"
+    pd.DataFrame(
+        {"date": ["2020-01-01", "2020-01-01"], "well": ["W1", "W1"], "oil_rate": [100.0, 99.0], "water_rate": [10.0, 11.0]}
+    ).to_csv(p_dup, index=False)
+    with pytest.raises(ValueError, match="Duplicate"):
+        load_field_csv(p_dup)
+
+    # Empty producer table after role split
+    p_empty = tmp_path / "empty_prod.csv"
+    pd.DataFrame(
+        {"date": ["2020-01-01"], "well": ["I1"], "role": ["injection"], "oil_rate": [0.0], "water_rate": [0.0], "water_inj_rate": [500.0]}
+    ).to_csv(p_empty, index=False)
+    with pytest.raises(ValueError, match="empty"):
+        load_field_csv(p_empty)
+
+
+def test_load_field_csv_aliases_unified_and_no_volve_hardcoding(tmp_path: Path) -> None:
+    # Unified CSV using case-insensitive aliases and including "15/9-F-5" as a producer.
+    dates = pd.date_range("2021-01-01", periods=10, freq="D")
+    prod_part = pd.DataFrame(
+        {
+            "DATEPRD": dates.strftime("%Y-%m-%d"),
+            "WELL_NAME": "15/9-F-5",
+            "FLOW_KIND": "Production",
+            "BORE_OIL_VOL": 300.0,
+            "BORE_WAT_VOL": 100.0,
+            "BORE_WI_VOL": 0.0,
+        }
+    )
+    inj_part = pd.DataFrame(
+        {
+            "DATEPRD": dates.strftime("%Y-%m-%d"),
+            "WELL_NAME": "INJ-X",
+            "FLOW_KIND": "Injection",
+            "BORE_OIL_VOL": 0.0,
+            "BORE_WAT_VOL": 0.0,
+            "BORE_WI_VOL": 700.0,
+        }
+    )
+    p = tmp_path / "unified.csv"
+    pd.concat([prod_part, inj_part], ignore_index=True).to_csv(p, index=False)
+
+    ds = load_field_csv(p)
+    assert ds.cadence == "daily"
+    assert ds.step_days == 1.0
+    assert ds.producers == ("15/9-F-5",)  # Zero Volve hardcoding
+    assert ds.injectors == ("INJ-X",)
+    assert ds.has_injectors is True
+    assert ds.has_surface_sensors is False
+    assert ds.has_bhp is False
+    assert ds.has_uptime is False
+    assert (ds.prod_df["ON_STREAM_HRS"] == 24.0).all()
+
+    # Unified CSV without role column (auto-split via positive water_inj with zero oil)
+    p_norole = tmp_path / "unified_norole.csv"
+    pd.concat([prod_part, inj_part], ignore_index=True).drop(columns=["FLOW_KIND"]).to_csv(p_norole, index=False)
+    ds2 = load_field_csv(p_norole)
+    assert ds2.producers == ("15/9-F-5",)
+    assert ds2.injectors == ("INJ-X",)
+    assert ds2.has_injectors is True
+
+    # Explicit exclusion honored when configured via FieldSchema
+    with pytest.raises(ValueError, match="empty"):
+        load_field_csv(p, schema=FieldSchema(excluded_producers=("15/9-F-5",)))
+
+
+def test_run_field_forecast_invalid_cutoff_order(tmp_path: Path) -> None:
+    prod_df, inj_df = _make_daily_field_frames(n_days=200)
+    p_csv, i_csv = tmp_path / "prod.csv", tmp_path / "inj.csv"
+    prod_df.to_csv(p_csv, index=False)
+    inj_df.to_csv(i_csv, index=False)
+    ds = load_field_csv(p_csv, injectors_csv=i_csv)
+
+    with pytest.raises(ValueError, match="Invalid split ordering"):
+        run_field_forecast(
+            ds,
+            config=FieldForecastConfig(val_start="2020-05-01", cutoff_date="2020-04-01", smoke=True, device="cpu"),
+        )
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Daily & Multi-Day Forecast Tests
+# ---------------------------------------------------------------------------
+
+
+def test_daily_field_with_injectors_and_sensors_smoke(tmp_path: Path) -> None:
+    prod_df, inj_df = _make_daily_field_frames(n_days=300, with_injectors=True, with_sensors=True, seed=7)
+    p_csv, i_csv = tmp_path / "prod.csv", tmp_path / "inj.csv"
+    prod_df.to_csv(p_csv, index=False)
+    inj_df.to_csv(i_csv, index=False)
+    out_dir = tmp_path / "out_daily_full"
+
+    ds = load_field_csv(p_csv, injectors_csv=i_csv)
+    assert ds.cadence == "daily"
+    assert ds.has_injectors is True
+    assert ds.has_surface_sensors is True
+    assert ds.has_bhp is True
+    assert ds.has_uptime is True
+
+    res = run_field_forecast(
+        ds,
+        config=FieldForecastConfig(
+            horizon_days=15,
+            seq_len=15,
+            min_well_samples=20,
+            model_family="blend_all",
+            device="cpu",
+            smoke=True,
+        ),
+        output_dir=out_dir,
+    )
+    assert res.cadence == "daily"
+    assert res.feature_set == "v3_crm_physics"
+    assert not res.predictions_df.empty
+    assert not res.scoreboard_df.empty
+    assert not res.calibration_scoreboard_df.empty
+    assert not res.portfolio_mc_df.empty
+    assert not res.crmp_params_df.empty
+    assert not res.koval_params_df.empty
+    _assert_non_crossing(res.predictions_df)
+
+    expected_files = (
+        "calibrated_predictions.csv",
+        "test_scoreboard.csv",
+        "calibration_scoreboard.csv",
+        "portfolio_mc.csv",
+        "run_metadata.json",
+        "crmp_parameters.csv",
+        "koval_parameters.csv",
+    )
+    for fname in expected_files:
+        assert (out_dir / fname).exists(), f"Missing artifact: {fname}"
+    meta = json.loads((out_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["feature_set"] == "v3_crm_physics"
+
+
+def test_daily_field_sensorless_no_injectors_zero_warnings(tmp_path: Path) -> None:
+    prod_df, _ = _make_daily_field_frames(n_days=280, with_injectors=False, with_sensors=False, seed=13)
+    p_csv = tmp_path / "prod_minimal.csv"
+    prod_df.to_csv(p_csv, index=False)
+
+    ds = load_field_csv(p_csv)
+    assert ds.cadence == "daily"
+    assert ds.has_injectors is False
+    assert ds.has_surface_sensors is False
+    assert ds.has_bhp is False
+    assert ds.has_uptime is False
+    assert ds.injectors == ()
+
+    res = run_field_forecast(
+        ds,
+        config=FieldForecastConfig(
+            horizon_days=15,
+            seq_len=15,
+            min_well_samples=20,
+            model_family="blend_all",
+            device="cpu",
+            smoke=True,
+        ),
+    )
+    assert res.feature_set == "v1_baseline"
+    assert not res.predictions_df.empty
+    assert not res.portfolio_mc_df.empty
+    assert res.crmp_params_df.empty
+    assert res.koval_params_df.empty
+    _assert_non_crossing(res.predictions_df)
+
+
+def test_multiday_10d_cadence_smoke(tmp_path: Path) -> None:
+    prod_df, inj_df = _make_multiday_field_frames(n_steps=70, step_days=10, with_injectors=True, seed=19)
+    p_csv, i_csv = tmp_path / "prod_10d.csv", tmp_path / "inj_10d.csv"
+    prod_df.to_csv(p_csv, index=False)
+    inj_df.to_csv(i_csv, index=False)
+
+    ds = load_field_csv(p_csv, injectors_csv=i_csv)
+    assert ds.cadence == "multi_day"
+    assert ds.step_days == pytest.approx(10.0)
+    assert ds.has_injectors is True
+
+    res = run_field_forecast(
+        ds,
+        config=FieldForecastConfig(
+            horizon_days=30,
+            seq_len=10,
+            model_family="blend_all",
+            device="cpu",
+            smoke=True,
+        ),
+        output_dir=tmp_path / "out_multiday",
+    )
+    assert res.cadence == "multi_day"
+    assert res.step_days == pytest.approx(10.0)
+    assert not res.predictions_df.empty
+    assert not res.portfolio_mc_df.empty
+    _assert_non_crossing(res.predictions_df)
+    assert (tmp_path / "out_multiday" / "portfolio_mc.csv").exists()
+    assert (tmp_path / "out_multiday" / "run_metadata.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Strict Future-Perturbation Zero-Leakage Tests
+# ---------------------------------------------------------------------------
+
+
+def test_daily_future_perturbation_invariance(tmp_path: Path) -> None:
+    prod_df, inj_df = _make_daily_field_frames(n_days=280, with_injectors=True, with_sensors=True, seed=23)
+    cutoff_date = "2020-08-01"
+    val_start = "2020-06-15"
+
+    p_clean, i_clean = tmp_path / "p_clean.csv", tmp_path / "i_clean.csv"
+    prod_df.to_csv(p_clean, index=False)
+    inj_df.to_csv(i_clean, index=False)
+
+    # Perturb strictly post-cutoff oil, water, and water_inj by 10x.
+    prod_pert = prod_df.copy()
+    m_p = pd.to_datetime(prod_pert["date"]) >= pd.Timestamp(cutoff_date)
+    prod_pert.loc[m_p, "oil_rate"] = prod_pert.loc[m_p, "oil_rate"] * 10.0
+    prod_pert.loc[m_p, "water_rate"] = prod_pert.loc[m_p, "water_rate"] * 10.0
+    inj_pert = inj_df.copy()
+    m_i = pd.to_datetime(inj_pert["date"]) >= pd.Timestamp(cutoff_date)
+    inj_pert.loc[m_i, "water_inj_rate"] = inj_pert.loc[m_i, "water_inj_rate"] * 10.0
+
+    p_pert, i_pert = tmp_path / "p_pert.csv", tmp_path / "i_pert.csv"
+    prod_pert.to_csv(p_pert, index=False)
+    inj_pert.to_csv(i_pert, index=False)
+
+    cfg = FieldForecastConfig(
+        val_start=val_start,
+        cutoff_date=cutoff_date,
+        horizon_days=15,
+        seq_len=15,
+        min_well_samples=20,
+        model_family="blend_all",
+        ensemble_seeds=(42,),
+        max_epochs=2,
+        device="cpu",
+        smoke=True,
+    )
+    res_clean = run_field_forecast(load_field_csv(p_clean, injectors_csv=i_clean), config=cfg)
+    res_pert = run_field_forecast(load_field_csv(p_pert, injectors_csv=i_pert), config=cfg)
+
+    # Pre-cutoff CRMP and Koval parameters must be identical within 1e-10.
+    pd.testing.assert_frame_equal(res_clean.crmp_params_df, res_pert.crmp_params_df, rtol=1e-10, atol=1e-10)
+    pd.testing.assert_frame_equal(res_clean.koval_params_df, res_pert.koval_params_df, rtol=1e-10, atol=1e-10)
+
+    # First blind target date predictions must be identical within 1e-10.
+    first_dt = res_clean.predictions_df["target_date"].min()
+    sub_c = res_clean.predictions_df.loc[res_clean.predictions_df["target_date"] == first_dt].sort_values("well")
+    sub_p = res_pert.predictions_df.loc[res_pert.predictions_df["target_date"] == first_dt].sort_values("well")
+    assert len(sub_c) == len(sub_p) and len(sub_c) > 0
+    pred_cols = [
+        "oil_P90_low", "oil_P50_mid", "oil_P10_high",
+        "oil_P90_cal", "oil_P10_cal",
+        "wc_P90_low", "wc_P50_mid", "wc_P10_high",
+        "wc_P90_cal", "wc_P10_cal",
+    ]
+    for col in pred_cols:
+        np.testing.assert_allclose(sub_c[col].to_numpy(), sub_p[col].to_numpy(), rtol=1e-10, atol=1e-10)
+
+
+def test_multiday_future_perturbation_invariance(tmp_path: Path) -> None:
+    prod_df, inj_df = _make_multiday_field_frames(n_steps=70, step_days=10, with_injectors=True, seed=29)
+    cutoff_date = "2021-06-01"
+    val_start = "2021-02-01"
+
+    p_clean, i_clean = tmp_path / "m_clean.csv", tmp_path / "mi_clean.csv"
+    prod_df.to_csv(p_clean, index=False)
+    inj_df.to_csv(i_clean, index=False)
+
+    prod_pert = prod_df.copy()
+    m_p = pd.to_datetime(prod_pert["date"]) >= pd.Timestamp(cutoff_date)
+    prod_pert.loc[m_p, "oil_rate"] = prod_pert.loc[m_p, "oil_rate"] * 10.0
+    prod_pert.loc[m_p, "water_rate"] = prod_pert.loc[m_p, "water_rate"] * 10.0
+    inj_pert = inj_df.copy()
+    m_i = pd.to_datetime(inj_pert["date"]) >= pd.Timestamp(cutoff_date)
+    inj_pert.loc[m_i, "water_inj_rate"] = inj_pert.loc[m_i, "water_inj_rate"] * 10.0
+
+    p_pert, i_pert = tmp_path / "m_pert.csv", tmp_path / "mi_pert.csv"
+    prod_pert.to_csv(p_pert, index=False)
+    inj_pert.to_csv(i_pert, index=False)
+
+    cfg = FieldForecastConfig(
+        val_start=val_start,
+        cutoff_date=cutoff_date,
+        horizon_days=30,
+        seq_len=10,
+        model_family="blend_all",
+        ensemble_seeds=(42,),
+        max_epochs=2,
+        device="cpu",
+        smoke=True,
+    )
+    res_clean = run_field_forecast(load_field_csv(p_clean, injectors_csv=i_clean), config=cfg)
+    res_pert = run_field_forecast(load_field_csv(p_pert, injectors_csv=i_pert), config=cfg)
+
+    first_dt = res_clean.predictions_df["target_date"].min()
+    sub_c = res_clean.predictions_df.loc[res_clean.predictions_df["target_date"] == first_dt].sort_values("well")
+    sub_p = res_pert.predictions_df.loc[res_pert.predictions_df["target_date"] == first_dt].sort_values("well")
+    assert len(sub_c) == len(sub_p) and len(sub_c) > 0
+    pred_cols = [
+        "oil_P90_low", "oil_P50_mid", "oil_P10_high",
+        "oil_P90_cal", "oil_P10_cal",
+        "wc_P90_low", "wc_P50_mid", "wc_P10_high",
+        "wc_P90_cal", "wc_P10_cal",
+    ]
+    for col in pred_cols:
+        np.testing.assert_allclose(sub_c[col].to_numpy(), sub_p[col].to_numpy(), rtol=1e-10, atol=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# CLI Subcommand Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_forecast_subcommand_end_to_end_and_help(tmp_path: Path) -> None:
+    prod_df, inj_df = _make_daily_field_frames(n_days=260, with_injectors=True, with_sensors=True, seed=31)
+    p_csv, i_csv = tmp_path / "cli_prod.csv", tmp_path / "cli_inj.csv"
+    prod_df.to_csv(p_csv, index=False)
+    inj_df.to_csv(i_csv, index=False)
+    out_dir = tmp_path / "cli_out"
+
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["forecast", "--help"])
+    assert exc.value.code == 0
+
+    cli_main(
+        [
+            "forecast",
+            "--csv", str(p_csv),
+            "--injectors-csv", str(i_csv),
+            "--horizon", "15",
+            "--seq-len", "15",
+            "--model-family", "gbr",
+            "--device", "cpu",
+            "--smoke",
+            "--output-dir", str(out_dir),
+        ]
+    )
+    assert (out_dir / "calibrated_predictions.csv").exists()
+    assert (out_dir / "test_scoreboard.csv").exists()
+    assert (out_dir / "portfolio_mc.csv").exists()
+    assert (out_dir / "run_metadata.json").exists()
+
+    # Subprocess sanity check for `--help`
+    proc = subprocess.run(
+        [sys.executable, "-m", "volve.cli", "forecast", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "--injectors-csv" in proc.stdout
+
+
+def test_cli_legacy_parse_args_backward_compatible() -> None:
+    args = parse_args(["--steps", "audit", "--smoke"])
+    assert args.steps == ["audit"]
+    assert args.smoke is True
+
+
+def test_post_cutoff_only_surface_sensors_do_not_trigger_v2(tmp_path: Path) -> None:
+    prod_df, _ = _make_daily_field_frames(n_days=280, with_injectors=False, with_sensors=True, seed=37)
+    cutoff_date = "2020-08-01"
+    val_start = "2020-06-15"
+    pre_mask = pd.to_datetime(prod_df["date"]) < pd.Timestamp(cutoff_date)
+    for col in ("whp", "wht", "choke"):
+        prod_df.loc[pre_mask, col] = np.nan
+
+    p_csv = tmp_path / "post_only_sensors.csv"
+    prod_df.to_csv(p_csv, index=False)
+    ds = load_field_csv(p_csv)
+    assert ds.has_surface_sensors is True
+
+    res = run_field_forecast(
+        ds,
+        config=FieldForecastConfig(
+            val_start=val_start,
+            cutoff_date=cutoff_date,
+            horizon_days=15,
+            seq_len=15,
+            min_well_samples=20,
+            model_family="gbr",
+            device="cpu",
+            smoke=True,
+        ),
+    )
+    assert res.feature_set == "v1_baseline"
+    assert not res.predictions_df.empty
+    _assert_non_crossing(res.predictions_df)
+
+
+def test_multiday_offset_injector_dates_align_causally(tmp_path: Path) -> None:
+    from volve.adapter import _build_multiday_features, _build_multiday_sequences
+
+    prod_df, inj_df = _make_multiday_field_frames(n_steps=40, step_days=10, with_injectors=True, seed=41)
+    # Shift injector timestamps 1 day before producer timestamps.
+    inj_df["date"] = (pd.to_datetime(inj_df["date"]) - pd.Timedelta(days=1)).dt.strftime("%Y-%m-%d")
+    p_csv, i_csv = tmp_path / "prod_off.csv", tmp_path / "inj_off.csv"
+    prod_df.to_csv(p_csv, index=False)
+    inj_df.to_csv(i_csv, index=False)
+
+    ds = load_field_csv(p_csv, injectors_csv=i_csv)
+    feat_df = _build_multiday_features(
+        ds.obs_panel_df, ds.inj_panel_df, horizon_steps=1, lookback_steps=6, wells=ds.producers
+    )
+    assert (feat_df["f_inj_cur"] > 0.0).all()
+    x_seq, _ = _build_multiday_sequences(
+        ds.obs_panel_df, ds.inj_panel_df, feat_df.head(5), seq_len=6, wells=ds.producers
+    )
+    assert (x_seq[:, :, 3] > 0.0).all()

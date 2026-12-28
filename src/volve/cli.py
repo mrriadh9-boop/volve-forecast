@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import pickle
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -105,6 +106,7 @@ from volve.uptime import (
 
 ALL_STEPS = ("audit", "physics", "cv", "train", "eval", "calibrate", "calendar_oil", "portfolio_mc", "importance", "horizons")
 EXTRA_STEPS = ("cv_baseline", "cqr_oof", "multi_origin", "report")
+SUBCOMMANDS = ("forecast", "optimize", "benchmark-volve", "benchmark-egg", "benchmark-norne")
 
 
 def _apply_selected_config(cfg: PipelineConfig, selected: Dict[str, Any]) -> None:
@@ -827,7 +829,20 @@ def _load_cached_artifacts(cfg: PipelineConfig, device) -> Dict[str, Any]:
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Equinor Volve zero-leakage forecasting pipeline.")
+    epilog = (
+        "Subcommands:\n"
+        "  forecast          Run generic waterflood CSV forecasting & calibration\n"
+        "  optimize          Run risk-adjusted waterflood injection optimization\n"
+        "  benchmark-volve   Run the Equinor Volve benchmark pipeline\n"
+        "  benchmark-egg     Run the OPM Flow Egg Model twin-experiment benchmark\n"
+        "  benchmark-norne   Run the OPM Flow Norne Field benchmark\n\n"
+        "Legacy invocation (`volve --steps ...`) remains fully supported."
+    )
+    parser = argparse.ArgumentParser(
+        description="Zero-leakage multi-well oil & water cut forecasting CLI.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "--steps",
         nargs="+",
@@ -890,7 +905,198 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _parse_forecast_args(argv: List[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="volve forecast",
+        description="Run generic zero-leakage waterflood forecasting on custom field CSVs.",
+    )
+    parser.add_argument("--csv", required=True, help="Path to producers CSV (or unified producer/injector CSV).")
+    parser.add_argument("--injectors-csv", default=None, help="Optional separate injectors CSV.")
+    parser.add_argument("--cutoff", default=None, help="Blind-test cutoff date (YYYY-MM-DD).")
+    parser.add_argument("--val-start", default=None, help="Pre-cutoff validation start date (YYYY-MM-DD).")
+    parser.add_argument("--horizon", type=int, default=30, help="Forecast horizon in days (default: 30).")
+    parser.add_argument("--seq-len", type=int, default=30, help="Lookback sequence length (default: 30).")
+    parser.add_argument(
+        "--model-family",
+        default="blend_all",
+        choices=["blend_all", "gbr", "gru", "tcn"],
+        help="Forecasting model family (default: blend_all).",
+    )
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        default=[42, 43, 44],
+        help="Random seeds for ensemble training (default: 42 43 44).",
+    )
+    parser.add_argument("--epochs", type=int, default=40, help="Maximum training epochs for neural models (default: 40).")
+    parser.add_argument("--output-dir", default=None, help="Directory to write forecast tables and metadata.")
+    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"], help="Compute device.")
+    parser.add_argument("--smoke", action="store_true", help="Fast sanity run (1 seed, <=3 epochs, fewer MC sims).")
+    parser.add_argument("--date-col", default=None, help="Explicit date column name.")
+    parser.add_argument("--well-col", default=None, help="Explicit well identifier column name.")
+    parser.add_argument("--oil-col", default=None, help="Explicit oil rate/volume column name.")
+    parser.add_argument("--water-col", default=None, help="Explicit water rate/volume column name.")
+    parser.add_argument("--inj-col", default=None, help="Explicit water injection rate/volume column name.")
+    parser.add_argument("--role-col", default=None, help="Explicit producer/injector role column name.")
+    parser.add_argument("--on-stream-col", default=None, help="Explicit on-stream hours column name.")
+    parser.add_argument("--bhp-col", default=None, help="Explicit downhole pressure (BHP) column name.")
+    parser.add_argument(
+        "--exclude-well",
+        action="append",
+        default=[],
+        help="Producer well name to exclude from modeling (repeatable).",
+    )
+    return parser.parse_args(argv)
+
+
+def _run_forecast_cli(argv: List[str]) -> None:
+    from volve.adapter import FieldForecastConfig, FieldSchema, load_field_csv, run_field_forecast
+
+    args = _parse_forecast_args(argv)
+    schema = FieldSchema(
+        date_col=args.date_col,
+        well_col=args.well_col,
+        oil_col=args.oil_col,
+        water_col=args.water_col,
+        water_inj_col=args.inj_col,
+        role_col=args.role_col,
+        on_stream_hrs_col=args.on_stream_col,
+        bhp_col=args.bhp_col,
+        excluded_producers=tuple(args.exclude_well or ()),
+    )
+    dataset = load_field_csv(args.csv, injectors_csv=args.injectors_csv, schema=schema)
+    cfg = FieldForecastConfig(
+        cutoff_date=args.cutoff,
+        val_start=args.val_start,
+        horizon_days=int(args.horizon),
+        seq_len=int(args.seq_len),
+        model_family=str(args.model_family),
+        ensemble_seeds=tuple(int(s) for s in args.seeds),
+        max_epochs=int(args.epochs),
+        device=str(args.device),
+        smoke=bool(args.smoke),
+    )
+    result = run_field_forecast(dataset, config=cfg, output_dir=args.output_dir)
+    print(
+        f"=== Field Forecast Complete | cadence={result.cadence} | step_days={result.step_days:.2f} "
+        f"| feature_set={result.feature_set} | val_start={result.val_start} | cutoff={result.cutoff_date} ==="
+    )
+    if not result.scoreboard_df.empty:
+        print(result.scoreboard_df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
+    if result.output_dir is not None:
+        print(f"\nSaved forecast artifacts -> {result.output_dir}")
+
+
+def _parse_optimize_args(argv: List[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="volve optimize",
+        description="Run state-anchored risk-adjusted waterflood injection optimization.",
+    )
+    parser.add_argument("--csv", required=True, help="Path to producers CSV (or unified producer/injector CSV).")
+    parser.add_argument("--injectors-csv", default=None, help="Optional separate injectors CSV.")
+    parser.add_argument("--cutoff", default=None, help="Cutoff date (YYYY-MM-DD) separating history and optimization horizon.")
+    parser.add_argument("--horizon", type=int, default=1440, help="Optimization horizon in days (default: 1440).")
+    parser.add_argument("--blocks", type=int, default=1, help="Number of equal post-cutoff control blocks (default: 1).")
+    parser.add_argument("--inj-min", type=float, default=40.0, help="Minimum rate per injector (Sm3/d, default: 40.0).")
+    parser.add_argument("--inj-max", type=float, default=120.0, help="Maximum rate per injector (Sm3/d, default: 120.0).")
+    parser.add_argument("--total-inj-cap", type=float, default=None, help="Total field injection cap (Sm3/d; defaults to frozen baseline sum).")
+    parser.add_argument("--max-ramp", type=float, default=None, help="Optional per-block rate-change cap (Sm3/d).")
+    parser.add_argument("--water-cost-ratio", type=float, default=0.0, help="Water disposal cost ratio c_w in NPV proxy (default: 0.0).")
+    parser.add_argument(
+        "--fractional-flow",
+        default="gentil_wor",
+        choices=["gentil_wor", "koval"],
+        help="Fractional-flow surrogate model (default: gentil_wor).",
+    )
+    parser.add_argument(
+        "--equality-total-inj",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enforce exact voidage-preserving sum(I_i) == total_inj_cap (default: True).",
+    )
+    parser.add_argument("--risk-aversion", type=float, default=0.5, help="CVaR risk-aversion weight in [0, 1] (default: 0.5).")
+    parser.add_argument("--n-bootstrap", type=int, default=32, help="Number of chronological bootstrap ensemble members (default: 32).")
+    parser.add_argument("--seed", type=int, default=2026, help="Random seed (default: 2026).")
+    parser.add_argument("--output-dir", default=None, help="Directory to write optimization tables and summary JSON.")
+    parser.add_argument("--date-col", default=None, help="Explicit date column name.")
+    parser.add_argument("--well-col", default=None, help="Explicit well identifier column name.")
+    parser.add_argument("--oil-col", default=None, help="Explicit oil rate/volume column name.")
+    parser.add_argument("--water-col", default=None, help="Explicit water rate/volume column name.")
+    parser.add_argument("--inj-col", default=None, help="Explicit water injection rate/volume column name.")
+    parser.add_argument("--role-col", default=None, help="Explicit producer/injector role column name.")
+    return parser.parse_args(argv)
+
+
+def _run_optimize_cli(argv: List[str]) -> None:
+    from volve.adapter import FieldSchema, load_field_csv
+    from volve.optimize import OptimizationConfig, optimize_field_dataset
+
+    args = _parse_optimize_args(argv)
+    schema = FieldSchema(
+        date_col=args.date_col,
+        well_col=args.well_col,
+        oil_col=args.oil_col,
+        water_col=args.water_col,
+        water_inj_col=args.inj_col,
+        role_col=args.role_col,
+    )
+    dataset = load_field_csv(args.csv, injectors_csv=args.injectors_csv, schema=schema)
+    cfg = OptimizationConfig(
+        horizon_days=int(args.horizon),
+        step_days=float(dataset.step_days),
+        n_control_blocks=int(args.blocks),
+        inj_min_sm3d=float(args.inj_min),
+        inj_max_sm3d=float(args.inj_max),
+        total_inj_cap_sm3d=args.total_inj_cap,
+        max_ramp_sm3d=args.max_ramp,
+        water_cost_ratio=float(args.water_cost_ratio),
+        fractional_flow_model=str(args.fractional_flow),
+        equality_total_inj=bool(args.equality_total_inj),
+        risk_aversion=float(args.risk_aversion),
+        n_bootstrap=int(args.n_bootstrap),
+        seed=int(args.seed),
+    )
+    result = optimize_field_dataset(dataset, cutoff_date=args.cutoff, config=cfg, output_dir=args.output_dir)
+    s = result.surrogate_summary
+    print(
+        f"=== Waterflood Optimization Complete | policy={result.policy_name} | cutoff={result.cutoff_date} ===\n"
+        f"  Baseline Oil Mean={s['baseline_oil_mean_ksm3']:.2f} kSm3 (P90={s['baseline_oil_p90_ksm3']:.2f})\n"
+        f"  Optimized Oil Mean={s['optimized_oil_mean_ksm3']:.2f} kSm3 (P90={s['optimized_oil_p90_ksm3']:.2f}, "
+        f"delta={s['delta_oil_mean_ksm3']:+.2f} kSm3 / {s['delta_oil_pct']:+.2f}%)"
+    )
+    if args.output_dir is not None:
+        print(f"Saved optimization artifacts -> {args.output_dir}")
+
+
 def main(argv: Optional[List[str]] = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in SUBCOMMANDS:
+        subcmd = raw_argv[0]
+        rest = raw_argv[1:]
+        if subcmd == "forecast":
+            _run_forecast_cli(rest)
+            return
+        if subcmd == "optimize":
+            _run_optimize_cli(rest)
+            return
+        if subcmd == "benchmark-volve":
+            _run_volve_benchmark(rest)
+            return
+        if subcmd == "benchmark-egg":
+            from volve.egg_benchmark import main as egg_main
+
+            egg_main(rest)
+            return
+        if subcmd == "benchmark-norne":
+            from volve.norne_benchmark import main as norne_main
+
+            norne_main(rest)
+            return
+    _run_volve_benchmark(raw_argv)
+
+
+def _run_volve_benchmark(argv: Optional[List[str]] = None) -> None:
     args = parse_args(argv)
     cfg = PipelineConfig()
     cfg.model.use_amp = bool(args.amp)

@@ -52,7 +52,10 @@ __all__ = [
     "generate_egg_injection_schedule",
     "align_summary_to_schedule_days",
     "build_egg_realization_deck",
+    "build_egg_counterfactual_deck",
     "verify_egg_deck_zero_leakage",
+    "verify_counterfactual_deck_causality",
+    "evaluate_egg_counterfactual_policies",
     "synthesize_observed_egg_panel",
     "compute_pre_tcut_posterior_weights",
     "aggregate_ensemble_forecast",
@@ -855,6 +858,306 @@ def verify_egg_deck_zero_leakage(
         "forbidden_hits": 0,
         "ok": True,
     }
+
+
+def _strip_trailing_pre_marker_freeze(pre_lines: Sequence[str]) -> List[str]:
+    """Drop trailing WCONINJE block emitted after the last DATES block before POST_TCUT_FORECAST_MARKER."""
+    lines = [ln.rstrip() for ln in pre_lines]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    last_dates_slash = -1
+    in_dates = False
+    for idx, raw in enumerate(lines):
+        kw = _extract_keyword(raw)
+        if kw == "DATES":
+            in_dates = True
+        elif in_dates and strip_eclipse_comment(raw).strip() == "/":
+            last_dates_slash = idx
+            in_dates = False
+    if last_dates_slash >= 0 and last_dates_slash + 1 < len(lines):
+        tail = lines[last_dates_slash + 1 :]
+        if any(_extract_keyword(ln) == "WCONINJE" for ln in tail):
+            lines = lines[: last_dates_slash + 1]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def build_egg_counterfactual_deck(
+    base_deck_path: Path | str,
+    perm_include_path: Path | str,
+    output_deck_path: Path | str,
+    pre_tcut_schedule_df: pd.DataFrame,
+    post_tcut_rates_df: pd.DataFrame,
+    t_cut_days: int = EGG_TCUT_DAYS,
+    prod_bhp_bara: float = 395.0,
+    inj_bhp_limit_bara: float = 500.0,
+    injectors: Sequence[str] = EGG_INJECTORS,
+    producers: Sequence[str] = EGG_PRODUCERS,
+) -> Path:
+    """Build an Eclipse ``.DATA`` deck with identical pre-``T_cut`` history and counterfactual post-``T_cut`` rates."""
+    pre_sched = pre_tcut_schedule_df.loc[pre_tcut_schedule_df["days"] <= float(t_cut_days)].copy()
+    pre_sched = pre_sched.sort_values("days").reset_index(drop=True)
+    if pre_sched.empty:
+        raise ValueError(f"pre_tcut_schedule_df has no rows with days <= t_cut_days={t_cut_days}.")
+
+    post_sched = post_tcut_rates_df.loc[post_tcut_rates_df["days"] > float(t_cut_days)].copy()
+    post_sched = post_sched.sort_values("days").reset_index(drop=True)
+    if post_sched.empty:
+        raise ValueError(f"post_tcut_rates_df has no rows with days > t_cut_days={t_cut_days}.")
+    for inj in injectors:
+        if inj not in post_sched.columns:
+            raise ValueError(f"Injector column {inj!r} missing from post_tcut_rates_df.")
+
+    out_path = Path(output_deck_path)
+    build_egg_realization_deck(
+        base_deck_path=base_deck_path,
+        perm_include_path=perm_include_path,
+        output_deck_path=out_path,
+        schedule_df=pre_sched,
+        t_cut_days=t_cut_days,
+        frozen_post_tcut=False,
+        prod_bhp_bara=prod_bhp_bara,
+        inj_bhp_limit_bara=inj_bhp_limit_bara,
+        injectors=injectors,
+        producers=producers,
+    )
+
+    lines = out_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    marker_idx = next(i for i, ln in enumerate(lines) if POST_TCUT_FORECAST_MARKER in ln)
+    prefix = lines[: marker_idx + 1]
+    inj_bhp_str = f"{float(inj_bhp_limit_bara):.1f}"
+
+    post_lines: List[str] = [""]
+    prev_rates: Optional[Dict[str, float]] = None
+    for _, row in post_sched.iterrows():
+        cur_date = _coerce_date(row["date"])
+        cur_rates = {inj: float(row[inj]) for inj in injectors}
+        if prev_rates is None or any(abs(cur_rates[inj] - prev_rates[inj]) > 1e-9 for inj in injectors):
+            post_lines.append("WCONINJE")
+            for inj in injectors:
+                post_lines.append(
+                    f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /"
+                )
+            post_lines.append("/")
+            prev_rates = cur_rates
+        post_lines.append("DATES")
+        post_lines.append(f"  {format_eclipse_date(cur_date)}")
+        post_lines.append("/")
+    post_lines.extend(["", "END"])
+    out_path.write_text("\n".join(prefix + post_lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+def verify_counterfactual_deck_causality(
+    deck_path: Path | str,
+    ref_pre_tcut_deck_path: Path | str,
+    total_inj_cap_sm3d: float,
+    inj_min_sm3d: float = 40.0,
+    inj_max_sm3d: float = 120.0,
+    injectors: Sequence[str] = EGG_INJECTORS,
+    tol: float = 1e-3,
+    equality_total_inj: bool = False,
+) -> Dict[str, Any]:
+    """Verify counterfactual deck preserves pre-``T_cut`` schedule and obeys post-``T_cut`` constraints."""
+    p = Path(deck_path)
+    ref_p = Path(ref_pre_tcut_deck_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Counterfactual deck not found: {p}")
+    if not ref_p.is_file():
+        raise FileNotFoundError(f"Reference pre-T_cut deck not found: {ref_p}")
+
+    lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    ref_lines = ref_p.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+    m_idx = next((i for i, ln in enumerate(lines) if POST_TCUT_FORECAST_MARKER in ln), None)
+    r_idx = next((i for i, ln in enumerate(ref_lines) if POST_TCUT_FORECAST_MARKER in ln), None)
+    if m_idx is None:
+        raise AssertionError(f"Missing POST_TCUT_FORECAST_MARKER in counterfactual deck: {p}")
+    if r_idx is None:
+        raise AssertionError(f"Missing POST_TCUT_FORECAST_MARKER in reference deck: {ref_p}")
+
+    pre_cmp = _strip_trailing_pre_marker_freeze(lines[:m_idx])
+    ref_cmp = _strip_trailing_pre_marker_freeze(ref_lines[:r_idx])
+    if pre_cmp != ref_cmp:
+        first_diff = next(
+            (idx for idx, (a, b) in enumerate(zip(pre_cmp, ref_cmp)) if a != b),
+            min(len(pre_cmp), len(ref_cmp)),
+        )
+        raise AssertionError(
+            f"Pre-T_cut deck mismatch at line {first_diff + 1} between {p.name} and {ref_p.name}."
+        )
+
+    post_lines = lines[m_idx + 1 :]
+    forbidden_kws = {"WCONHIST", "GCONHIST", "INCLUDE"}
+    inj_set = {w.upper() for w in injectors}
+    active_rates: Dict[str, float] = {}
+    n_blocks = 0
+    max_block_total = 0.0
+    min_rate_seen = float("inf")
+    max_rate_seen = float("-inf")
+
+    i = 0
+    n_post = len(post_lines)
+    while i < n_post:
+        raw = post_lines[i]
+        i += 1
+        kw = _extract_keyword(raw)
+        if kw in forbidden_kws:
+            raise AssertionError(
+                f"Forbidden post-T_cut keyword {kw!r} found at line {m_idx + 1 + i} in {p}."
+            )
+        if kw == "WCONINJE":
+            n_blocks += 1
+            block_rates: Dict[str, float] = {}
+            while i < n_post:
+                ln = post_lines[i]
+                i += 1
+                cleaned = strip_eclipse_comment(ln).strip()
+                if not cleaned:
+                    continue
+                if cleaned == "/":
+                    break
+                toks = tokenize_record(cleaned)
+                if len(toks) >= 5 and toks[0] is not None and toks[4] is not None:
+                    w_name = str(toks[0]).strip().upper()
+                    rate = float(toks[4])
+                    if w_name in inj_set:
+                        if rate < float(inj_min_sm3d) - float(tol) or rate > float(inj_max_sm3d) + float(tol):
+                            raise AssertionError(
+                                f"Post-T_cut injector {w_name} rate {rate:.3f} outside bounds "
+                                f"[{inj_min_sm3d}, {inj_max_sm3d}] (tol={tol})."
+                            )
+                        block_rates[w_name] = rate
+                        active_rates[w_name] = rate
+                        min_rate_seen = min(min_rate_seen, rate)
+                        max_rate_seen = max(max_rate_seen, rate)
+            # Check total capacity across the active injector map (and full block when present).
+            if block_rates:
+                tot_rate = float(sum(active_rates.values()))
+                max_block_total = max(max_block_total, tot_rate)
+                if tot_rate > float(total_inj_cap_sm3d) + float(tol):
+                    raise AssertionError(
+                        f"Post-T_cut total injection {tot_rate:.3f} exceeds capacity "
+                        f"{total_inj_cap_sm3d:.3f} (tol={tol})."
+                    )
+                if equality_total_inj and len(active_rates) == len(inj_set):
+                    if abs(tot_rate - float(total_inj_cap_sm3d)) > float(tol):
+                        raise AssertionError(
+                            f"Post-T_cut total injection {tot_rate:.3f} violates equality cap "
+                            f"{total_inj_cap_sm3d:.3f} (tol={tol})."
+                        )
+
+    return {
+        "deck_path": str(p),
+        "marker_line": m_idx + 1,
+        "n_post_wconinje_blocks": int(n_blocks),
+        "max_block_total_sm3d": float(max_block_total),
+        "min_rate_sm3d": float(min_rate_seen) if n_blocks > 0 else float("nan"),
+        "max_rate_sm3d": float(max_rate_seen) if n_blocks > 0 else float("nan"),
+        "ok": True,
+    }
+
+
+def evaluate_egg_counterfactual_policies(
+    policy_summaries: Dict[str, pd.DataFrame],
+    baseline_key: str,
+    t_cut_days: int = EGG_TCUT_DAYS,
+    water_cost_ratio: float = 0.05,
+    surrogate_preds: Optional[Dict[str, Dict[str, float]]] = None,
+    runtime_secs: Optional[Dict[str, float]] = None,
+    producers: Sequence[str] = EGG_PRODUCERS,
+    injectors: Sequence[str] = EGG_INJECTORS,
+) -> pd.DataFrame:
+    """Evaluate counterfactual OPM policies with exact pre-``T_cut`` cumulative oil conservation checks."""
+    if baseline_key not in policy_summaries:
+        raise KeyError(f"baseline_key={baseline_key!r} not found in policy_summaries.")
+
+    def _compute_totals(df: pd.DataFrame) -> Dict[str, float]:
+        days, _ = _summary_days_and_dates(df)
+        order = np.argsort(days)
+        d = days[order]
+        dt_arr = np.zeros_like(d, dtype=np.float64)
+        if len(d) > 1:
+            dt_arr[1:] = np.maximum(np.diff(d), 0.0)
+            dt_arr[0] = 0.0 if abs(float(d[0])) <= 1e-9 else dt_arr[1]
+        elif len(d) == 1:
+            dt_arr[0] = 0.0 if abs(float(d[0])) <= 1e-9 else float(EGG_STEP_DAYS)
+
+        fopr = np.zeros_like(d, dtype=np.float64)
+        fwpr = np.zeros_like(d, dtype=np.float64)
+        fwir = np.zeros_like(d, dtype=np.float64)
+        for p in producers:
+            co = _find_summary_col(df, "WOPR", p)
+            cw = _find_summary_col(df, "WWPR", p)
+            if co is not None:
+                fopr += np.maximum(pd.to_numeric(df[co], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0)
+            if cw is not None:
+                fwpr += np.maximum(pd.to_numeric(df[cw], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0)
+        for iw in injectors:
+            ci = _find_summary_col(df, "WWIR", iw)
+            if ci is not None:
+                fwir += np.maximum(pd.to_numeric(df[ci], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0)
+
+        pre_m = (d > 0.0) & (d <= float(t_cut_days))
+        post_m = d > float(t_cut_days)
+        if not np.any(post_m):
+            raise ValueError(f"Summary contains zero post-T_cut rows for t_cut_days={t_cut_days}.")
+
+        pre_oil_k = float(np.sum(fopr[pre_m] * dt_arr[pre_m])) / 1000.0
+        post_oil_k = float(np.sum(fopr[post_m] * dt_arr[post_m])) / 1000.0
+        post_wat_k = float(np.sum(fwpr[post_m] * dt_arr[post_m])) / 1000.0
+        post_inj_k = float(np.sum(fwir[post_m] * dt_arr[post_m])) / 1000.0
+        last_o = float(fopr[post_m][-1])
+        last_w = float(fwpr[post_m][-1])
+        final_wc_pct = 100.0 * last_w / max(last_o + last_w, 1e-9)
+        cum_wor = post_wat_k / max(post_oil_k, 1e-9)
+        npv_k = post_oil_k - float(water_cost_ratio) * post_wat_k
+        return {
+            "pre_oil_ksm3": pre_oil_k,
+            "cum_oil_ksm3": post_oil_k,
+            "cum_wat_ksm3": post_wat_k,
+            "cum_inj_ksm3": post_inj_k,
+            "final_field_wc_pct": final_wc_pct,
+            "cum_wor": cum_wor,
+            "npv_proxy_ksm3": npv_k,
+        }
+
+    base_t = _compute_totals(policy_summaries[baseline_key])
+    rows: List[Dict[str, Any]] = []
+    for name, df in policy_summaries.items():
+        cur = _compute_totals(df)
+        drift = abs(cur["pre_oil_ksm3"] - base_t["pre_oil_ksm3"])
+        if drift > 1e-3:
+            raise AssertionError(
+                f"Pre-T_cut cumulative oil conservation violated for policy {name!r}: "
+                f"drift={drift:.6f} kSm3 > 1e-3 kSm3."
+            )
+        row: Dict[str, Any] = {
+            "policy": name,
+            "pre_tcut_oil_ksm3": cur["pre_oil_ksm3"],
+            "pre_tcut_drift_ksm3": drift,
+            "cum_oil_ksm3": cur["cum_oil_ksm3"],
+            "cum_wat_ksm3": cur["cum_wat_ksm3"],
+            "cum_inj_ksm3": cur["cum_inj_ksm3"],
+            "delta_oil_ksm3": cur["cum_oil_ksm3"] - base_t["cum_oil_ksm3"],
+            "delta_oil_pct": 100.0 * (cur["cum_oil_ksm3"] - base_t["cum_oil_ksm3"]) / max(base_t["cum_oil_ksm3"], 1e-9),
+            "delta_wat_ksm3": cur["cum_wat_ksm3"] - base_t["cum_wat_ksm3"],
+            "delta_wat_pct": 100.0 * (cur["cum_wat_ksm3"] - base_t["cum_wat_ksm3"]) / max(base_t["cum_wat_ksm3"], 1e-9),
+            "final_field_wc_pct": cur["final_field_wc_pct"],
+            "cum_wor": cur["cum_wor"],
+            "npv_proxy_ksm3": cur["npv_proxy_ksm3"],
+            "delta_npv_ksm3": cur["npv_proxy_ksm3"] - base_t["npv_proxy_ksm3"],
+        }
+        if surrogate_preds and name in surrogate_preds:
+            sp = surrogate_preds[name]
+            row["surrogate_oil_mean_ksm3"] = float(sp.get("optimized_oil_mean_ksm3", np.nan))
+            row["surrogate_delta_oil_ksm3"] = float(sp.get("delta_oil_mean_ksm3", np.nan))
+            row["surrogate_p90_oil_ksm3"] = float(sp.get("optimized_oil_p90_ksm3", np.nan))
+        if runtime_secs and name in runtime_secs:
+            row["runtime_sec"] = float(runtime_secs[name])
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------------------
