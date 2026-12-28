@@ -945,6 +945,12 @@ def _run_daily_forecast(
     crmp_params_df = pd.DataFrame()
     koval_params_df = pd.DataFrame()
 
+    prod_pre = dataset.prod_df.loc[pd.to_datetime(dataset.prod_df["DATEPRD"]) < cutoff_ts]
+    has_pre_surface_sensors = bool(
+        len(prod_pre) > 0
+        and all(prod_pre[c].notna().any() for c in ("AVG_WHP_P", "AVG_WHT_P", "AVG_CHOKE_SIZE_P"))
+    )
+
     if has_pre_inj:
         feature_set = "v3_crm_physics"
         crmp_model = CRMPModel().fit(dataset.prod_df, dataset.inj_df, fit_cutoff=cutoff_ts)
@@ -953,7 +959,7 @@ def _run_daily_forecast(
         )
         crmp_params_df = crmp_model.to_parameters_df()
         koval_params_df = koval_model.to_parameters_df()
-    elif dataset.has_surface_sensors:
+    elif has_pre_surface_sensors:
         feature_set = "v2_physics"
     else:
         feature_set = "v1_baseline"
@@ -972,7 +978,7 @@ def _run_daily_forecast(
         crmp_model=crmp_model,
         koval_model=koval_model,
         physics_fit_cutoff=cutoff_date if has_pre_inj else None,
-        require_surface_sensors=dataset.has_surface_sensors,
+        require_surface_sensors=has_pre_surface_sensors,
     )
 
     td = pd.to_datetime(ds.meta["target_date"])
@@ -1172,6 +1178,17 @@ def _run_daily_forecast(
 # ---------------------------------------------------------------------------
 
 
+def _align_series_causal(src: pd.Series, target_dates: pd.DatetimeIndex) -> np.ndarray:
+    """Align a time-indexed series onto ``target_dates`` using backward-only ffill (zero bfill)."""
+    if src.empty or len(target_dates) == 0:
+        return np.zeros(len(target_dates), dtype=np.float64)
+    s = src.copy()
+    s.index = _as_dt64_ns(s.index)
+    s = s.sort_index()
+    u_idx = s.index.union(target_dates).sort_values()
+    return s.reindex(u_idx).ffill().fillna(0.0).reindex(target_dates).to_numpy(dtype=np.float64)
+
+
 def _build_multiday_features(
     obs_panel_df: pd.DataFrame,
     inj_panel_df: pd.DataFrame,
@@ -1201,11 +1218,15 @@ def _build_multiday_features(
         if n <= horizon_steps:
             continue
         days = gw["days"].to_numpy(dtype=np.float64)
-        dates = _as_dt64_ns(gw["date"]).to_numpy()
+        d_idx = pd.DatetimeIndex(_as_dt64_ns(gw["date"]).to_numpy())
+        dates = d_idx.to_numpy()
         oil = np.maximum(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
         wc = np.clip(gw["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
         liq = np.maximum(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
         dt_arr = gw["dt_days"].to_numpy(dtype=np.float64)
+        inj_cur_arr = _align_series_causal(inj_total, d_idx)
+        inj_r3_arr = _align_series_causal(inj_roll3, d_idx)
+        inj_r6_arr = _align_series_causal(inj_roll6, d_idx)
 
         for i in range(n - horizon_steps):
             d_orig_ts = pd.Timestamp(dates[i])
@@ -1234,9 +1255,9 @@ def _build_multiday_features(
                     "f_wc_r6": float(np.mean(wc[s1 : i + 1])),
                     "f_wc_trend": float(wc[i] - wc[s0]),
                     "f_liq_r3": float(np.mean(liq[s0 : i + 1])),
-                    "f_inj_cur": float(inj_total.get(d_orig_ts, 0.0)),
-                    "f_inj_r3": float(inj_roll3.get(d_orig_ts, 0.0)),
-                    "f_inj_r6": float(inj_roll6.get(d_orig_ts, 0.0)),
+                    "f_inj_cur": float(inj_cur_arr[i]),
+                    "f_inj_r3": float(inj_r3_arr[i]),
+                    "f_inj_r6": float(inj_r6_arr[i]),
                     "f_log_age": float(np.log1p(max(days[i], 0.0) / 365.0)),
                     "oil_actual": float(oil[i + horizon_steps]),
                     "wc_actual": float(wc[i + horizon_steps]),
@@ -1276,12 +1297,13 @@ def _build_multiday_sequences(
     per_well_idx: Dict[str, Dict[pd.Timestamp, int]] = {}
     for w in wells:
         gw = obs_panel_df.loc[obs_panel_df["well"] == w].sort_values("date").reset_index(drop=True)
-        d_ts = [pd.Timestamp(x) for x in _as_dt64_ns(gw["date"]).to_numpy()]
+        d_idx = pd.DatetimeIndex(_as_dt64_ns(gw["date"]).to_numpy())
+        d_ts = [pd.Timestamp(x) for x in d_idx.to_numpy()]
         d_days = gw["days"].to_numpy(dtype=np.float64)
         oil = np.maximum(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
         wc = np.clip(gw["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
         liq = np.maximum(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
-        inj = np.array([float(inj_total.get(dt_k, 0.0)) for dt_k in d_ts], dtype=np.float64)
+        inj = _align_series_causal(inj_total, d_idx)
         log_age = np.log1p(np.maximum(d_days, 0.0) / 365.0)
         per_well_mat[w] = np.column_stack([oil, wc, liq, inj, log_age])
         per_well_idx[w] = {dt_k: i for i, dt_k in enumerate(d_ts)}
@@ -1867,7 +1889,15 @@ def _run_multiday_forecast(
         seed=cfg.mc_seed,
     )
 
-    feature_set = "multiday_causal_inj" if dataset.has_injectors else "multiday_causal_rates"
+    has_pre_inj_md = False
+    if not dataset.inj_panel_df.empty:
+        inj_pre_md = dataset.inj_panel_df.loc[
+            pd.to_datetime(dataset.inj_panel_df["date"]) < cutoff_ts,
+            "winj_rate_sm3d",
+        ]
+        if len(inj_pre_md) > 0 and float(inj_pre_md.to_numpy(dtype=np.float64).sum()) > 0.0:
+            has_pre_inj_md = True
+    feature_set = "multiday_causal_inj" if has_pre_inj_md else "multiday_causal_rates"
     extra_meta = {
         "n_train": int(tr_mask.sum()),
         "n_val": int(va_mask.sum()),

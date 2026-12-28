@@ -545,3 +545,55 @@ def test_cli_legacy_parse_args_backward_compatible() -> None:
     args = parse_args(["--steps", "audit", "--smoke"])
     assert args.steps == ["audit"]
     assert args.smoke is True
+
+
+def test_post_cutoff_only_surface_sensors_do_not_trigger_v2(tmp_path: Path) -> None:
+    prod_df, _ = _make_daily_field_frames(n_days=280, with_injectors=False, with_sensors=True, seed=37)
+    cutoff_date = "2020-08-01"
+    val_start = "2020-06-15"
+    pre_mask = pd.to_datetime(prod_df["date"]) < pd.Timestamp(cutoff_date)
+    for col in ("whp", "wht", "choke"):
+        prod_df.loc[pre_mask, col] = np.nan
+
+    p_csv = tmp_path / "post_only_sensors.csv"
+    prod_df.to_csv(p_csv, index=False)
+    ds = load_field_csv(p_csv)
+    assert ds.has_surface_sensors is True
+
+    res = run_field_forecast(
+        ds,
+        config=FieldForecastConfig(
+            val_start=val_start,
+            cutoff_date=cutoff_date,
+            horizon_days=15,
+            seq_len=15,
+            min_well_samples=20,
+            model_family="gbr",
+            device="cpu",
+            smoke=True,
+        ),
+    )
+    assert res.feature_set == "v1_baseline"
+    assert not res.predictions_df.empty
+    _assert_non_crossing(res.predictions_df)
+
+
+def test_multiday_offset_injector_dates_align_causally(tmp_path: Path) -> None:
+    from volve.adapter import _build_multiday_features, _build_multiday_sequences
+
+    prod_df, inj_df = _make_multiday_field_frames(n_steps=40, step_days=10, with_injectors=True, seed=41)
+    # Shift injector timestamps 1 day before producer timestamps.
+    inj_df["date"] = (pd.to_datetime(inj_df["date"]) - pd.Timedelta(days=1)).dt.strftime("%Y-%m-%d")
+    p_csv, i_csv = tmp_path / "prod_off.csv", tmp_path / "inj_off.csv"
+    prod_df.to_csv(p_csv, index=False)
+    inj_df.to_csv(i_csv, index=False)
+
+    ds = load_field_csv(p_csv, injectors_csv=i_csv)
+    feat_df = _build_multiday_features(
+        ds.obs_panel_df, ds.inj_panel_df, horizon_steps=1, lookback_steps=6, wells=ds.producers
+    )
+    assert (feat_df["f_inj_cur"] > 0.0).all()
+    x_seq, _ = _build_multiday_sequences(
+        ds.obs_panel_df, ds.inj_panel_df, feat_df.head(5), seq_len=6, wells=ds.producers
+    )
+    assert (x_seq[:, :, 3] > 0.0).all()
