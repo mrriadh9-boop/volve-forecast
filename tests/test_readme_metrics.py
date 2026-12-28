@@ -174,6 +174,65 @@ def test_readme_norne_headline_metrics_match_csvs() -> None:
     assert not missing, f"Norne README metrics drifted from CSVs: {missing}"
 
 
+def test_readme_egg_and_foundation_metrics_match_csvs() -> None:
+    readme = _load_readme()
+    results = _load_results()
+
+    m1 = pd.read_csv(REPO_ROOT / "outputs/egg/egg_mode1_scoreboard.csv").set_index("case")
+    m2 = pd.read_csv(REPO_ROOT / "outputs/egg/egg_mode2_scoreboard.csv")
+    h90 = pd.read_csv(REPO_ROOT / "outputs/egg/egg_mode2_h90_exact_parity.csv").set_index("model")
+    mc = pd.read_csv(REPO_ROOT / "outputs/egg/egg_portfolio_mc.csv").set_index("horizon")
+    fc = pd.read_csv(REPO_ROOT / "outputs/tables/foundation_challenger.csv")
+
+    # Conserved observed cumulative oil
+    obs_m1 = m1["field_cum_oil_obs_ksm3"]
+    assert obs_m1.max() - obs_m1.min() <= 1e-3
+    obs_str = f"{obs_m1.iloc[0]:.1f} kSm³"
+    assert obs_str in readme and obs_str in results
+
+    # Mode 1 headlines
+    m1_tokens = [
+        f"{m1.loc['OPM Oracle-Geology', 'oil_wape_pct']:.1f}%",
+        f"{m1.loc['OPM Pre-T_cut Posterior (N=20)', 'oil_wape_pct']:.1f}%",
+        f"{m1.loc['OPM Prior (N=20)', 'oil_wape_pct']:.1f}%",
+        f"{m1.loc['Arps DCA', 'oil_wape_pct']:.1f}%",
+        f"{m1.loc['CRMP + Koval', 'oil_wape_pct']:.1f}%",
+    ]
+    for doc_name, doc in (("README.md", readme), ("docs/RESULTS.md", results)):
+        missing = [t for t in m1_tokens if t not in doc]
+        assert not missing, f"{doc_name} missing Egg Mode 1 tokens: {missing}"
+
+    # Mode 2 + Exact H=90d parity + Portfolio MC
+    m2_30 = m2[m2["horizon_days"] == 30].set_index("model")
+    m2_90 = m2[m2["horizon_days"] == 90].set_index("model")
+    m2_tokens = [
+        f"{m2_30.loc['Q-HistGBR', 'oil_wape_pct']:.1f}%",
+        f"{m2_90.loc['Q-HistGBR', 'oil_wape_pct']:.1f}%",
+        f"{m2_30.loc['Ensemble (50/25/25) CQR+ACI', 'oil_wape_pct']:.1f}%",
+        f"{m2_90.loc['Ensemble (50/25/25) CQR+ACI', 'oil_wape_pct']:.1f}%",
+        f"{h90.loc['OPM Rolling 90d Posterior (exact H=90d)', 'oil_wape_pct']:.1f}%",
+        f"{mc.loc['H=30d', 'mc_cum_oil_p90_ksm3']:.1f}–{mc.loc['H=30d', 'mc_cum_oil_p10_ksm3']:.1f}",
+        f"{mc.loc['H=90d', 'mc_cum_oil_p90_ksm3']:.1f}–{mc.loc['H=90d', 'mc_cum_oil_p10_ksm3']:.1f}",
+    ]
+    for doc_name, doc in (("README.md", readme), ("docs/RESULTS.md", results)):
+        missing = [t for t in m2_tokens if t not in doc]
+        assert not missing, f"{doc_name} missing Egg Mode 2/MC tokens: {missing}"
+
+    # Foundation challenger headline tokens (tiny / base / large on Egg & Volve)
+    fc_idx = fc.set_index(["benchmark", "model_tag", "horizon_days"])
+    fc_tokens = [
+        f"{fc_idx.loc[('egg_mode2', 'chronos-3-tiny', 30), 'oil_wape_pct']:.1f}%",
+        f"{fc_idx.loc[('egg_mode2', 'chronos-3-base', 30), 'oil_wape_pct']:.1f}%",
+        f"{fc_idx.loc[('egg_mode2', 'chronos-3-large', 30), 'oil_wape_pct']:.1f}%",
+        f"{fc_idx.loc[('volve_blind', 'chronos-3-tiny', 30), 'oil_wape_pct']:.1f}%",
+        f"{fc_idx.loc[('volve_blind', 'chronos-3-base', 90), 'oil_wape_pct']:.1f}%",
+        f"{fc_idx.loc[('volve_blind', 'chronos-3-large', 30), 'oil_wape_pct']:.1f}%",
+    ]
+    for doc_name, doc in (("README.md", readme), ("docs/RESULTS.md", results)):
+        missing = [t for t in fc_tokens if t not in doc]
+        assert not missing, f"{doc_name} missing Foundation challenger tokens: {missing}"
+
+
 def test_readme_local_links_and_images_exist() -> None:
     readme = _load_readme()
     links = re.findall(r"\]\(([^)#]+)\)", readme)
