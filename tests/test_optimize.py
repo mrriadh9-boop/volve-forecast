@@ -1,0 +1,428 @@
+"""Deterministic CI-safe tests for waterflood surrogate optimization and counterfactual decks."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Tuple
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from volve.cli import main as cli_main
+from volve.egg_benchmark import _simulate_toy_egg_summary
+from volve.opm_egg import (
+    EGG_INJECTORS,
+    EGG_PRODUCERS,
+    EGG_START_DATE,
+    build_egg_counterfactual_deck,
+    build_egg_realization_deck,
+    evaluate_egg_counterfactual_policies,
+    generate_egg_injection_schedule,
+    synthesize_observed_egg_panel,
+    verify_counterfactual_deck_causality,
+)
+from volve.optimize import (
+    OptimizationConfig,
+    WaterfloodSurrogateEnsemble,
+    optimize_waterflood_allocation,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_asymmetric_toy_twin(
+    total_days: int = 1800,
+    step_days: int = 10,
+    t_cut_days: int = 1080,
+    seed: int = 101,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Build an asymmetric 2-producer, 2-injector toy reservoir where one channel wastes water.
+
+    I1 connects primarily to P1 (high wc_speed -> already watered out by T_cut).
+    I2 connects primarily to P2 (low wc_speed -> fresh oil remaining).
+    """
+    sched = generate_egg_injection_schedule(
+        start_date=EGG_START_DATE,
+        total_days=total_days,
+        step_days=step_days,
+        change_interval_days=120,
+        seed=seed,
+        min_rate_sm3d=40.0,
+        max_rate_sm3d=120.0,
+        injectors=("I1", "I2"),
+    )
+    # Bias pre-cutoff injection slightly toward the watered-out injector I1 so frozen != optimal.
+    pre_trail = (sched["days"] > t_cut_days - 60) & (sched["days"] <= t_cut_days)
+    sched.loc[pre_trail, "I1"] = 100.0
+    sched.loc[pre_trail, "I2"] = 60.0
+
+    conn = np.array(
+        [
+            [0.90, 0.08],  # P1: strongly connected to I1 (watered out)
+            [0.08, 0.90],  # P2: strongly connected to I2 (oil-rich)
+        ],
+        dtype=np.float64,
+    )
+    # Custom summary with asymmetric wc_speed per producer.
+    days = sched["days"].to_numpy(dtype=np.float64)
+    dates = pd.to_datetime(sched["date"]).astype("datetime64[ns]").to_numpy()
+    n_steps = len(days)
+    dt_arr = np.zeros(n_steps, dtype=np.float64)
+    dt_arr[1:] = np.maximum(np.diff(days), 0.0)
+    alpha = float(np.exp(-float(step_days) / 80.0))
+    inj_mat = sched[["I1", "I2"]].to_numpy(dtype=np.float64)
+
+    data = {"days": days, "date": dates, "WWIR:I1": inj_mat[:, 0], "WWIR:I2": inj_mat[:, 1]}
+    fopr = np.zeros(n_steps, dtype=np.float64)
+    fwpr = np.zeros(n_steps, dtype=np.float64)
+    for p_idx, (prod, wc_spd, pv, k_val) in enumerate(
+        (("P1", 8.0, 50000.0, 3.0), ("P2", 0.55, 220000.0, 2.2))
+    ):
+        q_state = 80.0
+        cum_alloc = 0.0
+        q_o = np.zeros(n_steps, dtype=np.float64)
+        q_w = np.zeros(n_steps, dtype=np.float64)
+        q_l = np.zeros(n_steps, dtype=np.float64)
+        wc_arr = np.zeros(n_steps, dtype=np.float64)
+        for s in range(n_steps):
+            drive = float(np.dot(conn[p_idx], inj_mat[s]))
+            q_state = alpha * q_state + (1.0 - alpha) * drive
+            q_l[s] = max(q_state, 5.0)
+            cum_alloc += drive * dt_arr[s]
+            x = max((cum_alloc / pv) * wc_spd - (0.05 if p_idx == 0 else 0.45), 0.0)
+            if x <= 0.0:
+                wc_s = 0.02
+            else:
+                num = k_val * np.sqrt(x)
+                wc_s = float(np.clip(num / (1.0 + num), 0.02, 0.96))
+            wc_arr[s] = wc_s
+            q_w[s] = q_l[s] * wc_s
+            q_o[s] = q_l[s] * (1.0 - wc_s)
+        data[f"WOPR:{prod}"] = q_o
+        data[f"WWPR:{prod}"] = q_w
+        data[f"WLPR:{prod}"] = q_l
+        data[f"WWCT:{prod}"] = wc_arr
+        fopr += q_o
+        fwpr += q_w
+    data["FOPR"] = fopr
+    data["FWPR"] = fwpr
+    summary = pd.DataFrame(data)
+    obs_df, inj_df = synthesize_observed_egg_panel(
+        summary, seed=seed, oil_noise_rel=0.01, wc_noise_abs=0.005, producers=("P1", "P2"), injectors=("I1", "I2")
+    )
+    return obs_df, inj_df, sched, conn
+
+
+def _simulate_asymmetric_truth(
+    sched_df: pd.DataFrame,
+    conn: np.ndarray,
+    step_days: float = 10.0,
+) -> pd.DataFrame:
+    days = sched_df["days"].to_numpy(dtype=np.float64)
+    dates = pd.to_datetime(sched_df["date"]).astype("datetime64[ns]").to_numpy()
+    n_steps = len(days)
+    dt_arr = np.zeros(n_steps, dtype=np.float64)
+    dt_arr[1:] = np.maximum(np.diff(days), 0.0)
+    alpha = float(np.exp(-float(step_days) / 80.0))
+    inj_mat = sched_df[["I1", "I2"]].to_numpy(dtype=np.float64)
+    data = {"days": days, "date": dates, "WWIR:I1": inj_mat[:, 0], "WWIR:I2": inj_mat[:, 1]}
+    for p_idx, (prod, wc_spd, pv, k_val) in enumerate(
+        (("P1", 8.0, 50000.0, 3.0), ("P2", 0.55, 220000.0, 2.2))
+    ):
+        q_state = 80.0
+        cum_alloc = 0.0
+        q_o = np.zeros(n_steps, dtype=np.float64)
+        q_w = np.zeros(n_steps, dtype=np.float64)
+        for s in range(n_steps):
+            drive = float(np.dot(conn[p_idx], inj_mat[s]))
+            q_state = alpha * q_state + (1.0 - alpha) * drive
+            q_l = max(q_state, 5.0)
+            cum_alloc += drive * dt_arr[s]
+            x = max((cum_alloc / pv) * wc_spd - (0.05 if p_idx == 0 else 0.45), 0.0)
+            wc_s = 0.02 if x <= 0.0 else float(np.clip((k_val * np.sqrt(x)) / (1.0 + k_val * np.sqrt(x)), 0.02, 0.96))
+            q_w[s] = q_l * wc_s
+            q_o[s] = q_l * (1.0 - wc_s)
+        data[f"WOPR:{prod}"] = q_o
+        data[f"WWPR:{prod}"] = q_w
+    return pd.DataFrame(data)
+
+
+def _write_minimal_base_egg_deck(path: Path) -> Path:
+    path.write_text(
+        "\n".join(
+            [
+                "RUNSPEC",
+                "DIMENS",
+                "  60 60 7 /",
+                "GRID",
+                "INCLUDE",
+                "  'mDARCY.INC' /",
+                "SUMMARY",
+                "SCHEDULE",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Surrogate Fitting, Mass Balance & T_cut Anchor Continuity
+# ---------------------------------------------------------------------------
+
+
+def test_surrogate_mass_balance_and_tcut_anchor() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    cfg = OptimizationConfig(horizon_days=720, step_days=10.0, n_bootstrap=6, seed=42)
+    ens = WaterfloodSurrogateEnsemble().fit(obs_df, inj_df, cutoff=1080, config=cfg)
+
+    assert ens.is_fitted
+    assert len(ens.members) == 6
+    for m in ens.members:
+        for iw in ens.injectors:
+            col_sum = sum(m.f_weights[p][iw] for p in ens.producers)
+            assert col_sum <= 1.0 + 1e-9
+            for p in ens.producers:
+                assert 0.0 <= m.f_weights[p][iw] <= 1.0
+        for p in ens.producers:
+            assert 5.0 <= m.tau_days[p] <= 500.0
+            assert 1.05 <= m.K_val[p] <= 40.0
+            assert m.V_p[p] > 0.0
+
+    # Zero-step simulation anchor continuity: starting liquid rate matches trailing 30d mean.
+    frozen = np.array([[ens.frozen_inj_rates[iw] for iw in ens.injectors]])
+    sim0 = ens.simulate_schedule(frozen, np.array([1e-6]))
+    m0 = ens.members[0]
+    for pj, p in enumerate(ens.producers):
+        q_step = float(sim0["oil_traj"][0, 0, pj] + sim0["wat_traj"][0, 0, pj])
+        assert q_step == pytest.approx(m0.q_liq_0[p], rel=1e-4, abs=1e-2)
+
+
+# ---------------------------------------------------------------------------
+# Strict Pre-Cutoff Future-Perturbation Zero-Leakage Test
+# ---------------------------------------------------------------------------
+
+
+def test_optimize_future_perturbation_zero_leakage() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    t_cut = 1080
+
+    obs_pert = obs_df.copy()
+    m_o = obs_pert["days"] > t_cut
+    obs_pert.loc[m_o, "oil_rate_sm3d"] *= 10.0
+    obs_pert.loc[m_o, "wat_rate_sm3d"] *= 10.0
+    obs_pert.loc[m_o, "liq_rate_sm3d"] *= 10.0
+    inj_pert = inj_df.copy()
+    inj_pert.loc[inj_pert["days"] > t_cut, "winj_rate_sm3d"] *= 10.0
+
+    cfg = OptimizationConfig(horizon_days=720, step_days=10.0, n_bootstrap=5, seed=77, risk_aversion=0.5)
+    res_clean = optimize_waterflood_allocation(obs_df, inj_df, cutoff=t_cut, config=cfg)
+    res_pert = optimize_waterflood_allocation(obs_pert, inj_pert, cutoff=t_cut, config=cfg)
+
+    pd.testing.assert_frame_equal(res_clean.connectivity_df, res_pert.connectivity_df, rtol=1e-10, atol=1e-10)
+    pd.testing.assert_frame_equal(res_clean.optimal_schedule_df, res_pert.optimal_schedule_df, rtol=1e-10, atol=1e-10)
+    for k in ("optimized_oil_mean_ksm3", "optimized_oil_p90_ksm3", "baseline_oil_mean_ksm3"):
+        assert res_clean.surrogate_summary[k] == pytest.approx(res_pert.surrogate_summary[k], rel=1e-10, abs=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# Hard Constraints: Bounds, Capacity & Staged Ramp Cap
+# ---------------------------------------------------------------------------
+
+
+def test_optimize_hard_constraints_staged_ramp_and_capacity() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    cfg = OptimizationConfig(
+        horizon_days=720,
+        step_days=10.0,
+        n_control_blocks=4,
+        inj_min_sm3d=40.0,
+        inj_max_sm3d=120.0,
+        total_inj_cap_sm3d=160.0,
+        max_ramp_sm3d=15.0,
+        risk_aversion=0.5,
+        n_bootstrap=6,
+        seed=2026,
+    )
+    res = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg)
+    sched = res.optimal_schedule_df
+    assert len(sched) == 4
+    rates = sched[list(res.injectors)].to_numpy(dtype=np.float64)
+    assert np.all(rates >= 40.0 - 1e-6)
+    assert np.all(rates <= 120.0 + 1e-6)
+    assert np.all(np.sum(rates, axis=1) <= 160.0 + 1e-6)
+    for k in range(1, 4):
+        assert np.all(np.abs(rates[k] - rates[k - 1]) <= 15.0 + 1e-6)
+    assert res.surrogate_summary["optimized_risk_obj_ksm3"] >= res.surrogate_summary["baseline_risk_obj_ksm3"] - 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Independent Synthetic Twin Verification
+# ---------------------------------------------------------------------------
+
+
+def test_optimizer_beats_frozen_and_equal_on_asymmetric_twin() -> None:
+    obs_df, inj_df, sched_base, conn = _make_asymmetric_toy_twin()
+    t_cut = 1080
+    cfg = OptimizationConfig(
+        horizon_days=720,
+        step_days=10.0,
+        n_control_blocks=1,
+        inj_min_sm3d=40.0,
+        inj_max_sm3d=120.0,
+        total_inj_cap_sm3d=160.0,
+        risk_aversion=0.5,
+        n_bootstrap=8,
+        seed=2026,
+    )
+    opt_res = optimize_waterflood_allocation(obs_df, inj_df, cutoff=t_cut, config=cfg)
+
+    def _build_sched(rates_i1_i2: Tuple[float, float]) -> pd.DataFrame:
+        s = sched_base[["days", "date", "I1", "I2"]].copy()
+        s.loc[s["days"] > t_cut, "I1"] = rates_i1_i2[0]
+        s.loc[s["days"] > t_cut, "I2"] = rates_i1_i2[1]
+        return s
+
+    frozen_rates = (opt_res.frozen_rates_sm3d["I1"], opt_res.frozen_rates_sm3d["I2"])
+    equal_rates = (80.0, 80.0)
+    opt_rates = (
+        float(opt_res.optimal_schedule_df["I1"].iloc[0]),
+        float(opt_res.optimal_schedule_df["I2"].iloc[0]),
+    )
+    summaries = {
+        "Frozen Pre-T_cut": _simulate_asymmetric_truth(_build_sched(frozen_rates), conn),
+        "Equal Allocation": _simulate_asymmetric_truth(_build_sched(equal_rates), conn),
+        "Optimized": _simulate_asymmetric_truth(_build_sched(opt_rates), conn),
+    }
+    eval_df = evaluate_egg_counterfactual_policies(
+        summaries,
+        baseline_key="Frozen Pre-T_cut",
+        t_cut_days=t_cut,
+        water_cost_ratio=0.05,
+        producers=("P1", "P2"),
+        injectors=("I1", "I2"),
+    )
+    oil_map = dict(zip(eval_df["policy"], eval_df["cum_oil_ksm3"]))
+    assert opt_rates[1] > opt_rates[0]  # Shifts water to oil-rich I2
+    assert oil_map["Optimized"] > oil_map["Frozen Pre-T_cut"]
+    assert oil_map["Optimized"] > oil_map["Equal Allocation"]
+    assert (eval_df["pre_tcut_drift_ksm3"] <= 1e-10).all()
+
+
+# ---------------------------------------------------------------------------
+# Counterfactual Deck Builder, Causality Verifier & Conservation Tests
+# ---------------------------------------------------------------------------
+
+
+def test_counterfactual_deck_builder_and_verifier(tmp_path: Path) -> None:
+    base_deck = _write_minimal_base_egg_deck(tmp_path / "base.DATA")
+    perm_inc = tmp_path / "mDARCY.INC"
+    perm_inc.write_text("PERMX\n  100 /\n", encoding="utf-8")
+    sched = generate_egg_injection_schedule(total_days=240, step_days=10, change_interval_days=60, seed=5)
+    t_cut = 120
+    ref_deck = tmp_path / "ref_frozen.DATA"
+    build_egg_realization_deck(base_deck, perm_inc, ref_deck, sched, t_cut_days=t_cut, frozen_post_tcut=True)
+
+    post_df = sched.loc[sched["days"] > t_cut, ["days", "date", *EGG_INJECTORS]].copy()
+    for iw in EGG_INJECTORS:
+        post_df[iw] = 80.0
+    cf_deck = tmp_path / "cf_ok.DATA"
+    build_egg_counterfactual_deck(base_deck, perm_inc, cf_deck, sched, post_df, t_cut_days=t_cut)
+
+    rep = verify_counterfactual_deck_causality(cf_deck, ref_deck, total_inj_cap_sm3d=640.0)
+    assert rep["ok"] is True
+    assert rep["n_post_wconinje_blocks"] >= 1
+
+    # Post-T_cut WCONHIST fails
+    bad_hist = tmp_path / "cf_wconhist.DATA"
+    bad_hist.write_text(cf_deck.read_text(encoding="utf-8").replace("END", "WCONHIST\n/\nEND"), encoding="utf-8")
+    with pytest.raises(AssertionError, match="WCONHIST"):
+        verify_counterfactual_deck_causality(bad_hist, ref_deck, total_inj_cap_sm3d=640.0)
+
+    # Over-capacity rate fails
+    with pytest.raises(AssertionError, match="exceeds capacity"):
+        verify_counterfactual_deck_causality(cf_deck, ref_deck, total_inj_cap_sm3d=600.0)
+
+    # Out-of-bounds rate fails
+    with pytest.raises(AssertionError, match="outside bounds"):
+        verify_counterfactual_deck_causality(cf_deck, ref_deck, total_inj_cap_sm3d=800.0, inj_min_sm3d=90.0)
+
+    # Altered pre-T_cut line fails
+    tampered = tmp_path / "cf_tampered.DATA"
+    txt = cf_deck.read_text(encoding="utf-8").replace("'INJECT1' 'WATER' 'OPEN' 'RATE'", "'INJECT1' 'WATER' 'OPEN' 'RATE' ", 1)
+    # Specifically alter first WCONINJE numeric rate
+    parts = cf_deck.read_text(encoding="utf-8").splitlines()
+    for idx, ln in enumerate(parts):
+        if "'INJECT1' 'WATER' 'OPEN' 'RATE'" in ln:
+            parts[idx] = "  'INJECT1' 'WATER' 'OPEN' 'RATE' 999.999 1* 500.0 /"
+            break
+    tampered.write_text("\n".join(parts) + "\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="Pre-T_cut deck mismatch"):
+        verify_counterfactual_deck_causality(tampered, ref_deck, total_inj_cap_sm3d=640.0)
+
+
+def test_evaluate_egg_counterfactual_policies_catches_pre_tcut_drift() -> None:
+    sched = generate_egg_injection_schedule(total_days=200, step_days=10, change_interval_days=50, seed=3)
+    conn = np.full((len(EGG_PRODUCERS), len(EGG_INJECTORS)), 0.12)
+    s_base = _simulate_toy_egg_summary(sched, perm_scale=1.0, conn_matrix=conn, tau_days=100.0, wc_speed=1.0, koval_k=2.5)
+    s_drift = s_base.copy()
+    s_drift.loc[s_drift["days"] <= 100, "WOPR:PROD1"] *= 1.05
+    with pytest.raises(AssertionError, match="conservation violated"):
+        evaluate_egg_counterfactual_policies(
+            {"base": s_base, "drift": s_drift}, baseline_key="base", t_cut_days=100
+        )
+
+
+# ---------------------------------------------------------------------------
+# CLI Subcommand Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_optimize_subcommand_end_to_end_and_help(tmp_path: Path) -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    p_csv = tmp_path / "opt_prod.csv"
+    i_csv = tmp_path / "opt_inj.csv"
+    obs_df[["date", "well", "oil_rate_sm3d", "wat_rate_sm3d"]].rename(
+        columns={"oil_rate_sm3d": "oil_rate", "wat_rate_sm3d": "water_rate"}
+    ).to_csv(p_csv, index=False)
+    inj_df[["date", "well", "winj_rate_sm3d"]].rename(
+        columns={"winj_rate_sm3d": "water_inj_rate"}
+    ).to_csv(i_csv, index=False)
+    out_dir = tmp_path / "opt_out"
+
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["optimize", "--help"])
+    assert exc.value.code == 0
+
+    cli_main(
+        [
+            "optimize",
+            "--csv", str(p_csv),
+            "--injectors-csv", str(i_csv),
+            "--horizon", "360",
+            "--blocks", "2",
+            "--n-bootstrap", "4",
+            "--output-dir", str(out_dir),
+        ]
+    )
+    for fname in ("optimal_schedule.csv", "connectivity_bootstrap.csv", "member_outcomes.csv", "optimization_summary.json"):
+        assert (out_dir / fname).exists(), f"Missing {fname}"
+    summary = json.loads((out_dir / "optimization_summary.json").read_text(encoding="utf-8"))
+    assert summary["n_control_blocks"] == 2
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "volve.cli", "optimize", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "--total-inj-cap" in proc.stdout
