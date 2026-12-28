@@ -17,10 +17,11 @@ build/
 dist/
 *.egg
 
-# Raw data (download separately from Equinor Volve Data Village)
+# Raw data (download separately from Equinor Volve Data Village / 4TU.ResearchData)
 data/raw/*.xlsx
 data/raw/*.xls
 data/raw/*.csv
+data/raw/egg/
 
 # Trained model binaries & runtime manifests
 models/*.pt

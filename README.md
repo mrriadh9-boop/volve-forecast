@@ -3,7 +3,7 @@
 [![CI](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml/badge.svg)](https://github.com/mrriadh9-boop/volve-forecast/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`volve-forecast` forecasts daily oil rate and water cut (water fraction) 7, 30, and 90 days ahead for individual offshore wells, with 80% uncertainty ranges to support production planning, water-handling capacity, and well-intervention decisions. On the Volve test split starting June 2015, it beats a **7-day trailing active-median baseline** (`anchor_oil`, not a single-day carry-forward) on **both oil rate and water cut across all three horizons** (**18.3% vs. 20.6%** 30-day oil WAPE, **+2.21 pts** improvement, 95% paired block-bootstrap CI **+0.98 to +3.54 pts**; **7.3 vs. 7.9 pts** 90-day water cut after promoting a bounded `±0.15` Koval-residual head strictly on pre-cutoff CV), reaches **76.6% / 79.0%** calibrated coverage on 80% intervals, and adds coupled calendar-day Monte Carlo intervals (**689.0–919.7 kSm³** vs. **727.4 kSm³** actual) plus a 5-origin expanding backtest (**4/5** oil wins, **5/5** water-cut wins). Unpredictable well shut-ins still dominate calendar-day volume errors, and 90-day paired 95% bootstrap CIs straddle zero (`-0.02` to `+3.36` pts oil; `-0.16` to `+1.26` pts water cut). The same workflow is also benchmarked against the 3D OPM Flow simulator on Norne.
+`volve-forecast` forecasts daily oil rate and water cut (water fraction) 7, 30, and 90 days ahead for individual offshore wells, with 80% uncertainty ranges to support production planning, water-handling capacity, and well-intervention decisions. On the Volve test split starting June 2015, it beats a **7-day trailing active-median baseline** (`anchor_oil`, not a single-day carry-forward) on **both oil rate and water cut across all three horizons** (**18.3% vs. 20.6%** 30-day oil WAPE, **+2.21 pts** improvement, 95% paired block-bootstrap CI **+0.98 to +3.54 pts**; **7.3 vs. 7.9 pts** 90-day water cut after promoting a bounded `±0.15` Koval-residual head strictly on pre-cutoff CV), reaches **76.6% / 79.0%** calibrated coverage on 80% intervals, and adds coupled calendar-day Monte Carlo intervals (**689.0–919.7 kSm³** vs. **727.4 kSm³** actual) plus a 5-origin expanding backtest (**4/5** oil wins, **5/5** water-cut wins). Unpredictable well shut-ins still dominate calendar-day volume errors, and 90-day paired 95% bootstrap CIs straddle zero (`-0.02` to `+3.36` pts oil; `-0.16` to `+1.26` pts water cut). The same workflow is benchmarked against the 3D OPM Flow simulator on Norne, and in `v0.9.0` we retire Norne's history-match caveat via an **uncontaminated Egg Model 3D OPM Flow twin experiment** (`Realization 0` hidden truth, `Realizations 1..20` prior ensemble, `3,600` days, `T_cut = 2160`) plus a **5-model zero-shot `chronos-3` (`25M–1.5B`) scaling study** (`[foundation]` optional extra, strictly `future_df=None`).
 
 ## Results
 
@@ -65,6 +65,44 @@ With 94 pre-cutoff training months, rolling DCA leads 1-month oil error (25.8%),
 
 ![Norne open-loop OPM Flow vs CRMP + Koval comparison](outputs/norne/open_loop_opm_vs_crmp.png)
 
+### Egg Model twin experiment (`v0.9.0`)
+
+To remove the Norne history-match caveat, `v0.9.0` adds an uncontaminated 3D OPM Flow twin experiment on the TU Delft Egg Model (`Realization 0` hidden truth, `Realizations 1..20` prior ensemble, `360` completed report steps `10..3600` on a `10`-day cadence, `T_cut = 2160` days, `1,440`-day blind window `2170..3600`, conserved observed oil **33.1 kSm³**).
+
+#### Mode 1 open-loop (`T_cut = 2160`, frozen injection)
+
+| Model | Oil WAPE (%) | WC MAE (pts) | Field cum. oil err | Cov 80% (Oil / WC) |
+| :--- | :---: | :---: | :---: | :---: |
+| OPM Oracle-Geology | 7.1% | 0.83 | +1.4% | — |
+| OPM Pre-T_cut Posterior (N=20, ESS=1.85) | 35.3% | 1.28 | -11.0% | 8.3% / 10.4% |
+| OPM Prior (N=20) | 55.3% | 1.10 | -10.2% | 75.0% / 52.6% |
+| Arps DCA | 38.4% | 2.28 | -35.1% | — |
+| Last-30d Median | 46.2% | 2.31 | +47.9% | — |
+| CRMP + Koval | 83.3% | 2.79 | -67.5% | — |
+
+Pre-`T_cut` importance weighting lowers prior oil error from **55.3% to 35.3%** (ceiling **7.1%** with oracle geology), though weight degeneracy (`ESS = 1.85`, concentrated on `r05` and `r02`) collapses raw ensemble intervals.
+
+![Egg Model Mode 1 open-loop diagnostics](outputs/egg/egg_open_loop_diagnostics.png)
+
+#### Mode 2 rolling & exact `H=90d` parity
+
+- **Rolling full blind window (`33.1 kSm³`):** `Q-HistGBR` leads ML accuracy (**4.2%** at `H=30d`, **6.6%** at `H=90d`), while `Ensemble (50/25/25) CQR+ACI` scores **6.6%** / **13.4%** with calibrated 80% coverage (**87.5% / 79.7%** at `H=30d`, **86.5% / 80.6%** at `H=90d`). Correlated AR(1) Portfolio MC produces **32.0–33.5 kSm³** (`H=30d`, **84.3%** width reduction) and **26.9–34.2 kSm³** (`H=90d`, **67.7%** width reduction), both enclosing **33.1 kSm³** ([egg_portfolio_mc.csv](outputs/egg/egg_portfolio_mc.csv)).
+- **Exact `H=90d` matched parity (`n = 64` rows, `3.608 kSm³`):** Comparing pure `lead_days == 90` endpoints on identical `(well, days)` targets gives `Q-HistGBR` **6.5%**, `Last-30d Median` **7.2%**, `Rolling DCA` **9.1%**, `Ensemble (50/25/25) CQR+ACI` **13.6%**, and `OPM Rolling 90d Posterior (exact H=90d)` **38.5%** ([egg_mode2_h90_exact_parity.csv](outputs/egg/egg_mode2_h90_exact_parity.csv)).
+
+#### Zero-shot Chronos-3 (`25M–1.5B`) scaling challenger
+
+All five `chronos-3` checkpoints ran strictly zero-shot with `future_df=None`, regular frequency checks (`freq="10D"` on Egg, `freq="D"` on Volve), and `keep_final_step_only=True` ([foundation_challenger.csv](outputs/tables/foundation_challenger.csv)). Volve evaluates `n = 1,767` active blind well-days (vs. `1,724` lag-anchored rows in `test_scoreboard.csv`). Note that Volve is a pre-2025 public dataset and may appear in foundation-model pretraining corpora, whereas the synthetic Egg twin is strictly unseen.
+
+| Model | Params | Egg 30d Oil / WC | Egg 90d Oil / WC | Volve 30d Oil / WC | Volve 90d Oil / WC |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `chronos-3-tiny` | 25M | 4.2% / 0.92 | 6.4% / 0.97 | 22.3% / 4.10 | 30.9% / 7.49 |
+| `chronos-3-mini` | 46M | 3.9% / 0.87 | 6.5% / 0.90 | 21.6% / 4.41 | 29.6% / 7.99 |
+| `chronos-3-small` | 156M | 3.7% / 0.87 | 6.7% / 0.90 | 21.0% / 4.21 | 28.6% / 7.80 |
+| `chronos-3-base` | 473M | 4.7% / 0.86 | 8.4% / 0.87 | 20.3% / 4.03 | 27.1% / 7.62 |
+| `chronos-3-large` | 1500M | 3.6% / 0.86 | 6.6% / 0.87 | 19.7% / 4.12 | 27.1% / 7.75 |
+
+![Chronos-3 zero-shot scaling on Egg Model and Volve](outputs/egg/foundation_scaling.png)
+
 See [docs/RESULTS.md](docs/RESULTS.md) for per-well tables, cross-validation logs, equations, and full diagnostics.
 
 ## Quick start
@@ -85,7 +123,7 @@ VOLVE_SKIP_REAL_DATA=1 python -m pytest -v
 
 The skipped-real-data test command and `python -m volve.norne_benchmark` run on a fresh clone, while `--skip-train` requires prior model checkpoints in `models/`.
 
-With `Volve production data.xlsx` placed in `data/raw/`, run all 139 tests and regenerate cached post-processing tables or evaluations without retraining.
+With `Volve production data.xlsx` placed in `data/raw/`, run all 167 tests and regenerate cached post-processing tables or evaluations without retraining.
 
 ```powershell
 python -m pytest -v
@@ -102,20 +140,20 @@ python -u -m volve.cli --steps physics cv train eval calibrate portfolio_mc impo
 python -m volve.norne_benchmark
 ```
 
-For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks/`: `volve_cv.ipynb`, `volve_train.ipynb`, and `norne_opm_benchmark.ipynb`.
+For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks/`: `volve_cv.ipynb`, `volve_train.ipynb`, `norne_opm_benchmark.ipynb`, `egg_opm_benchmark_v090.ipynb`, and `egg_ml_and_foundation_v090.ipynb`.
 
 ```text
 .
 ├── src/volve/      # Data, physics, models, calibration, OPM helpers, CLI
 ├── tests/          # Leakage, physics, calibration, uptime, Norne, and README tests
 ├── notebooks/      # Active Colab notebooks for CV, training, and OPM Flow
-├── outputs/        # Saved CSV scoreboards, figures, and Norne outputs
+├── outputs/        # Saved CSV scoreboards, figures, Norne, and egg/ outputs
 ├── docs/           # Detailed results reference (RESULTS.md)
 ├── data/raw/       # Place Volve production data.xlsx here (gitignored)
 ├── models/         # Cached checkpoints and scalers (gitignored)
 ├── CITATION.cff    # Citation metadata (CFF 1.2.0)
 ├── LICENSE         # MIT License for source code
-├── pyproject.toml  # Package metadata (v0.8.0)
+├── pyproject.toml  # Package metadata (v0.9.0)
 └── requirements.txt
 ```
 
@@ -124,6 +162,8 @@ For GPU training and OPM Flow runs, use the active Colab notebooks in `notebooks
 The Volve daily production dataset (2008–2016) was released by Equinor and the former Volve licence partners under the [Volve data licence](https://www.equinor.com/energy/volve-data-sharing). Download `Volve production data.xlsx` and place it in `data/raw/`. The raw Excel file is gitignored and not redistributed in this repository. Verified file details: `2,342,595` bytes, SHA-256 `514d4e38763e09be7fbad12313429909b9799b1a6ec999bf5f36e0df1b6c9cae`.
 
 The Norne benchmark uses `NORNE_ATW2013.DATA`, originally released by Equinor (Statoil) and the Norne licence partners and distributed through [OPM open datasets](https://github.com/OPM/opm-data) under the Open Database License (ODbL 1.0) and Database Contents License (DbCL 1.0). The derived monthly tables tracked in `outputs/norne/observed_monthly.csv` and `outputs/norne/injector_monthly.csv` are attributed to Equinor (Statoil), the Norne licence partners, and OPM, and remain licensed under ODbL 1.0 and DbCL 1.0 (Share-Alike).
+
+The Egg Model twin-experiment benchmark uses the TU Delft Egg Model dataset (`Egg_Model_Data_Files_v2`, Jansen et al., 2014, [doi:10.4121/uuid:916c86cd-3558-4672-829a-105c62985ab2](https://doi.org/10.4121/uuid:916c86cd-3558-4672-829a-105c62985ab2)). Raw `.DATA`/`.INC` simulation decks are gitignored and fetched at runtime on Colab; only lightweight derived CSV scoreboards and diagnostic PNGs are tracked in `outputs/egg/`.
 
 ## Method
 
@@ -139,8 +179,9 @@ The Norne benchmark uses `NORNE_ATW2013.DATA`, originally released by Equinor (S
 - **Shut-ins:** Replacing predicted uptime with actual uptime reduces cumulative calendar-day oil error on `15/9-F-15 D` by 87.7%, showing that shut-ins dominate its volume error. Well `15/9-F-1 C` was on stream for 44.4% of the test period, and its 30-day producing-day oil WAPE is 39.1%. In the coupled calendar-day Monte Carlo interval, `15/9-F-14` falls outside P90–P10 after its uptime dropped from 96.3% pre-cutoff average to 84.7%.
 - **Gauge, anomaly, and well rules:** Well `15/9-F-12` lost its downhole pressure gauge after 2010-10-11; surface sensors plus a missing-gauge flag keep all 2,798 active days, and CRMP sets `J_bhp = 0`. Verified `+8,000 Sm³` water-spike anomalies on `15/9-F-12` (`2008-05-24` and `2008-05-25`) mask `BORE_WAT_VOL`, `wat_24h`, and `water_cut` to `NaN` while retaining the rows and oil rates. Well `15/9-F-5` converted from water injector to producer in April 2016 (post-cutoff), so the workflow models it as an injector only.
 - **90-day statistical uncertainty:** At 90 days, the promoted bounded `±0.15` Koval-residual / `[0.25, 0.25, 0.50]` GBR-heavy configuration beats the 7d median baseline in point error on both oil (29.2% vs. 31.0%) and water cut (7.3 vs. 7.9 pts), though paired 95% block-bootstrap CIs straddle zero (`-0.02` to `+3.36` pts oil; `-0.16` to `+1.26` pts water cut).
-- **Norne OPM history match and small sample:** The public `NORNE_ATW2013.DATA` deck is history-matched across 1997–2006. The rolling monthly benchmark also has only 94 pre-cutoff training steps.
+- **Norne OPM history match and small sample:** The public `NORNE_ATW2013.DATA` deck is history-matched across 1997–2006. The rolling monthly benchmark also has only 94 pre-cutoff training steps. `v0.9.0` addresses the history-match caveat with an uncontaminated synthetic Egg Model twin experiment (where `CRMP + Koval` exhibits high-water-cut leverage bias and `ESS = 1.85` reflects prior ensemble degeneracy).
+- **Foundation-model pretraining exposure:** While the synthetic Egg Model twin is strictly unseen, Volve is a pre-2025 public dataset that may appear in `chronos-3` pretraining corpora; treat Volve zero-shot scores accordingly.
 
 ## License
 
-The source code in this repository is released under the MIT License ([LICENSE](LICENSE)). Source datasets and derived CSV outputs remain subject to their respective source data licences: the Equinor Volve data licence for Volve, and ODbL 1.0 / DbCL 1.0 (Share-Alike) for the Norne dataset and the derived Norne CSVs tracked in `outputs/norne/` (`observed_monthly.csv` and `injector_monthly.csv`), attributed to Equinor (Statoil), the Norne licence partners, and OPM.
+The source code in this repository is released under the MIT License ([LICENSE](LICENSE)). Source datasets and derived CSV outputs remain subject to their respective source data licences: the Equinor Volve data licence for Volve, ODbL 1.0 / DbCL 1.0 (Share-Alike) for the Norne dataset and the derived Norne CSVs tracked in `outputs/norne/` (`observed_monthly.csv` and `injector_monthly.csv`), attributed to Equinor (Statoil), the Norne licence partners, and OPM, and the TU Delft / 4TU.ResearchData attribution for the Egg Model (`Jansen et al., 2014`, `doi:10.4121/uuid:916c86cd-3558-4672-829a-105c62985ab2`). Optional zero-shot foundation-model checkpoints (`chronos-forecasting`, `amazon/chronos-3-*`) are distributed under the Apache 2.0 License.

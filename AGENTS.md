@@ -1,12 +1,13 @@
 # `volve-forecast` Project Contract
 
 ## Module Boundaries
-- `src/volve/`: Core library package (version `0.8.0`, installed editable).
+- `src/volve/`: Core library package (version `0.9.0`, installed editable).
   - `config.py`, `data.py`, `features.py`, `models.py`, `physics.py`, `uptime.py`, `calibration.py`, `plotting.py`, `cli.py`
   - `metrics.py`, `cv.py`, `backtest.py` with `evaluation.py` as backward-compatible re-export facade
   - `norne_open_loop.py`, `norne_rolling.py`, `opm_norne.py` with `norne_benchmark.py` as CLI/orchestrator and re-export facade
+  - `opm_egg.py`, `egg_benchmark.py`, `foundation.py` (Egg Model OPM Flow twin experiment and optional zero-shot Chronos-3 scaling study)
 - `tests/`: Deterministic CI-safe unit, leakage, causality, determinism, and metric-drift tests.
-- `notebooks/`: Google Colab Pro L4 GPU runners (`volve_cv.ipynb`, `volve_train.ipynb`, `norne_opm_benchmark.ipynb`).
+- `notebooks/`: Google Colab Pro L4 GPU runners (`volve_cv.ipynb`, `volve_train.ipynb`, `norne_opm_benchmark.ipynb`, `egg_opm_benchmark_v090.ipynb`, `egg_ml_and_foundation_v090.ipynb`).
 - `outputs/` and `models/`: Frozen published artifacts. Never overwrite or regenerate during code-only sprints; use `--smoke --output-dir outputs_smoke` for smoke verification and delete temporary directories afterward.
 
 ## Data Immutability

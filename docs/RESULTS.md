@@ -317,7 +317,119 @@ Oil models train strictly on active-to-active monthly transitions (`oil_actual >
 
 ---
 
-## 7. Assumptions and Known Limitations
+## 7. Egg Model Twin Experiment and Chronos-3 Scaling (`v0.9.0`)
+
+To eliminate the Norne history-match caveat, `v0.9.0` introduces an uncontaminated 3D OPM Flow twin experiment on the TU Delft Egg Model (`Egg_Model_Data_Files_v2`, Jansen et al., 2014, `doi:10.4121/uuid:916c86cd-3558-4672-829a-105c62985ab2`). Realization `0` (`mDARCY.INC`) acts as hidden truth under an excited 8-injector schedule (`360` completed report steps `10..3600` at `10`-day cadence, `T_cut = 2160` days, blind window `2170..3600`). Realizations `1..20` form the prior ensemble. Observed field cumulative oil across the blind window is **33.118 kSm³** (`33.1 kSm³`), conserved across every Mode 1 and Mode 2 scoreboard row (`span = 0.00e+00`).
+
+Source CSVs live under `outputs/egg/` and `outputs/tables/foundation_challenger.csv`.
+
+### Mode 1 — Open-Loop from `T_cut = 2160` (`outputs/egg/egg_mode1_scoreboard.csv`)
+
+| Case | Oil WAPE (%) | Vol-Wtd Oil WAPE (%) | WC MAE (pts) | Field Cum. Oil Err (%) | Cov 80% (Oil / WC) | Runtime (s) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| OPM Prior (N=20) | 55.3% | 57.6% | 1.10 | -10.2% | 75.0% / 52.6% | 1.77 s |
+| OPM Pre-T_cut Posterior (N=20) | 35.3% | 38.0% | 1.28 | -11.0% | 8.3% / 10.4% | 2.52 s |
+| OPM Oracle-Geology | 7.1% | 7.7% | 0.83 | +1.4% | 0.0% / 0.0% | 1.32 s |
+| OPM Prior + Oracle Inj | 59.6% | 60.3% | 1.11 | -8.1% | 75.0% / 51.6% | 1.79 s |
+| CRMP + Koval | 83.3% | 67.5% | 2.79 | -67.5% | — | 0.27 s |
+| Arps DCA | 38.4% | 35.1% | 2.28 | -35.1% | — | 0.02 s |
+| Last-30d Median | 46.2% | 49.3% | 2.31 | +47.9% | — | 0.02 s |
+
+- **Runtime accounting:** Mode 1 OPM table runtimes (`1.32–2.52 s`) measure ensemble aggregation and scoring over cached OPM summaries; upstream single-rank OPM Flow simulations on Colab CPU High-RAM took `149.3 s` (Oracle-Geology) and `208.1–229.2 s` per 3,600-day realization (~20 min parallelized across 4 workers for `N = 20`).
+- **Posterior ESS degeneracy (`outputs/egg/egg_posterior_weights.csv`):** Pre-`T_cut` likelihood weighting lowers macro oil WAPE from **55.3%** (prior) to **35.3%** (posterior), versus **7.1%** with oracle geology. However, weight concentrates sharply (`ESS = 1.85`): `r05` (`0.696`), `r02` (`0.234`), `r13` (`0.049`), and `r17` (`0.017`) absorb `99.6%` of total mass, collapsing ensemble spread and driving raw posterior coverage down to `8.3% / 10.4%`.
+- **High water-cut Koval leverage:** Because the mature Egg waterflood operates near high water cut, small errors in predicted `wc_frac` are amplified into large relative oil-rate errors in `CRMP + Koval` (`83.3%` Mode 1, `48.1%` / `74.9%` Mode 2), whereas observed-only decline/ML models directly anchor oil rate.
+
+![Egg Model Mode 1 open-loop diagnostics](../outputs/egg/egg_open_loop_diagnostics.png)
+
+### Mode 2 — Full Blind Rolling Scoreboard (`outputs/egg/egg_mode2_scoreboard.csv`)
+
+| Horizon | Model | Oil WAPE (%) | Vol-Wtd Oil (%) | WC MAE (pts) | Field Cum. Oil Err | Oil Cov 80% | WC Cov 80% | Oil Winkler | WC Winkler |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| H=30d | Last-30d Median | 4.0% | 4.1% | 0.97 | +2.2% | 90.5% | 100.0% | 1.38 | 0.085 |
+| H=30d | Rolling DCA | 6.5% | 6.7% | 0.86 | -1.6% | 76.7% | 100.0% | 1.80 | 0.084 |
+| H=30d | Rolling CRMP+Koval | 48.1% | 31.3% | 1.60 | -30.0% | 20.7% | 100.0% | 15.82 | 0.083 |
+| H=30d | Q-HistGBR | 4.2% | 4.0% | 1.00 | -2.1% | 58.5% | 77.4% | 1.85 | 0.046 |
+| H=30d | Q-GRU | 8.1% | 7.3% | 1.09 | +1.4% | 95.3% | 90.5% | 2.48 | 0.052 |
+| H=30d | Q-TCN | 10.7% | 9.8% | 1.04 | -4.7% | 84.5% | 73.1% | 2.51 | 0.051 |
+| H=30d | Ensemble (50/25/25) CQR+ACI | 6.6% | 6.2% | 0.97 | -1.1% | 87.5% | 79.7% | 1.82 | 0.047 |
+| H=90d | Last-30d Median | 7.8% | 8.2% | 0.99 | +5.7% | 72.6% | 100.0% | 2.02 | 0.085 |
+| H=90d | Rolling DCA | 9.5% | 9.8% | 0.87 | -2.2% | 56.8% | 100.0% | 2.65 | 0.083 |
+| H=90d | Rolling CRMP+Koval | 74.9% | 52.4% | 2.67 | -52.2% | 9.2% | 96.4% | 27.54 | 0.073 |
+| H=90d | Q-HistGBR | 6.6% | 6.9% | 1.01 | -4.1% | 30.9% | 78.3% | 3.26 | 0.046 |
+| H=90d | Q-GRU | 15.8% | 15.6% | 1.16 | -6.4% | 99.1% | 76.0% | 5.91 | 0.050 |
+| H=90d | Q-TCN | 20.7% | 19.7% | 1.37 | -12.6% | 67.0% | 72.4% | 5.55 | 0.057 |
+| H=90d | Ensemble (50/25/25) CQR+ACI | 13.4% | 13.3% | 1.07 | -7.8% | 86.5% | 80.6% | 4.32 | 0.047 |
+| H=90d | OPM Quarterly Open-Loop (10-90d avg) | 38.7% | 40.8% | 1.36 | -9.5% | 17.0% | 9.9% | 16.87 | 0.111 |
+
+### Exact `H=90d` Matched Parity (`n = 64` rows, `3.608 kSm³`, `outputs/egg/egg_mode2_h90_exact_parity.csv`)
+
+| Model | Oil WAPE (%) | Vol-Wtd Oil (%) | WC MAE (pts) | Field Cum. Oil Err | Oil Cov 80% | WC Cov 80% |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Last-30d Median | 7.2% | 7.5% | 0.88 | +5.5% | 76.6% | 100.0% |
+| Rolling DCA | 9.1% | 9.3% | 0.91 | -2.7% | 64.1% | 100.0% |
+| Rolling CRMP+Koval | 76.3% | 54.3% | 2.58 | -54.2% | 6.2% | 98.4% |
+| Q-HistGBR | 6.5% | 6.9% | 0.95 | -4.3% | 32.8% | 82.8% |
+| Q-GRU | 15.8% | 16.0% | 1.14 | -5.6% | 100.0% | 76.6% |
+| Q-TCN | 20.9% | 20.7% | 1.33 | -12.2% | 70.3% | 73.4% |
+| Ensemble (50/25/25) CQR+ACI | 13.6% | 13.9% | 1.04 | -7.3% | 85.9% | 81.2% |
+| OPM Rolling 90d Posterior (exact H=90d) | 38.5% | 40.6% | 1.18 | -9.6% | 17.2% | 9.4% |
+
+### Pre-Cutoff 3-Fold Expanding CV Summary (`outputs/egg/egg_mode2_cv.csv`)
+
+| Horizon | Model | Mean Oil WAPE (%) | Mean WC MAE (pts) |
+| :--- | :--- | :---: | :---: |
+| H=30d | Q-HistGBR | 5.0% | 1.07 |
+| H=30d | Ensemble (raw) | 5.5% | 1.09 |
+| H=30d | Last-30d Median | 5.8% | 1.12 |
+| H=30d | Q-GRU | 6.9% | 1.29 |
+| H=30d | Q-TCN | 8.1% | 1.14 |
+| H=90d | Q-HistGBR | 8.6% | 1.31 |
+| H=90d | Last-30d Median | 13.4% | 1.59 |
+| H=90d | Ensemble (raw) | 16.9% | 1.39 |
+| H=90d | Q-TCN | 20.6% | 1.76 |
+| H=90d | Q-GRU | 23.8% | 1.38 |
+
+### Correlated AR(1) Portfolio MC (`outputs/egg/egg_portfolio_mc.csv`)
+
+| Horizon | MC P90–P10 (`kSm³`) | MC P50 (`kSm³`) | Naive Sum P90–P10 (`kSm³`) | Width Reduction | Mean AR(1) `phi` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| H=30d | 32.0–33.5 | 32.7 | 28.0–37.4 | 84.3% | 0.644 |
+| H=90d | 26.9–34.2 | 30.4 | 19.3–42.1 | 67.7% | 0.893 |
+
+![Egg Model Mode 2 diagnostics](../outputs/egg/egg_mode2_diagnostics.png)
+
+### Zero-Shot Chronos-3 Scaling Study (`outputs/tables/foundation_challenger.csv`, 20 Rows)
+
+All models ran strictly with `future_df=None`, regular frequency enforcement (`10D` Egg, `D` Volve), and `keep_final_step_only=True`.
+
+| Benchmark | Model | Params | Horizon | Rows | Oil WAPE (%) | Vol-Wtd Oil (%) | WC MAE (pts) | Oil Cov 80% | WC Cov 80% | Runtime |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `egg_mode2` | `chronos-3-tiny` | 25M | 30d | 576 | 4.2% | 3.9% | 0.92 | 87.8% | 86.8% | 31.5 s |
+| `egg_mode2` | `chronos-3-mini` | 46M | 30d | 576 | 3.9% | 3.6% | 0.87 | 90.3% | 91.1% | — |
+| `egg_mode2` | `chronos-3-small` | 156M | 30d | 576 | 3.7% | 3.6% | 0.87 | 91.5% | 87.7% | 51.6 s |
+| `egg_mode2` | `chronos-3-base` | 473M | 30d | 576 | 4.7% | 4.2% | 0.86 | 79.3% | 88.4% | 82.6 s |
+| `egg_mode2` | `chronos-3-large` | 1500M | 30d | 576 | 3.6% | 3.6% | 0.86 | 88.2% | 88.9% | 113.3 s |
+| `egg_mode2` | `chronos-3-tiny` | 25M | 90d | 576 | 6.4% | 6.4% | 0.97 | 80.4% | 91.0% | 32.0 s |
+| `egg_mode2` | `chronos-3-mini` | 46M | 90d | 576 | 6.5% | 6.6% | 0.90 | 82.3% | 91.0% | — |
+| `egg_mode2` | `chronos-3-small` | 156M | 90d | 576 | 6.7% | 6.8% | 0.90 | 85.6% | 92.7% | 52.7 s |
+| `egg_mode2` | `chronos-3-base` | 473M | 90d | 576 | 8.4% | 7.7% | 0.87 | 66.8% | 92.4% | 84.9 s |
+| `egg_mode2` | `chronos-3-large` | 1500M | 90d | 576 | 6.6% | 6.7% | 0.87 | 79.2% | 92.0% | 116.5 s |
+| `volve_blind` | `chronos-3-tiny` | 25M | 30d | 1767 | 22.3% | 14.9% | 4.10 | 90.7% | 90.5% | 157.2 s |
+| `volve_blind` | `chronos-3-mini` | 46M | 30d | 1767 | 21.6% | 13.8% | 4.41 | 92.4% | 88.5% | — |
+| `volve_blind` | `chronos-3-small` | 156M | 30d | 1767 | 21.0% | 13.5% | 4.21 | 91.4% | 91.2% | 251.6 s |
+| `volve_blind` | `chronos-3-base` | 473M | 30d | 1767 | 20.3% | 13.5% | 4.03 | 89.0% | 90.5% | 409.2 s |
+| `volve_blind` | `chronos-3-large` | 1500M | 30d | 1767 | 19.7% | 13.4% | 4.12 | 89.0% | 90.1% | 811.0 s |
+| `volve_blind` | `chronos-3-tiny` | 25M | 90d | 1767 | 30.9% | 26.8% | 7.49 | 91.9% | 90.0% | 158.3 s |
+| `volve_blind` | `chronos-3-mini` | 46M | 90d | 1767 | 29.6% | 24.9% | 7.99 | 91.7% | 88.4% | — |
+| `volve_blind` | `chronos-3-small` | 156M | 90d | 1767 | 28.6% | 24.4% | 7.80 | 92.2% | 88.4% | 253.1 s |
+| `volve_blind` | `chronos-3-base` | 473M | 90d | 1767 | 27.1% | 23.7% | 7.62 | 91.0% | 89.2% | 450.8 s |
+| `volve_blind` | `chronos-3-large` | 1500M | 90d | 1767 | 27.1% | 24.6% | 7.75 | 90.5% | 88.2% | 958.9 s |
+
+![Chronos-3 zero-shot scaling on Egg Model and Volve](../outputs/egg/foundation_scaling.png)
+
+---
+
+## 8. Assumptions and Known Limitations
 
 - **Unpredictable shut-ins:** Operational choke changes and interventions dominate calendar-day oil error on intermittent Volve wells (`15/9-F-15 D`: `87.7%` shut-in error share; `15/9-F-1 C`: `44.4%` actual uptime), which is why trailing 60-day average uptime beats tree-based classifiers. In Norne Mode 1, open-loop models cannot see post-cutoff shut-ins (`B-1H` active 2/15 months, `E-2AH` 6/15, `D-4AH` 8/15).
 - **0D physics and deck observability limits:** On Volve, `15/9-F-12` lost its downhole pressure gauge after `2010-10-11` (`J_bhp = 0.0`, liquid fit `R² = -0.053`), verified `+8,000 Sm³` water spikes on `2008-05-24` / `2008-05-25` are masked to `NaN`, young wells hit Koval `K = 25.0`, and `F-1 C`, `F-11`, and `F-12` sit on `tau` bounds. On Norne, zero historical water injection rates in the schedule require extracting achieved injection from the OPM history run (`WWIT`/`WGIT`, with `C-1H` capped at 600 bara on 78/281 pre-cutoff steps); the 10-well CRMP mass balance omits roughly 10 abandoned older producers; the linear gas equivalence factor (`Bg = 0.004 rm³/Sm³`) approximates 3-phase black-oil gas dissolution; and `E-3CH` carries an atmospheric `1.01325 bara` floor in `NORNE_ATW2013.DATA`.
