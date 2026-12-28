@@ -9,14 +9,14 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
 POST_TCUT_FORECAST_MARKER = "-- === POST-TCUT FORECAST (ZERO-LEAKAGE BOUNDARY) ==="
 
-FORBIDDEN_POST_TCUT_KEYWORDS: Tuple[str, ...] = (
+FORBIDDEN_POST_TCUT_KEYWORDS: tuple[str, ...] = (
     "WCONHIST",
     "WCONINJH",
     "WELOPEN",
@@ -158,9 +158,9 @@ def read_single_record(
     start_idx: int,
     inline_rest: str = "",
     allow_unquoted_path: bool = False,
-) -> Tuple[str, int]:
+) -> tuple[str, int]:
     """Read exactly one slash-terminated Eclipse record and return ``(text, next_idx)``."""
-    buf: List[str] = []
+    buf: list[str] = []
     if inline_rest:
         raw = strip_eclipse_comment(inline_rest).strip()
         if raw:
@@ -187,7 +187,7 @@ def read_single_record(
 
 def iter_records(lines: Sequence[str], start_idx: int):
     """Yield quote-aware slash-terminated records until an empty ``/`` terminator."""
-    buf: List[str] = []
+    buf: list[str] = []
     i = start_idx
     n = len(lines)
     while i < n:
@@ -211,10 +211,10 @@ def iter_records(lines: Sequence[str], start_idx: int):
     return i
 
 
-def tokenize_record(text: str) -> List[Optional[str]]:
+def tokenize_record(text: str) -> list[str | None]:
     """Tokenize an Eclipse record preserving single-quoted strings and expanding ``N*`` defaults."""
     raw_tokens = re.findall(r"'[^']*'|\S+", text)
-    out: List[Optional[str]] = []
+    out: list[str | None] = []
     for tok in raw_tokens:
         if tok.startswith("'") and tok.endswith("'"):
             out.append(tok[1:-1].strip())
@@ -227,7 +227,7 @@ def tokenize_record(text: str) -> List[Optional[str]]:
     return out
 
 
-def _is_non_default_conn_token(tok: Optional[str]) -> bool:
+def _is_non_default_conn_token(tok: str | None) -> bool:
     """Return True if a WELOPEN connection-index token (I, J, K, C1, C2) is explicitly non-defaulted."""
     if tok is None:
         return False
@@ -240,7 +240,7 @@ def _is_non_default_conn_token(tok: Optional[str]) -> bool:
         return True
 
 
-def parse_eclipse_date(tokens: Sequence[Optional[str]]) -> Optional[dt.date]:
+def parse_eclipse_date(tokens: Sequence[str | None]) -> dt.date | None:
     clean = [t for t in tokens if t is not None]
     if len(clean) < 3:
         return None
@@ -256,7 +256,7 @@ def parse_eclipse_date(tokens: Sequence[Optional[str]]) -> Optional[dt.date]:
         return None
 
 
-def _safe_float(token: Optional[str]) -> Optional[float]:
+def _safe_float(token: str | None) -> float | None:
     if token is None:
         return None
     try:
@@ -266,7 +266,7 @@ def _safe_float(token: Optional[str]) -> Optional[float]:
         return None
 
 
-def expand_path_aliases(inc_path: str, path_aliases: Dict[str, str]) -> str:
+def expand_path_aliases(inc_path: str, path_aliases: dict[str, str]) -> str:
     """Expand Eclipse ``PATHS`` aliases like ``$SCH/file.inc`` or ``${SCH}/file.inc``."""
 
     def _repl(match: re.Match[str]) -> str:
@@ -280,8 +280,8 @@ def resolve_include_path(
     raw_inc: str,
     current_file: Path,
     deck_root: Path,
-    path_aliases: Optional[Dict[str, str]] = None,
-) -> Optional[Path]:
+    path_aliases: dict[str, str] | None = None,
+) -> Path | None:
     """Resolve an Eclipse ``INCLUDE`` path strictly to an existing file (never a directory)."""
     inc_clean = raw_inc.strip().strip("'").replace("\\", "/")
     if path_aliases:

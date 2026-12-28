@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -31,7 +32,7 @@ from volve.models import (
 from volve.physics import CRMPModel, KovalFractionalFlowModel
 
 
-def _build_cv_folds(dataset: HorizonDataset, cfg: PipelineConfig) -> List[Dict[str, Any]]:
+def _build_cv_folds(dataset: HorizonDataset, cfg: PipelineConfig) -> list[dict[str, Any]]:
     meta = dataset.meta
     td = meta["target_date"]
     folds = []
@@ -65,7 +66,7 @@ def _build_cv_folds(dataset: HorizonDataset, cfg: PipelineConfig) -> List[Dict[s
     return folds
 
 
-def _make_fold_count_summary(dataset: HorizonDataset, folds: List[Dict[str, Any]]) -> Tuple[pd.DataFrame, str]:
+def _make_fold_count_summary(dataset: HorizonDataset, folds: list[dict[str, Any]]) -> tuple[pd.DataFrame, str]:
     rows = []
     compact_parts = []
     wells = sorted(dataset.meta["well"].unique().tolist())
@@ -93,12 +94,12 @@ def _make_fold_count_summary(dataset: HorizonDataset, folds: List[Dict[str, Any]
 
 
 def _eval_oof_bundle(
-    oof_dfs: List[pd.DataFrame],
+    oof_dfs: list[pd.DataFrame],
     experiment: str,
     variant: str,
     fold_counts_str: str,
-    fold_well_cols: Dict[str, int],
-) -> Dict[str, Any]:
+    fold_well_cols: dict[str, int],
+) -> dict[str, Any]:
     full = pd.concat(oof_dfs, ignore_index=True)
     m_all = mean_well_metrics(full, "All")
     m_con = mean_well_metrics(full, "Continuous")
@@ -111,11 +112,13 @@ def _eval_oof_bundle(
         else np.nan
     )
     f15d_err = (
-        mean_absolute_error(f15d["oil_actual"], f15d["oil_P50_mid"]) / max(float(f15d["oil_actual"].mean()), 1e-6) * 100.0
+        mean_absolute_error(f15d["oil_actual"], f15d["oil_P50_mid"])
+        / max(float(f15d["oil_actual"].mean()), 1e-6)
+        * 100.0
         if len(f15d) > 0
         else np.nan
     )
-    row: Dict[str, Any] = {
+    row: dict[str, Any] = {
         "experiment": experiment,
         "variant": variant,
         "oof_rows": int(len(full)),
@@ -131,11 +134,7 @@ def _eval_oof_bundle(
         "wc_cov_pct": m_all["wc_cov_raw"],
         "oil_winkler": m_all["oil_winkler_raw"],
         "wc_winkler": m_all["wc_winkler_raw"],
-        "cv_note": (
-            "0 CV wells >= 15% pre-fold shut-in (see oil_f1c_pct)"
-            if np.isnan(m_cyc["oil_p50_pct"])
-            else ""
-        ),
+        "cv_note": ("0 CV wells >= 15% pre-fold shut-in (see oil_f1c_pct)" if np.isnan(m_cyc["oil_p50_pct"]) else ""),
         "fold_well_counts_tr_va": fold_counts_str,
     }
     row.update(fold_well_cols)
@@ -144,15 +143,15 @@ def _eval_oof_bundle(
 
 def _run_cv_model_family(
     dataset: HorizonDataset,
-    folds: List[Dict[str, Any]],
+    folds: list[dict[str, Any]],
     cfg: PipelineConfig,
     device: torch.device,
     target_mode: str,
     model_type: str,
     seeds: Sequence[int] = (42, 43, 44),
     wc_target_mode: str = "anchor_delta",
-    wc_residual_bound: Optional[float] = None,
-) -> List[Dict[str, Any]]:
+    wc_residual_bound: float | None = None,
+) -> list[dict[str, Any]]:
     """Train & return per-fold OOF raw quantile predictions (N_val, 2, 3) for a model family."""
     Y_all = make_targets(
         dataset.meta,
@@ -245,9 +244,9 @@ def _run_cv_model_family(
     return results
 
 
-def _fold_well_columns(fold_summary_df: pd.DataFrame) -> Dict[str, int]:
+def _fold_well_columns(fold_summary_df: pd.DataFrame) -> dict[str, int]:
     """Flatten key well train/val counts (all wells) for explicit CSV inspection."""
-    cols: Dict[str, int] = {}
+    cols: dict[str, int] = {}
     for row in fold_summary_df.itertuples(index=False):
         tag = row.well.replace("15/9-", "").replace(" ", "")
         cols[f"F{row.fold}_{tag}_tr"] = int(row.train_rows)
@@ -257,7 +256,7 @@ def _fold_well_columns(fold_summary_df: pd.DataFrame) -> Dict[str, int]:
 
 def _run_cv_neural_variant(
     dataset: HorizonDataset,
-    folds: List[Dict[str, Any]],
+    folds: list[dict[str, Any]],
     cfg: PipelineConfig,
     device: torch.device,
     target_mode: str,
@@ -266,19 +265,19 @@ def _run_cv_neural_variant(
     decoupled_targets: bool = False,
     pruning_preset: str = "none",
     monotonic_quantiles: bool = False,
-    oil_pruning_preset: Optional[str] = None,
-    wc_pruning_preset: Optional[str] = None,
-    oil_monotonic_quantiles: Optional[bool] = None,
-    wc_monotonic_quantiles: Optional[bool] = None,
+    oil_pruning_preset: str | None = None,
+    wc_pruning_preset: str | None = None,
+    oil_monotonic_quantiles: bool | None = None,
+    wc_monotonic_quantiles: bool | None = None,
     wc_physics_reg_weight: float = 0.0,
-    fold_datasets: Optional[List[HorizonDataset]] = None,
+    fold_datasets: list[HorizonDataset] | None = None,
     max_epochs: int = 45,
     early_stop_patience: int = 10,
     lr_patience: int = 4,
     wc_target_mode: str = "anchor_delta",
-    wc_residual_bound: Optional[float] = None,
-    custom_pruning_spec: Optional[Dict[str, Any]] = None,
-) -> List[Dict[str, Any]]:
+    wc_residual_bound: float | None = None,
+    custom_pruning_spec: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Run CV for joint, decoupled, or asymmetric physics-regularized GRU, TCN, or GBR families."""
     oil_pr = oil_pruning_preset or pruning_preset
     wc_pr = wc_pruning_preset or pruning_preset
@@ -463,13 +462,13 @@ def _run_cv_neural_variant(
 def _fit_per_fold_physics_models(
     prod_all: pd.DataFrame,
     inj_df: pd.DataFrame,
-    folds: List[Dict[str, Any]],
+    folds: list[dict[str, Any]],
     refine_tau: bool = False,
     throughput_mode: str = "produced_liquid",
     k_ridge: float = 0.0,
-) -> List[Tuple[CRMPModel, KovalFractionalFlowModel]]:
+) -> list[tuple[CRMPModel, KovalFractionalFlowModel]]:
     """Strictly re-fit CRMP + Koval models inside each CV fold on `< fold_val_start`."""
-    fold_models: List[Tuple[CRMPModel, KovalFractionalFlowModel]] = []
+    fold_models: list[tuple[CRMPModel, KovalFractionalFlowModel]] = []
     for f in folds:
         vs = str(f["val_start"])
         crmp_f = CRMPModel(refine_tau=refine_tau).fit(prod_all, inj_df, fit_cutoff=vs)
@@ -537,7 +536,7 @@ def build_pre_cutoff_calendar_oof_df(
         um["selected_uptime_hat"] = np.clip(um["uptime_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
 
     keep_rt = ["well", "target_date"]
-    rename_rt: Dict[str, str] = {}
+    rename_rt: dict[str, str] = {}
     for src, dst in (
         ("oil_P50_mid", "stage2_oil_24h_hat"),
         ("oil_P90_cal", "stage2_oil_P90_cal"),
@@ -554,7 +553,13 @@ def build_pre_cutoff_calendar_oof_df(
     merged = um.merge(rt[keep_rt].rename(columns=rename_rt), on=["well", "target_date"], how="left")
     merged = merged.sort_values(["well", "target_date"]).reset_index(drop=True)
     # Causal forward-fill on shut-in days, falling back to causal anchor_oil_ff
-    for col in ("stage2_oil_24h_hat", "stage2_oil_P90_cal", "stage2_oil_P10_cal", "stage2_oil_P90_low", "stage2_oil_P10_high"):
+    for col in (
+        "stage2_oil_24h_hat",
+        "stage2_oil_P90_cal",
+        "stage2_oil_P10_cal",
+        "stage2_oil_P90_low",
+        "stage2_oil_P10_high",
+    ):
         if col in merged.columns:
             merged[col] = merged.groupby("well")[col].ffill()
     if "stage2_oil_24h_hat" not in merged.columns:

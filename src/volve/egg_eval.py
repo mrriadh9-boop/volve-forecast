@@ -6,7 +6,8 @@ Imports strictly one-way from ``volve.egg_decks`` and ``volve.metrics``.
 from __future__ import annotations
 
 import datetime as dt
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -50,7 +51,7 @@ def synthesize_observed_egg_panel(
     producers: Sequence[str] = EGG_PRODUCERS,
     injectors: Sequence[str] = EGG_INJECTORS,
     start_date: dt.date = EGG_START_DATE,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Extract noisy observed producer and injector panels from Realization 0 summary output."""
     days, dates = _summary_days_and_dates(truth_summary_df, start_date=start_date)
     dt_days = np.zeros_like(days, dtype=np.float64)
@@ -61,7 +62,7 @@ def synthesize_observed_egg_panel(
         dt_days[0] = 0.0 if abs(float(days[0])) <= 1e-9 else float(EGG_STEP_DAYS)
 
     rng = np.random.default_rng(int(seed))
-    obs_rows: List[Dict[str, Any]] = []
+    obs_rows: list[dict[str, Any]] = []
     for prod in producers:
         c_oil = _find_summary_col(truth_summary_df, "WOPR", prod)
         c_wat = _find_summary_col(truth_summary_df, "WWPR", prod)
@@ -143,7 +144,7 @@ def synthesize_observed_egg_panel(
                 }
             )
 
-    inj_rows: List[Dict[str, Any]] = []
+    inj_rows: list[dict[str, Any]] = []
     for inj in injectors:
         c_winj = _find_summary_col(truth_summary_df, "WWIR", inj)
         q_inj = (
@@ -182,17 +183,19 @@ def _summary_to_producer_panel(
         out = summary_df.copy()
         if "date" not in out.columns:
             start_ts = pd.Timestamp(_coerce_date(start_date))
-            out["date"] = pd.to_datetime(
-                [start_ts + pd.Timedelta(days=float(d)) for d in out["days"]]
-            ).astype("datetime64[ns]")
+            out["date"] = pd.to_datetime([start_ts + pd.Timedelta(days=float(d)) for d in out["days"]]).astype(
+                "datetime64[ns]"
+            )
         else:
             out["date"] = _as_dt64_ns(out["date"])
-        return out[["well", "date", "days", "oil_rate_sm3d", "wc_frac"]].sort_values(
-            ["well", "days"]
-        ).reset_index(drop=True)
+        return (
+            out[["well", "date", "days", "oil_rate_sm3d", "wc_frac"]]
+            .sort_values(["well", "days"])
+            .reset_index(drop=True)
+        )
 
     days, dates = _summary_days_and_dates(summary_df, start_date=start_date)
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for prod in producers:
         c_oil = _find_summary_col(summary_df, "WOPR", prod)
         c_wc = _find_summary_col(summary_df, "WWCT", prod)
@@ -233,7 +236,7 @@ def _summary_to_producer_panel(
 
 def compute_pre_tcut_posterior_weights(
     obs_df: pd.DataFrame,
-    prior_summaries: Dict[int, pd.DataFrame],
+    prior_summaries: dict[int, pd.DataFrame],
     t_cut_days: int = EGG_TCUT_DAYS,
     temperature: float = 1.0,
     oil_sigma_rel: float = 0.10,
@@ -244,9 +247,7 @@ def compute_pre_tcut_posterior_weights(
     if not prior_summaries:
         raise ValueError("prior_summaries must be non-empty.")
     temp = max(float(temperature), 1e-6)
-    obs_pre = obs_df.loc[
-        (obs_df["days"] <= float(t_cut_days)) & (obs_df["well"].isin(producers))
-    ].copy()
+    obs_pre = obs_df.loc[(obs_df["days"] <= float(t_cut_days)) & (obs_df["well"].isin(producers))].copy()
     if obs_pre.empty:
         raise ValueError(f"No observed rows found with days <= t_cut_days={t_cut_days}.")
     assert float(obs_pre["days"].max()) <= float(t_cut_days)
@@ -261,7 +262,7 @@ def compute_pre_tcut_posterior_weights(
         raise ValueError("obs_df contains non-finite oil_rate_sm3d or wc_frac values in pre-T_cut rows.")
     sigma_oil_floor = max(float(obs_key["oil_obs"].median()) * float(oil_sigma_rel), 1.0)
 
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     for rid in sorted(prior_summaries):
         sim_panel = _summary_to_producer_panel(prior_summaries[rid], producers=producers)
         sim_pre = sim_panel.loc[sim_panel["days"] <= float(t_cut_days)].copy()
@@ -327,8 +328,8 @@ def compute_pre_tcut_posterior_weights(
 
 
 def aggregate_ensemble_forecast(
-    prior_panels: Dict[int, pd.DataFrame],
-    weights: Optional[Dict[int, float]] = None,
+    prior_panels: dict[int, pd.DataFrame],
+    weights: dict[int, float] | None = None,
     producers: Sequence[str] = EGG_PRODUCERS,
 ) -> pd.DataFrame:
     """Compute weighted P90 (10th), P50 (50th), and P10 (90th) quantiles across realizations."""
@@ -345,7 +346,7 @@ def aggregate_ensemble_forecast(
             raise ValueError("Sum of positive ensemble weights must be > 0.")
         w_vec = w_vec / total_w
 
-    frames: List[pd.DataFrame] = []
+    frames: list[pd.DataFrame] = []
     for rid in rids:
         panel = _summary_to_producer_panel(prior_panels[rid], producers=producers).copy()
         panel["realization_id"] = int(rid)
@@ -353,9 +354,9 @@ def aggregate_ensemble_forecast(
     stacked = pd.concat(frames, ignore_index=True)
     stacked["_day_key"] = np.round(pd.to_numeric(stacked["days"], errors="raise").to_numpy(dtype=np.float64), 3)
 
-    weight_map = {int(r): float(w) for r, w in zip(rids, w_vec)}
+    weight_map = {int(r): float(w) for r, w in zip(rids, w_vec, strict=True)}
     n_expected = len(rids)
-    out_rows: List[Dict[str, Any]] = []
+    out_rows: list[dict[str, Any]] = []
     for (well, day_key), grp in stacked.groupby(["well", "_day_key"], sort=True):
         if len(grp) != n_expected:
             raise ValueError(
@@ -399,7 +400,7 @@ def compute_egg_scoreboard(
     t_cut_days: int = EGG_TCUT_DAYS,
     runtime_sec: float = 0.0,
     wells: Sequence[str] = EGG_PRODUCERS,
-) -> Tuple[Dict[str, Any], pd.DataFrame]:
+) -> tuple[dict[str, Any], pd.DataFrame]:
     """Score a blind-window forecast panel against observed truth data."""
     obs_all = obs_df.loc[obs_df["well"].isin(wells)].sort_values(["well", "days"]).copy()
     if "dt_days" not in obs_all.columns:
@@ -423,9 +424,7 @@ def compute_egg_scoreboard(
     oil_col = "oil_P50"
     wc_col = "wc_P50"
     if oil_col not in pred.columns or wc_col not in pred.columns:
-        raise KeyError(
-            f"Case {case_name!r} predictions must contain oil_P50/oil_rate_sm3d and wc_P50/wc_frac."
-        )
+        raise KeyError(f"Case {case_name!r} predictions must contain oil_P50/oil_rate_sm3d and wc_P50/wc_frac.")
     has_oil_bands = {"oil_P90", "oil_P10"}.issubset(pred.columns)
     has_wc_bands = {"wc_P90", "wc_P10"}.issubset(pred.columns)
 
@@ -447,7 +446,7 @@ def compute_egg_scoreboard(
     if merged.empty:
         raise ValueError(f"Case {case_name!r} produced zero matching rows with blind observations.")
 
-    well_rows: List[Dict[str, Any]] = []
+    well_rows: list[dict[str, Any]] = []
     tot_obs_vol = 0.0
     tot_pred_vol = 0.0
     tot_abs_oil_err = 0.0
@@ -477,7 +476,7 @@ def compute_egg_scoreboard(
         cum_obs_k = float(np.sum(y_oil * dt_arr)) / 1000.0
         cum_pred_k = float(np.sum(p_oil * dt_arr)) / 1000.0
 
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "case": case_name,
             "well": w,
             "oil_wape_pct": wape,
@@ -505,7 +504,7 @@ def compute_egg_scoreboard(
 
     per_well_df = pd.DataFrame(well_rows)
     cum_err_pct = 100.0 * (tot_pred_vol - tot_obs_vol) / max(tot_obs_vol, 1e-9)
-    summary: Dict[str, Any] = {
+    summary: dict[str, Any] = {
         "case": case_name,
         "oil_wape_pct": float(per_well_df["oil_wape_pct"].mean()),
         "oil_mase": float(per_well_df["oil_mase"].mean()),
@@ -533,9 +532,7 @@ def verify_egg_obs_conservation(
     """Assert every scoreboard row conserves ``expected_obs_ksm3`` within ``tol_ksm3``."""
     if scoreboard_df.empty or "field_cum_oil_obs_ksm3" not in scoreboard_df.columns:
         raise ValueError("scoreboard_df must be non-empty and contain 'field_cum_oil_obs_ksm3'.")
-    vals = pd.to_numeric(scoreboard_df["field_cum_oil_obs_ksm3"], errors="raise").to_numpy(
-        dtype=np.float64
-    )
+    vals = pd.to_numeric(scoreboard_df["field_cum_oil_obs_ksm3"], errors="raise").to_numpy(dtype=np.float64)
     max_drift = float(np.max(np.abs(vals - float(expected_obs_ksm3))))
     if max_drift > float(tol_ksm3):
         raise AssertionError(

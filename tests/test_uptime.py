@@ -5,8 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
-
 from test_leakage import _make_synthetic_volve_raw
+
 from volve.data import build_field_water_injection, prepare_producer_daily
 from volve.features import build_calendar_stage2_dataset, build_horizon_dataset
 from volve.plotting import plot_calendar_oil
@@ -64,8 +64,10 @@ def test_calendar_uptime_future_perturbation_invariance(synthetic_bundle):
         "AVG_CHOKE_SIZE_P",
     ):
         if col in raw_mut.columns:
-            raw_mut.loc[fut, col] = rng.uniform(0.0, 24.0, size=int(fut.sum())) if col == "ON_STREAM_HRS" else (
-                raw_mut.loc[fut, col].fillna(0.0) + rng.uniform(500.0, 5000.0, size=int(fut.sum()))
+            raw_mut.loc[fut, col] = (
+                rng.uniform(0.0, 24.0, size=int(fut.sum()))
+                if col == "ON_STREAM_HRS"
+                else (raw_mut.loc[fut, col].fillna(0.0) + rng.uniform(500.0, 5000.0, size=int(fut.sum())))
             )
 
     wi_mut = build_field_water_injection(raw_mut)
@@ -163,9 +165,7 @@ def test_stage1_uptime_predictors_and_exact_error_decomposition(synthetic_bundle
     m_ml = Stage1UptimePredictor(mode=ml_mode, max_iter=30, random_state=42).fit(
         uds.X.loc[tr], uds.meta.loc[tr], cutoff_date=cutoff
     )
-    m_nai = Stage1UptimePredictor(mode="naive_trailing_30d").fit(
-        uds.X.loc[tr], uds.meta.loc[tr], cutoff_date=cutoff
-    )
+    m_nai = Stage1UptimePredictor(mode="naive_trailing_30d").fit(uds.X.loc[tr], uds.meta.loc[tr], cutoff_date=cutoff)
 
     with pytest.raises(ValueError, match="Uptime Stage-1 leakage"):
         Stage1UptimePredictor(mode=ml_mode, max_iter=10).fit(uds.X, uds.meta, cutoff_date=cutoff)
@@ -182,9 +182,7 @@ def test_stage1_uptime_predictors_and_exact_error_decomposition(synthetic_bundle
     te_meta["selected_uptime_hat"] = u_nai
     te_meta["stage2_oil_24h_hat"] = np.maximum(te_meta["anchor_oil_ff"] * 0.97, 0.0)
 
-    tbl = build_booked_calendar_oil_table(
-        te_meta, selected_uptime_label="naive_trailing_30d", ml_uptime_label=ml_mode
-    )
+    tbl = build_booked_calendar_oil_table(te_meta, selected_uptime_label="naive_trailing_30d", ml_uptime_label=ml_mode)
     assert len(tbl) == 5  # 3 synthetic wells + FIELD TOTAL + MEAN |Well Err|
     well_rows = tbl.iloc[:3]
     tot_row = tbl.iloc[3]
@@ -256,9 +254,7 @@ def test_zero_hour_positive_oil_quarantine_preserves_calendar_oil_identity(synth
     with pytest.warns(UserWarning, match=r"Quarantined 1 row\(s\).*120\.00 Sm3"):
         uds = build_calendar_uptime_dataset(prod_bad, wi, horizon_days=30, seq_len=30)
 
-    q_rows = uds.meta.loc[
-        (uds.meta["well"] == "SYN-F-11") & (uds.meta["target_date"] == pd.Timestamp("2015-06-15"))
-    ]
+    q_rows = uds.meta.loc[(uds.meta["well"] == "SYN-F-11") & (uds.meta["target_date"] == pd.Timestamp("2015-06-15"))]
     assert len(q_rows) == 1
     assert float(q_rows["raw_zero_hr_oil_vol"].iloc[0]) == pytest.approx(120.0)
     assert float(q_rows["booked_oil_actual"].iloc[0]) == pytest.approx(0.0)

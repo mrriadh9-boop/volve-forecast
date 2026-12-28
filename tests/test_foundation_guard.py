@@ -219,7 +219,9 @@ def test_predict_chronos3_freq_10d_and_shifted_timestamp_guard():
 
     class _ShiftedMock(_MockChronos3Pipeline):
         def predict_df(self, df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs):
-            out = super().predict_df(df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs)
+            out = super().predict_df(
+                df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs
+            )
             out[timestamp_column] = pd.to_datetime(out[timestamp_column]) + pd.Timedelta(days=1)
             return out
 
@@ -379,7 +381,9 @@ def test_v090_notebooks_valid_json_and_static_hygiene():
 def test_predict_chronos3_rejects_nonfinite_quantiles(bad_val):
     class _BadQuantileMock(_MockChronos3Pipeline):
         def predict_df(self, df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs):
-            out = super().predict_df(df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs)
+            out = super().predict_df(
+                df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs
+            )
             out.loc[out.index[0], str(quantile_levels[1])] = bad_val
             return out
 

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -31,7 +32,7 @@ def run_blend_permutation_importance(
     gru_models: Sequence[nn.Module],
     tcn_models: Sequence[nn.Module],
     gbr_model: PooledQuantileHistGBR,
-    blend_weights: Tuple[float, float, float],
+    blend_weights: tuple[float, float, float],
     dataset: HorizonDataset,
     scaler: PreCutoffScaler,
     te_mask: np.ndarray,
@@ -41,15 +42,15 @@ def run_blend_permutation_importance(
     seed: int = 42,
     decoupled_targets: bool = False,
     pruning_preset: str = "none",
-    oil_pruning_preset: Optional[str] = None,
-    wc_pruning_preset: Optional[str] = None,
-    gru_oil_models: Optional[Sequence[nn.Module]] = None,
-    gru_wc_models: Optional[Sequence[nn.Module]] = None,
-    tcn_oil_models: Optional[Sequence[nn.Module]] = None,
-    tcn_wc_models: Optional[Sequence[nn.Module]] = None,
-    custom_pruning_spec: Optional[Dict[str, Any]] = None,
+    oil_pruning_preset: str | None = None,
+    wc_pruning_preset: str | None = None,
+    gru_oil_models: Sequence[nn.Module] | None = None,
+    gru_wc_models: Sequence[nn.Module] | None = None,
+    tcn_oil_models: Sequence[nn.Module] | None = None,
+    tcn_wc_models: Sequence[nn.Module] | None = None,
+    custom_pruning_spec: dict[str, Any] | None = None,
     wc_target_mode: str = "anchor_delta",
-    wc_residual_bound: Optional[float] = None,
+    wc_residual_bound: float | None = None,
 ) -> pd.DataFrame:
     """Within-well grouped permutation importance on the full CV-selected blend."""
     wg, wt, wb = blend_weights
@@ -78,7 +79,7 @@ def run_blend_permutation_importance(
         "gbr_model": gbr_model,
     }
 
-    def _eval_blend(xs: np.ndarray, st: np.ndarray, xt: pd.DataFrame) -> Tuple[float, float]:
+    def _eval_blend(xs: np.ndarray, st: np.ndarray, xt: pd.DataFrame) -> tuple[float, float]:
         if decoupled_targets:
             blended, _, _, _ = predict_bundle_quantiles(
                 bundle,
@@ -97,14 +98,18 @@ def run_blend_permutation_importance(
                 custom_pruning_spec=custom_pruning_spec,
             )
         else:
-            preds_list: List[np.ndarray] = []
-            weights_use: List[float] = []
+            preds_list: list[np.ndarray] = []
+            weights_use: list[float] = []
             if wg > 0.0 and gru_models:
-                gru_ens = np.sort(np.mean([predict_torch_model(m, xs, st, device)[0] for m in gru_models], axis=0), axis=-1)
+                gru_ens = np.sort(
+                    np.mean([predict_torch_model(m, xs, st, device)[0] for m in gru_models], axis=0), axis=-1
+                )
                 preds_list.append(gru_ens)
                 weights_use.append(wg)
             if wt > 0.0 and tcn_models:
-                tcn_ens = np.sort(np.mean([predict_torch_model(m, xs, st, device)[0] for m in tcn_models], axis=0), axis=-1)
+                tcn_ens = np.sort(
+                    np.mean([predict_torch_model(m, xs, st, device)[0] for m in tcn_models], axis=0), axis=-1
+                )
                 preds_list.append(tcn_ens)
                 weights_use.append(wt)
             if wb > 0.0 and gbr_model is not None:
@@ -135,9 +140,9 @@ def run_blend_permutation_importance(
     rng = np.random.default_rng(seed)
     rows = []
     for gname, info in feature_groups.items():
-        seq_cols: List[int] = info["seq"]  # type: ignore[assignment]
-        stat_cols: List[int] = info["stat"]  # type: ignore[assignment]
-        tab_cols: List[str] = info["tab"]  # type: ignore[assignment]
+        seq_cols: list[int] = info["seq"]  # type: ignore[assignment]
+        stat_cols: list[int] = info["stat"]  # type: ignore[assignment]
+        tab_cols: list[str] = info["tab"]  # type: ignore[assignment]
         d_oil, d_wc = [], []
         for _ in range(n_repeats):
             xs_p = X_seq_te.copy()
@@ -182,13 +187,13 @@ def run_permutation_importance(
     seed: int = 42,
     decoupled_targets: bool = False,
     pruning_preset: str = "none",
-    oil_pruning_preset: Optional[str] = None,
-    wc_pruning_preset: Optional[str] = None,
-    gru_oil_models: Optional[Sequence[nn.Module]] = None,
-    gru_wc_models: Optional[Sequence[nn.Module]] = None,
-    custom_pruning_spec: Optional[Dict[str, Any]] = None,
+    oil_pruning_preset: str | None = None,
+    wc_pruning_preset: str | None = None,
+    gru_oil_models: Sequence[nn.Module] | None = None,
+    gru_wc_models: Sequence[nn.Module] | None = None,
+    custom_pruning_spec: dict[str, Any] | None = None,
     wc_target_mode: str = "anchor_delta",
-    wc_residual_bound: Optional[float] = None,
+    wc_residual_bound: float | None = None,
 ) -> pd.DataFrame:
     """Within-well grouped permutation importance on the P50 ensemble."""
     X_seq_all, static_all, _, _ = scaler.transform(dataset)
@@ -205,7 +210,7 @@ def run_permutation_importance(
         n_wells_oh=len(scaler.well_names),
     )
 
-    def _eval_ensemble(xs: np.ndarray, st: np.ndarray) -> Tuple[float, float]:
+    def _eval_ensemble(xs: np.ndarray, st: np.ndarray) -> tuple[float, float]:
         if decoupled_targets and gru_oil_models and gru_wc_models:
             slices = build_target_feature_slices(
                 dataset.seq_feature_names,
@@ -219,8 +224,12 @@ def run_permutation_importance(
             )
             xs_o, st_o, _ = slice_features_for_target(xs, st, X_tab_te, slices["oil"])
             xs_w, st_w, _ = slice_features_for_target(xs, st, X_tab_te, slices["wc"])
-            eo = np.sort(np.mean([predict_torch_model(m, xs_o, st_o, device)[0] for m in gru_oil_models], axis=0), axis=-1)
-            ew = np.sort(np.mean([predict_torch_model(m, xs_w, st_w, device)[0] for m in gru_wc_models], axis=0), axis=-1)
+            eo = np.sort(
+                np.mean([predict_torch_model(m, xs_o, st_o, device)[0] for m in gru_oil_models], axis=0), axis=-1
+            )
+            ew = np.sort(
+                np.mean([predict_torch_model(m, xs_w, st_w, device)[0] for m in gru_wc_models], axis=0), axis=-1
+            )
             ens = np.stack([eo, ew], axis=1)
         else:
             raw_preds = [predict_torch_model(m, xs, st, device)[0] for m in models]
@@ -249,8 +258,8 @@ def run_permutation_importance(
     rng = np.random.default_rng(seed)
     rows = []
     for gname, info in feature_groups.items():
-        seq_cols: List[int] = info["seq"]  # type: ignore[assignment]
-        stat_cols: List[int] = info["stat"]  # type: ignore[assignment]
+        seq_cols: list[int] = info["seq"]  # type: ignore[assignment]
+        stat_cols: list[int] = info["stat"]  # type: ignore[assignment]
         d_oil, d_wc = [], []
         for _ in range(n_repeats):
             xs_p = X_seq_te.copy()
@@ -283,13 +292,13 @@ def run_permutation_importance(
 
 def compute_pre_cutoff_cv_group_importance(
     dataset: HorizonDataset,
-    folds: List[Dict[str, Any]],
+    folds: list[dict[str, Any]],
     cfg: PipelineConfig,
     n_repeats: int = 3,
     seed: int = 42,
     drop_tol_oil_pct: float = 0.0,
     drop_tol_wc_pts: float = 0.0,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Compute strictly pre-cutoff CV grouped permutation importance & deterministic pruning spec.
 
     Uses `PooledQuantileHistGBR` per CV fold (fast, deterministic, CPU-safe) and asserts
@@ -326,9 +335,7 @@ def compute_pre_cutoff_cv_group_importance(
     )
     rng = np.random.default_rng(seed)
 
-    deltas_by_group: Dict[str, Dict[str, List[float]]] = {
-        g: {"oil": [], "wc": []} for g in tab_groups
-    }
+    deltas_by_group: dict[str, dict[str, list[float]]] = {g: {"oil": [], "wc": []} for g in tab_groups}
 
     for f in folds:
         outer_tr = np.asarray(f["outer_tr"], dtype=bool)
@@ -354,7 +361,13 @@ def compute_pre_cutoff_cv_group_importance(
         wells_va = meta_va["well"].to_numpy()
         well_idx = {w: np.where(wells_va == w)[0] for w in meta_va["well"].unique()}
 
-        def _eval_tab(xt: pd.DataFrame) -> Tuple[float, float]:
+        def _eval_tab(
+            xt: pd.DataFrame,
+            *,
+            gbr: PooledQuantileHistGBR = gbr,
+            meta_va: pd.DataFrame = meta_va,
+            well_idx: dict[str, np.ndarray] = well_idx,
+        ) -> tuple[float, float]:
             pq = gbr.predict(xt)
             oq, wq = invert_predictions(
                 pq,
@@ -393,8 +406,8 @@ def compute_pre_cutoff_cv_group_importance(
                 deltas_by_group[gname]["wc"].append(w_p - base_wc)
 
     rows = []
-    drop_oil_groups: List[str] = []
-    drop_wc_groups: List[str] = []
+    drop_oil_groups: list[str] = []
+    drop_wc_groups: list[str] = []
     for gname in sorted(tab_groups):
         o_arr = deltas_by_group[gname]["oil"]
         w_arr = deltas_by_group[gname]["wc"]
@@ -421,7 +434,7 @@ def compute_pre_cutoff_cv_group_importance(
 
     imp_df = pd.DataFrame(rows).sort_values("Delta Oil Err (%)", ascending=False).reset_index(drop=True)
 
-    def _guard_non_empty_seq(drop_groups: List[str], metric_col: str) -> List[str]:
+    def _guard_non_empty_seq(drop_groups: list[str], metric_col: str) -> list[str]:
         all_seq = set(dataset.seq_feature_names)
         kept = list(drop_groups)
         while kept:
@@ -440,14 +453,22 @@ def compute_pre_cutoff_cv_group_importance(
         "test_cutoff": str(cfg.splits.test_cutoff),
         "oil": {
             "drop_groups": sorted(drop_oil_groups),
-            "drop_seq": sorted({dataset.seq_feature_names[i] for g in drop_oil_groups for i in feature_groups[g]["seq"]}),  # type: ignore[union-attr]
-            "drop_static": sorted({dataset.static_feature_names[i] for g in drop_oil_groups for i in feature_groups[g]["stat"]}),  # type: ignore[union-attr]
+            "drop_seq": sorted(
+                {dataset.seq_feature_names[i] for g in drop_oil_groups for i in feature_groups[g]["seq"]}
+            ),  # type: ignore[union-attr]
+            "drop_static": sorted(
+                {dataset.static_feature_names[i] for g in drop_oil_groups for i in feature_groups[g]["stat"]}
+            ),  # type: ignore[union-attr]
             "drop_tab": sorted({c for g in drop_oil_groups for c in feature_groups[g]["tab"]}),  # type: ignore[union-attr]
         },
         "wc": {
             "drop_groups": sorted(drop_wc_groups),
-            "drop_seq": sorted({dataset.seq_feature_names[i] for g in drop_wc_groups for i in feature_groups[g]["seq"]}),  # type: ignore[union-attr]
-            "drop_static": sorted({dataset.static_feature_names[i] for g in drop_wc_groups for i in feature_groups[g]["stat"]}),  # type: ignore[union-attr]
+            "drop_seq": sorted(
+                {dataset.seq_feature_names[i] for g in drop_wc_groups for i in feature_groups[g]["seq"]}
+            ),  # type: ignore[union-attr]
+            "drop_static": sorted(
+                {dataset.static_feature_names[i] for g in drop_wc_groups for i in feature_groups[g]["stat"]}
+            ),  # type: ignore[union-attr]
             "drop_tab": sorted({c for g in drop_wc_groups for c in feature_groups[g]["tab"]}),  # type: ignore[union-attr]
         },
     }

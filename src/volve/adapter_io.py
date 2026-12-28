@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -16,7 +16,7 @@ from volve.physics import build_per_injector_daily
 # Case-insensitive column alias registries
 # ---------------------------------------------------------------------------
 
-_ALIASES: Dict[str, Tuple[str, ...]] = {
+_ALIASES: dict[str, tuple[str, ...]] = {
     "date": ("date", "dateprd", "timestamp", "time", "datetime", "prod_date"),
     "well": ("well", "npd_well_bore_name", "well_name", "well_id", "bore_name", "wellbore"),
     "oil": ("oil", "oil_rate", "oil_rate_sm3d", "oil_vol", "bore_oil_vol", "wopr", "q_oil"),
@@ -42,15 +42,17 @@ _ALIASES: Dict[str, Tuple[str, ...]] = {
     "dp_choke": ("dp_choke", "dp_choke_size", "choke_dp"),
 }
 
-_VOLUME_ALIASES = frozenset({
-    "oil_vol",
-    "bore_oil_vol",
-    "water_vol",
-    "bore_wat_vol",
-    "water_inj_vol",
-    "bore_wi_vol",
-    "wi_vol",
-})
+_VOLUME_ALIASES = frozenset(
+    {
+        "oil_vol",
+        "bore_oil_vol",
+        "water_vol",
+        "bore_wat_vol",
+        "water_inj_vol",
+        "bore_wi_vol",
+        "wi_vol",
+    }
+)
 
 _PROD_ROLES = frozenset({"production", "producer", "prod", "oil", "p"})
 _INJ_ROLES = frozenset({"injection", "injector", "inj", "water_injection", "wi", "i"})
@@ -79,33 +81,29 @@ _EMPTY_OBS_PANEL_COLS = [
 class FieldSchema:
     """Explicit column overrides, alias-resolved schema settings, and data filters."""
 
-    date_col: Optional[str] = None
-    well_col: Optional[str] = None
-    oil_col: Optional[str] = None
-    water_col: Optional[str] = None
-    water_cut_col: Optional[str] = None
-    role_col: Optional[str] = None
-    water_inj_col: Optional[str] = None
-    on_stream_hrs_col: Optional[str] = None
-    bhp_col: Optional[str] = None
-    whp_col: Optional[str] = None
-    wht_col: Optional[str] = None
-    choke_col: Optional[str] = None
-    dp_choke_col: Optional[str] = None
-    excluded_producers: Tuple[str, ...] = ()
-    anomaly_rows: Tuple[Tuple[str, str], ...] = ()
+    date_col: str | None = None
+    well_col: str | None = None
+    oil_col: str | None = None
+    water_col: str | None = None
+    water_cut_col: str | None = None
+    role_col: str | None = None
+    water_inj_col: str | None = None
+    on_stream_hrs_col: str | None = None
+    bhp_col: str | None = None
+    whp_col: str | None = None
+    wht_col: str | None = None
+    choke_col: str | None = None
+    dp_choke_col: str | None = None
+    excluded_producers: tuple[str, ...] = ()
+    anomaly_rows: tuple[tuple[str, str], ...] = ()
     min_on_stream_hrs: float = 6.0
     input_basis: str = "auto"  # "auto" | "rate" | "volume"
 
     def __post_init__(self) -> None:
         if self.input_basis not in {"auto", "rate", "volume"}:
-            raise ValueError(
-                f"Invalid input_basis={self.input_basis!r}. Expected 'auto', 'rate', or 'volume'."
-            )
+            raise ValueError(f"Invalid input_basis={self.input_basis!r}. Expected 'auto', 'rate', or 'volume'.")
         if self.min_on_stream_hrs < 0.0:
-            raise ValueError(
-                f"min_on_stream_hrs must be non-negative, got {self.min_on_stream_hrs!r}."
-            )
+            raise ValueError(f"min_on_stream_hrs must be non-negative, got {self.min_on_stream_hrs!r}.")
 
 
 @dataclass
@@ -119,8 +117,8 @@ class FieldDataset:
     inj_panel_df: pd.DataFrame
     cadence: Literal["daily", "multi_day"]
     step_days: float
-    producers: Tuple[str, ...]
-    injectors: Tuple[str, ...]
+    producers: tuple[str, ...]
+    injectors: tuple[str, ...]
     has_injectors: bool
     has_bhp: bool
     has_surface_sensors: bool
@@ -162,13 +160,13 @@ def _parse_dates_strict(series: pd.Series, label: str) -> pd.Series:
 def _resolve_col(
     df: pd.DataFrame,
     canonical: str,
-    explicit: Optional[str] = None,
+    explicit: str | None = None,
     required: bool = False,
     table_label: str = "CSV",
-) -> Optional[str]:
+) -> str | None:
     """Resolve column name via explicit override or safe case-insensitive aliases."""
     cols = list(df.columns)
-    lower_map: Dict[str, str] = {}
+    lower_map: dict[str, str] = {}
     for c in cols:
         key = str(c).strip().lower()
         lower_map.setdefault(key, c)
@@ -180,8 +178,7 @@ def _resolve_col(
         if key in lower_map:
             return lower_map[key]
         raise ValueError(
-            f"Explicit column {explicit!r} for '{canonical}' not found in {table_label}. "
-            f"Available columns: {cols}."
+            f"Explicit column {explicit!r} for '{canonical}' not found in {table_label}. Available columns: {cols}."
         )
 
     for alias in _ALIASES.get(canonical, (canonical,)):
@@ -201,9 +198,7 @@ def _check_non_negative(series: pd.Series, label: str) -> None:
     neg = np.isfinite(vals) & (vals < 0.0)
     if bool(neg.any()):
         min_val = float(np.nanmin(vals))
-        raise ValueError(
-            f"Negative value(s) detected in '{label}' (count={int(neg.sum())}, min={min_val:.4g})."
-        )
+        raise ValueError(f"Negative value(s) detected in '{label}' (count={int(neg.sum())}, min={min_val:.4g}).")
 
 
 def _check_no_duplicates(wells: pd.Series, dates: pd.Series, label: str) -> None:
@@ -211,15 +206,13 @@ def _check_no_duplicates(wells: pd.Series, dates: pd.Series, label: str) -> None
     dup_mask = tmp.duplicated(["well", "date"], keep=False)
     if bool(dup_mask.any()):
         sample = tmp.loc[dup_mask].head(3).to_dict(orient="records")
-        raise ValueError(
-            f"Duplicate (well, date) row(s) detected in {label} (count={int(dup_mask.sum())}): {sample}."
-        )
+        raise ValueError(f"Duplicate (well, date) row(s) detected in {label} (count={int(dup_mask.sum())}): {sample}.")
 
 
-def _infer_cadence(wells: pd.Series, dates: pd.Series) -> Tuple[Literal["daily", "multi_day"], float]:
+def _infer_cadence(wells: pd.Series, dates: pd.Series) -> tuple[Literal["daily", "multi_day"], float]:
     """Infer sampling cadence from median positive per-well date step in days."""
     tmp = pd.DataFrame({"well": wells.astype(str).str.strip(), "date": dates}).sort_values(["well", "date"])
-    diffs: List[np.ndarray] = []
+    diffs: list[np.ndarray] = []
     for _, grp in tmp.groupby("well", sort=False):
         d = grp["date"].to_numpy()
         if len(d) >= 2:
@@ -235,7 +228,7 @@ def _infer_cadence(wells: pd.Series, dates: pd.Series) -> Tuple[Literal["daily",
     return cadence, step_days
 
 
-def _detect_basis(input_basis: str, col_name: Optional[str]) -> str:
+def _detect_basis(input_basis: str, col_name: str | None) -> str:
     if input_basis in {"rate", "volume"}:
         return input_basis
     if col_name is not None and col_name.strip().lower() in _VOLUME_ALIASES:
@@ -304,8 +297,8 @@ def _extract_injector_frame(
 
 def load_field_csv(
     producers_csv: Path | str,
-    injectors_csv: Optional[Path | str] = None,
-    schema: Optional[FieldSchema] = None,
+    injectors_csv: Path | str | None = None,
+    schema: FieldSchema | None = None,
 ) -> FieldDataset:
     """Load and validate a generic waterflood field CSV dataset (daily or multi-day cadence).
 
@@ -327,7 +320,9 @@ def load_field_csv(
     wc_c = _resolve_col(raw_prod_in, "water_cut", cfg.water_cut_col, required=False, table_label="producers CSV")
     role_c = _resolve_col(raw_prod_in, "role", cfg.role_col, required=False, table_label="producers CSV")
     wi_c = _resolve_col(raw_prod_in, "water_inj", cfg.water_inj_col, required=False, table_label="producers CSV")
-    hrs_c = _resolve_col(raw_prod_in, "on_stream_hrs", cfg.on_stream_hrs_col, required=False, table_label="producers CSV")
+    hrs_c = _resolve_col(
+        raw_prod_in, "on_stream_hrs", cfg.on_stream_hrs_col, required=False, table_label="producers CSV"
+    )
     bhp_c = _resolve_col(raw_prod_in, "bhp", cfg.bhp_col, required=False, table_label="producers CSV")
     whp_c = _resolve_col(raw_prod_in, "whp", cfg.whp_col, required=False, table_label="producers CSV")
     wht_c = _resolve_col(raw_prod_in, "wht", cfg.wht_col, required=False, table_label="producers CSV")
@@ -347,12 +342,12 @@ def load_field_csv(
     oil_all = pd.to_numeric(raw_prod_in[oil_c], errors="coerce")
     _check_non_negative(oil_all, f"producers.{oil_c}")
 
-    wat_all: Optional[pd.Series] = None
+    wat_all: pd.Series | None = None
     if wat_c is not None:
         wat_all = pd.to_numeric(raw_prod_in[wat_c], errors="coerce")
         _check_non_negative(wat_all, f"producers.{wat_c}")
 
-    wc_all: Optional[pd.Series] = None
+    wc_all: pd.Series | None = None
     if wc_c is not None:
         wc_all = pd.to_numeric(raw_prod_in[wc_c], errors="coerce")
         wc_vals = wc_all.to_numpy(dtype=np.float64)
@@ -363,13 +358,13 @@ def load_field_csv(
                 f"min={float(np.nanmin(wc_vals)):.4g}, max={float(np.nanmax(wc_vals)):.4g})."
             )
 
-    wi_in_all: Optional[pd.Series] = None
+    wi_in_all: pd.Series | None = None
     if wi_c is not None:
         wi_in_all = pd.to_numeric(raw_prod_in[wi_c], errors="coerce")
         _check_non_negative(wi_in_all, f"producers.{wi_c}")
 
     # Partition unified CSV or load separate injectors CSV.
-    inj_rows_df: Optional[pd.DataFrame] = None
+    inj_rows_df: pd.DataFrame | None = None
     if injectors_csv is not None:
         raw_inj_in = _read_csv_checked(injectors_csv, "injectors")
         inj_rows_df = _extract_injector_frame(raw_inj_in, cfg, table_label="injectors CSV")
@@ -393,15 +388,19 @@ def load_field_csv(
                 inj_dates = dates_all.loc[inj_mask]
                 inj_wells = wells_all.loc[inj_mask]
                 _check_no_duplicates(inj_wells, inj_dates, "injectors (unified CSV)")
-                inj_rows_df = pd.DataFrame(
-                    {
-                        "DATEPRD": inj_dates.to_numpy(),
-                        "NPD_WELL_BORE_NAME": inj_wells.to_numpy(),
-                        "FLOW_KIND": "injection",
-                        "BORE_WI_VOL": wi_in_all.loc[inj_mask].fillna(0.0).to_numpy(dtype=np.float64),  # type: ignore[union-attr]
-                        "_wi_basis": _detect_basis(cfg.input_basis, wi_c),
-                    }
-                ).sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"]).reset_index(drop=True)
+                inj_rows_df = (
+                    pd.DataFrame(
+                        {
+                            "DATEPRD": inj_dates.to_numpy(),
+                            "NPD_WELL_BORE_NAME": inj_wells.to_numpy(),
+                            "FLOW_KIND": "injection",
+                            "BORE_WI_VOL": wi_in_all.loc[inj_mask].fillna(0.0).to_numpy(dtype=np.float64),  # type: ignore[union-attr]
+                            "_wi_basis": _detect_basis(cfg.input_basis, wi_c),
+                        }
+                    )
+                    .sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"])
+                    .reset_index(drop=True)
+                )
             else:
                 warnings.warn(
                     f"Unified CSV contains {int(inj_mask.sum())} injector role row(s) in '{role_c}' "
@@ -421,15 +420,19 @@ def load_field_csv(
             inj_dates = dates_all.loc[inj_mask]
             inj_wells = wells_all.loc[inj_mask]
             _check_no_duplicates(inj_wells, inj_dates, "injectors (unified CSV)")
-            inj_rows_df = pd.DataFrame(
-                {
-                    "DATEPRD": inj_dates.to_numpy(),
-                    "NPD_WELL_BORE_NAME": inj_wells.to_numpy(),
-                    "FLOW_KIND": "injection",
-                    "BORE_WI_VOL": wi_clean.loc[inj_mask].to_numpy(dtype=np.float64),
-                    "_wi_basis": _detect_basis(cfg.input_basis, wi_c),
-                }
-            ).sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"]).reset_index(drop=True)
+            inj_rows_df = (
+                pd.DataFrame(
+                    {
+                        "DATEPRD": inj_dates.to_numpy(),
+                        "NPD_WELL_BORE_NAME": inj_wells.to_numpy(),
+                        "FLOW_KIND": "injection",
+                        "BORE_WI_VOL": wi_clean.loc[inj_mask].to_numpy(dtype=np.float64),
+                        "_wi_basis": _detect_basis(cfg.input_basis, wi_c),
+                    }
+                )
+                .sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"])
+                .reset_index(drop=True)
+            )
     else:
         prod_mask = pd.Series(True, index=raw_prod_in.index)
 
@@ -447,8 +450,16 @@ def load_field_csv(
         p_dates = p_dates.loc[keep_mask].reset_index(drop=True)
         p_wells = p_wells.loc[keep_mask].reset_index(drop=True)
         p_oil = oil_all.loc[prod_mask].reset_index(drop=True).loc[keep_mask].reset_index(drop=True)
-        p_wat = wat_all.loc[prod_mask].reset_index(drop=True).loc[keep_mask].reset_index(drop=True) if wat_all is not None else None
-        p_wc = wc_all.loc[prod_mask].reset_index(drop=True).loc[keep_mask].reset_index(drop=True) if wc_all is not None else None
+        p_wat = (
+            wat_all.loc[prod_mask].reset_index(drop=True).loc[keep_mask].reset_index(drop=True)
+            if wat_all is not None
+            else None
+        )
+        p_wc = (
+            wc_all.loc[prod_mask].reset_index(drop=True).loc[keep_mask].reset_index(drop=True)
+            if wc_all is not None
+            else None
+        )
     else:
         raw_p = raw_prod_in.loc[prod_mask].reset_index(drop=True)
         p_oil = oil_all.loc[prod_mask].reset_index(drop=True)
@@ -468,7 +479,7 @@ def load_field_csv(
     else:
         on_hrs = pd.Series(np.where(p_oil.fillna(0.0) > 0.0, 24.0, 0.0), dtype=np.float64)
 
-    def _opt_num(col: Optional[str]) -> np.ndarray:
+    def _opt_num(col: str | None) -> np.ndarray:
         if col is None:
             return np.full(len(raw_p), np.nan, dtype=np.float64)
         return pd.to_numeric(raw_p[col], errors="coerce").to_numpy(dtype=np.float64)
@@ -487,12 +498,7 @@ def load_field_csv(
     else:
         assert p_wc is not None
         wc_raw_arr = p_wc.to_numpy(dtype=np.float64)
-        extreme_wc = (
-            np.isfinite(oil_raw_arr)
-            & (oil_raw_arr > 0.0)
-            & np.isfinite(wc_raw_arr)
-            & (wc_raw_arr >= 0.995)
-        )
+        extreme_wc = np.isfinite(oil_raw_arr) & (oil_raw_arr > 0.0) & np.isfinite(wc_raw_arr) & (wc_raw_arr >= 0.995)
         if np.any(extreme_wc):
             warnings.warn(
                 f"Detected {int(np.sum(extreme_wc))} row(s) with oil > 0 and water_cut >= 0.995 "
@@ -508,7 +514,9 @@ def load_field_csv(
         )
 
     on_hrs_arr = on_hrs.to_numpy(dtype=np.float64)
-    is_active_arr = ((on_hrs_arr >= cfg.min_on_stream_hrs) & np.isfinite(oil_raw_arr) & (oil_raw_arr > 0.0)).astype(float)
+    is_active_arr = ((on_hrs_arr >= cfg.min_on_stream_hrs) & np.isfinite(oil_raw_arr) & (oil_raw_arr > 0.0)).astype(
+        float
+    )
 
     if oil_basis == "volume":
         bore_oil_vol = np.where(np.isfinite(oil_raw_arr), np.maximum(oil_raw_arr, 0.0), 0.0)
@@ -554,26 +562,30 @@ def load_field_csv(
     else:
         wc_final = wc_computed
 
-    prod_df = pd.DataFrame(
-        {
-            "DATEPRD": p_dates.to_numpy(),
-            "NPD_WELL_BORE_NAME": p_wells.to_numpy(),
-            "FLOW_KIND": "production",
-            "ON_STREAM_HRS": on_hrs_arr,
-            "AVG_DOWNHOLE_PRESSURE": bhp_clean,
-            "AVG_WHP_P": whp_arr,
-            "AVG_WHT_P": wht_arr,
-            "AVG_CHOKE_SIZE_P": chk_arr,
-            "DP_CHOKE_SIZE": dp_chk_arr,
-            "BORE_OIL_VOL": bore_oil_vol,
-            "BORE_WAT_VOL": bore_wat_vol,
-            "BORE_WI_VOL": 0.0,
-            "is_active": is_active_arr,
-            "oil_24h": oil_24h,
-            "wat_24h": wat_24h,
-            "water_cut": wc_final,
-        }
-    ).sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"]).reset_index(drop=True)
+    prod_df = (
+        pd.DataFrame(
+            {
+                "DATEPRD": p_dates.to_numpy(),
+                "NPD_WELL_BORE_NAME": p_wells.to_numpy(),
+                "FLOW_KIND": "production",
+                "ON_STREAM_HRS": on_hrs_arr,
+                "AVG_DOWNHOLE_PRESSURE": bhp_clean,
+                "AVG_WHP_P": whp_arr,
+                "AVG_WHT_P": wht_arr,
+                "AVG_CHOKE_SIZE_P": chk_arr,
+                "DP_CHOKE_SIZE": dp_chk_arr,
+                "BORE_OIL_VOL": bore_oil_vol,
+                "BORE_WAT_VOL": bore_wat_vol,
+                "BORE_WI_VOL": 0.0,
+                "is_active": is_active_arr,
+                "oil_24h": oil_24h,
+                "wat_24h": wat_24h,
+                "water_cut": wc_final,
+            }
+        )
+        .sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"])
+        .reset_index(drop=True)
+    )
     prod_df["DATEPRD"] = _as_dt64_ns(prod_df["DATEPRD"])
 
     # Apply explicit anomaly masks if supplied.
@@ -593,14 +605,18 @@ def load_field_csv(
         all_max_date = max(all_max_date, inj_rows_df["DATEPRD"].max())
 
     # Build canonical producer panel (`obs_panel_df`) for multi-day cadence.
-    obs_panel_parts: List[pd.DataFrame] = []
+    obs_panel_parts: list[pd.DataFrame] = []
     for w_name, grp in prod_df.groupby("NPD_WELL_BORE_NAME", sort=True):
         g = grp.sort_values("DATEPRD").reset_index(drop=True)
         dt_arr = _compute_backward_dt_days(g["DATEPRD"], fallback_step=step_days)
         days_arr = (g["DATEPRD"] - all_min_date).dt.total_seconds().to_numpy(dtype=np.float64) / 86400.0
         if cadence == "multi_day" and oil_basis == "volume":
-            o_rate = np.maximum(g["BORE_OIL_VOL"].fillna(0.0).to_numpy(dtype=np.float64), 0.0) / np.maximum(dt_arr, 1e-6)
-            w_rate = np.maximum(g["BORE_WAT_VOL"].fillna(0.0).to_numpy(dtype=np.float64), 0.0) / np.maximum(dt_arr, 1e-6)
+            o_rate = np.maximum(g["BORE_OIL_VOL"].fillna(0.0).to_numpy(dtype=np.float64), 0.0) / np.maximum(
+                dt_arr, 1e-6
+            )
+            w_rate = np.maximum(g["BORE_WAT_VOL"].fillna(0.0).to_numpy(dtype=np.float64), 0.0) / np.maximum(
+                dt_arr, 1e-6
+            )
         else:
             o_rate = np.where(
                 g["is_active"].to_numpy(dtype=np.float64) == 1.0,
@@ -668,7 +684,7 @@ def load_field_csv(
         inj_df.index.name = "DATEPRD"
         inj_df.attrs["injector_wells"] = list(injectors)
 
-        inj_panel_parts: List[pd.DataFrame] = []
+        inj_panel_parts: list[pd.DataFrame] = []
         for iw, grp in inj_rows_df.groupby("NPD_WELL_BORE_NAME", sort=True):
             gi = grp.sort_values("DATEPRD").reset_index(drop=True)
             dt_i = _compute_backward_dt_days(gi["DATEPRD"], fallback_step=step_days)
@@ -708,9 +724,7 @@ def load_field_csv(
 
     producers = tuple(sorted(prod_df["NPD_WELL_BORE_NAME"].astype(str).unique().tolist()))
     has_bhp = bool(prod_df["AVG_DOWNHOLE_PRESSURE"].notna().any() and (prod_df["AVG_DOWNHOLE_PRESSURE"] > 0).any())
-    has_surface_sensors = bool(
-        all(prod_df[c].notna().any() for c in ("AVG_WHP_P", "AVG_WHT_P", "AVG_CHOKE_SIZE_P"))
-    )
+    has_surface_sensors = bool(all(prod_df[c].notna().any() for c in ("AVG_WHP_P", "AVG_WHT_P", "AVG_CHOKE_SIZE_P")))
 
     return FieldDataset(
         prod_df=prod_df,

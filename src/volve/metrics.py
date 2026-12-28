@@ -6,8 +6,9 @@ import hashlib
 import json
 import os
 import shutil
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 import joblib
 import numpy as np
@@ -23,7 +24,8 @@ from volve.features import (
     invert_predictions,
     slice_features_for_target,
 )
-from volve.io_utils import atomic_write_csv, atomic_write_json
+from volve.io_utils import atomic_write_csv
+from volve.io_utils import atomic_write_json as atomic_write_json
 from volve.models import (
     blend_quantile_predictions,
     predict_torch_model,
@@ -46,7 +48,7 @@ def atomic_save_joblib(obj: Any, path: Path | str) -> None:
 def atomic_save_torch_checkpoint(
     model: nn.Module,
     path: Path | str,
-    metadata: Optional[Dict[str, Any]] = None,
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -55,7 +57,7 @@ def atomic_save_torch_checkpoint(
     os.replace(tmp, p)
 
 
-def sync_artifact(local_path: Path, base_dir: Path, sync_dir: Optional[Path]) -> None:
+def sync_artifact(local_path: Path, base_dir: Path, sync_dir: Path | None) -> None:
     """Mirror a local artifact atomically to `sync_dir` preserving relative path."""
     if sync_dir is None or not local_path.exists():
         return
@@ -70,7 +72,7 @@ def sync_artifact(local_path: Path, base_dir: Path, sync_dir: Optional[Path]) ->
     os.replace(tmp, dst)
 
 
-def hydrate_artifact(local_path: Path, base_dir: Path, sync_dir: Optional[Path]) -> bool:
+def hydrate_artifact(local_path: Path, base_dir: Path, sync_dir: Path | None) -> bool:
     """Restore a missing local checkpoint from `sync_dir` if available."""
     if local_path.exists() or sync_dir is None:
         return False
@@ -88,7 +90,7 @@ def hydrate_artifact(local_path: Path, base_dir: Path, sync_dir: Optional[Path])
     return True
 
 
-def _hash_pruning_spec(spec: Optional[Dict[str, Any]]) -> str:
+def _hash_pruning_spec(spec: dict[str, Any] | None) -> str:
     """Deterministic short SHA-256 hash of a custom pruning spec for checkpoint signatures."""
     if not spec:
         return "none"
@@ -97,22 +99,22 @@ def _hash_pruning_spec(spec: Optional[Dict[str, Any]]) -> str:
 
 
 def predict_bundle_quantiles(
-    artifacts: Dict[str, Any],
+    artifacts: dict[str, Any],
     X_seq: np.ndarray,
     static_all: np.ndarray,
     X_tab: pd.DataFrame,
-    seq_names: List[str],
-    static_names: List[str],
+    seq_names: list[str],
+    static_names: list[str],
     n_wells_oh: int,
-    blend_weights: Tuple[float, float, float],
+    blend_weights: tuple[float, float, float],
     device: torch.device,
     decoupled_targets: bool = False,
     pruning_preset: str = "none",
-    oil_pruning_preset: Optional[str] = None,
-    wc_pruning_preset: Optional[str] = None,
-    custom_pruning_spec: Optional[Dict[str, Any]] = None,
-    wc_blend_weights: Optional[Tuple[float, float, float]] = None,
-) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
+    oil_pruning_preset: str | None = None,
+    wc_pruning_preset: str | None = None,
+    custom_pruning_spec: dict[str, Any] | None = None,
+    wc_blend_weights: tuple[float, float, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]:
     """Unified inference for joint, decoupled, and physics-assisted model bundles.
 
     Returns `(final_raw, gru_ens_raw, tcn_ens_raw_or_None, gbr_raw)`, each `(N, 2, Q)`.
@@ -138,7 +140,7 @@ def predict_bundle_quantiles(
         gru_w = np.sort(np.mean(gru_w_list, axis=0), axis=-1)
         gru_ens = np.stack([gru_o, gru_w], axis=1)
 
-        tcn_ens: Optional[np.ndarray] = None
+        tcn_ens: np.ndarray | None = None
         if wt > 0.0 and artifacts.get("tcn_oil_models") and artifacts.get("tcn_wc_models"):
             tcn_o_list = [predict_torch_model(m, xs_o, st_o, device)[0] for m in artifacts["tcn_oil_models"]]
             tcn_w_list = [predict_torch_model(m, xs_w, st_w, device)[0] for m in artifacts["tcn_wc_models"]]
@@ -153,7 +155,9 @@ def predict_bundle_quantiles(
         tcn_ens = None
         if wt > 0.0 and artifacts.get("tcn_models"):
             tcn_ens = np.sort(
-                np.mean([predict_torch_model(m, X_seq, static_all, device)[0] for m in artifacts["tcn_models"]], axis=0),
+                np.mean(
+                    [predict_torch_model(m, X_seq, static_all, device)[0] for m in artifacts["tcn_models"]], axis=0
+                ),
                 axis=-1,
             )
 
@@ -213,7 +217,7 @@ def winkler_interval_score(
     return float(np.mean(width + (2.0 / alpha) * (below + above)))
 
 
-def mean_well_metrics(df: pd.DataFrame, scope: str = "All") -> Dict[str, float]:
+def mean_well_metrics(df: pd.DataFrame, scope: str = "All") -> dict[str, float]:
     """Compute equal-well mean metrics over the requested regime scope."""
     sub = df if scope == "All" else df[df["regime"] == scope]
     if len(sub) == 0:
@@ -268,7 +272,7 @@ def _add_summary_rows(df: pd.DataFrame) -> pd.DataFrame:
         sub = df if reg == "All" else df[df["Regime"] == reg]
         if len(sub) == 0:
             continue
-        row: Dict[str, Any] = {"Well": label, "Regime": reg}
+        row: dict[str, Any] = {"Well": label, "Regime": reg}
         for c in num_cols:
             vals = sub[c].to_numpy(dtype=np.float64)
             row[c] = float(np.nanmean(vals)) if np.isfinite(vals).any() else float("nan")
@@ -278,10 +282,10 @@ def _add_summary_rows(df: pd.DataFrame) -> pd.DataFrame:
 
 def build_test_scoreboard(
     out_df: pd.DataFrame,
-    all_seed_oil_p50: Optional[np.ndarray] = None,
-    extra_oil_cols: Optional[Dict[str, str]] = None,
-    extra_wc_cols: Optional[Dict[str, str]] = None,
-    in_sample_oil_by_well: Optional[Dict[str, np.ndarray]] = None,
+    all_seed_oil_p50: np.ndarray | None = None,
+    extra_oil_cols: dict[str, str] | None = None,
+    extra_wc_cols: dict[str, str] | None = None,
+    in_sample_oil_by_well: dict[str, np.ndarray] | None = None,
 ) -> pd.DataFrame:
     """Build per-well + regime summary scoreboard for raw quantile forecasts."""
     order = out_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
@@ -290,7 +294,7 @@ def build_test_scoreboard(
         m_w = (out_df["well"] == name).to_numpy()
         te = out_df.loc[m_w]
         avg_oil = max(float(te["oil_actual"].mean()), 1e-6)
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "Well": name,
             "Regime": te["regime"].iloc[0],
             "Oil Naive (%)": mean_absolute_error(te["oil_actual"], te["anchor_oil"]) / avg_oil * 100.0,
@@ -342,12 +346,20 @@ def build_calibration_scoreboard(cal_df: pd.DataFrame) -> pd.DataFrame:
                 "Regime": g["regime"].iloc[0],
                 "Oil Naive (%)": mean_absolute_error(g["oil_actual"], g["anchor_oil"]) / avg_o * 100.0,
                 "Oil P50 (%)": mean_absolute_error(g["oil_actual"], g["oil_P50_mid"]) / avg_o * 100.0,
-                "Oil Cov Raw (%)": ((g["oil_actual"] >= g["oil_P90_low"]) & (g["oil_actual"] <= g["oil_P10_high"])).mean() * 100.0,
-                "Oil Cov CQR (%)": ((g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])).mean() * 100.0,
+                "Oil Cov Raw (%)": (
+                    (g["oil_actual"] >= g["oil_P90_low"]) & (g["oil_actual"] <= g["oil_P10_high"])
+                ).mean()
+                * 100.0,
+                "Oil Cov CQR (%)": (
+                    (g["oil_actual"] >= g["oil_P90_cal"]) & (g["oil_actual"] <= g["oil_P10_cal"])
+                ).mean()
+                * 100.0,
                 "Oil Width Raw (Sm3/d)": (g["oil_P10_high"] - g["oil_P90_low"]).mean(),
                 "Oil Width CQR (Sm3/d)": (g["oil_P10_cal"] - g["oil_P90_cal"]).mean(),
-                "WC Cov Raw (%)": ((g["wc_actual"] >= g["wc_P90_low"]) & (g["wc_actual"] <= g["wc_P10_high"])).mean() * 100.0,
-                "WC Cov CQR (%)": ((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean() * 100.0,
+                "WC Cov Raw (%)": ((g["wc_actual"] >= g["wc_P90_low"]) & (g["wc_actual"] <= g["wc_P10_high"])).mean()
+                * 100.0,
+                "WC Cov CQR (%)": ((g["wc_actual"] >= g["wc_P90_cal"]) & (g["wc_actual"] <= g["wc_P10_cal"])).mean()
+                * 100.0,
                 "WC Width Raw (pts)": (g["wc_P10_high"] - g["wc_P90_low"]).mean() * 100.0,
                 "WC Width CQR (pts)": (g["wc_P10_cal"] - g["wc_P90_cal"]).mean() * 100.0,
             }
@@ -361,7 +373,7 @@ def block_bootstrap_ci(
     block_days: int = 7,
     n_boot: int = 500,
     seed: int = 42,
-) -> Tuple[float, float, float]:
+) -> tuple[float, float, float]:
     """Compute point estimate and weekly block-bootstrap 95% CI."""
     point = float(metric_fn(df))
     if len(df) == 0:
@@ -385,6 +397,7 @@ def block_bootstrap_ci(
 
 def compute_bootstrap_summary(cal_df: pd.DataFrame, n_boot: int = 500) -> pd.DataFrame:
     """Compute 95% weekly block-bootstrap CIs on key blind-test metrics."""
+
     def _oil_err(g: pd.DataFrame) -> float:
         return mean_well_metrics(g, "All")["oil_p50_pct"]
 
@@ -439,7 +452,7 @@ def _preds_to_df(
     pred_q_raw: np.ndarray,
     target_mode: str,
     wc_target_mode: str = "anchor_delta",
-    wc_residual_bound: Optional[float] = None,
+    wc_residual_bound: float | None = None,
 ) -> pd.DataFrame:
     arr = np.sort(np.asarray(pred_q_raw, dtype=np.float64), axis=-1)
     oil_q, wc_q = invert_predictions(
@@ -449,21 +462,36 @@ def _preds_to_df(
         wc_target_mode=wc_target_mode,
         wc_residual_bound=wc_residual_bound,
     )
-    out = meta_sub[
-        ["well", "target_date", "lag_date", "oil_actual", "wc_actual", "anchor_oil", "anchor_wc", "last_oil", "last_wc"]
-    ].copy().reset_index(drop=True)
+    out = (
+        meta_sub[
+            [
+                "well",
+                "target_date",
+                "lag_date",
+                "oil_actual",
+                "wc_actual",
+                "anchor_oil",
+                "anchor_wc",
+                "last_oil",
+                "last_wc",
+            ]
+        ]
+        .copy()
+        .reset_index(drop=True)
+    )
     out.insert(1, "regime", regimes_sub.to_numpy())
     for q_idx, label in enumerate(["P90_low", "P50_mid", "P10_high"]):
         out[f"oil_{label}"] = oil_q[:, q_idx]
         out[f"wc_{label}"] = wc_q[:, q_idx]
     return out
 
+
 def summarize_cqr_dataframe(
     cal_df: pd.DataFrame,
     split_label: str,
     mode_label: str,
     alpha: float = 0.20,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Summarize equal-well CQR+ACI coverage, width, Winkler score, and 15/9-F-11 tail behavior."""
     o_covs, o_widths, o_wks = [], [], []
     w_covs, w_widths, w_wks = [], [], []
@@ -505,7 +533,7 @@ def summarize_cqr_dataframe(
 
 def compare_cqr_modes(
     pred_df: pd.DataFrame,
-    warmup_df: Optional[pd.DataFrame],
+    warmup_df: pd.DataFrame | None,
     cfg: PipelineConfig,
     split_label: str,
 ) -> pd.DataFrame:

@@ -65,10 +65,24 @@ def test_cqr_aci_strictly_causal_no_future_peek(asymmetric, use_warmup):
     pred_mut.loc[fut, "wc_actual"] = 1.0 - pred_mut.loc[fut, "wc_actual"]
 
     cal_orig = apply_causal_cqr_aci(
-        pred, horizon_days=h, min_hist=20, max_hist=60, use_aci=True, aci_gamma=0.03, warmup_df=warm, asymmetric=asymmetric
+        pred,
+        horizon_days=h,
+        min_hist=20,
+        max_hist=60,
+        use_aci=True,
+        aci_gamma=0.03,
+        warmup_df=warm,
+        asymmetric=asymmetric,
     )
     cal_mut = apply_causal_cqr_aci(
-        pred_mut, horizon_days=h, min_hist=20, max_hist=60, use_aci=True, aci_gamma=0.03, warmup_df=warm, asymmetric=asymmetric
+        pred_mut,
+        horizon_days=h,
+        min_hist=20,
+        max_hist=60,
+        use_aci=True,
+        aci_gamma=0.03,
+        warmup_df=warm,
+        asymmetric=asymmetric,
     )
 
     # Strictly before t0 + H, outcome mutations strictly after t0 cannot have resolved yet
@@ -144,8 +158,12 @@ def test_asymmetric_cqr_isolates_one_sided_miss():
     # Pure downside misses: actual drops to 550, never exceeds P50
     df["oil_actual"] = 550.0
 
-    cal_sym = apply_causal_cqr_aci(df, horizon_days=30, min_hist=15, max_hist=60, use_aci=True, aci_gamma=0.02, asymmetric=False)
-    cal_asym = apply_causal_cqr_aci(df, horizon_days=30, min_hist=15, max_hist=60, use_aci=True, aci_gamma=0.02, asymmetric=True)
+    cal_sym = apply_causal_cqr_aci(
+        df, horizon_days=30, min_hist=15, max_hist=60, use_aci=True, aci_gamma=0.02, asymmetric=False
+    )
+    cal_asym = apply_causal_cqr_aci(
+        df, horizon_days=30, min_hist=15, max_hist=60, use_aci=True, aci_gamma=0.02, asymmetric=True
+    )
 
     tail = slice(70, 120)
     assert cal_asym["oil_P90_cal"].iloc[tail].mean() < 700.0
@@ -353,9 +371,7 @@ def test_portfolio_mc_adversarial_wide_band_no_p50_collapse(method):
     te_wide["oil_P90_cal"] = 1.0
     te_wide["oil_P10_cal"] = 990000.0
 
-    sum_df, _ = simulate_correlated_cumulative_oil(
-        te_wide, oof_df, n_sims=1200, seed=42, method=method, block_days=14
-    )
+    sum_df, _ = simulate_correlated_cumulative_oil(te_wide, oof_df, n_sims=1200, seed=42, method=method, block_days=14)
     assert (sum_df["P90_mc (kSm3)"] <= sum_df["P50_mc (kSm3)"]).all()
     assert (sum_df["P50_mc (kSm3)"] <= sum_df["P10_mc (kSm3)"]).all()
     assert (sum_df["P50_Drift (%)"].abs() < 5.0).all(), (
@@ -413,8 +429,12 @@ def test_cqr_aci_max_oil_cap_and_causal_score_mask(asymmetric):
         oil_score_mask_col="oil_score_valid",
     )
     chk = cal_masked["target_date"] < (t0 + pd.Timedelta(days=30))
-    np.testing.assert_array_equal(cal_masked.loc[chk, "oil_P90_cal"].to_numpy(), cal_mut.loc[chk, "oil_P90_cal"].to_numpy())
-    np.testing.assert_array_equal(cal_masked.loc[chk, "oil_P10_cal"].to_numpy(), cal_mut.loc[chk, "oil_P10_cal"].to_numpy())
+    np.testing.assert_array_equal(
+        cal_masked.loc[chk, "oil_P90_cal"].to_numpy(), cal_mut.loc[chk, "oil_P90_cal"].to_numpy()
+    )
+    np.testing.assert_array_equal(
+        cal_masked.loc[chk, "oil_P10_cal"].to_numpy(), cal_mut.loc[chk, "oil_P10_cal"].to_numpy()
+    )
 
 
 def test_portfolio_mc_causal_only_no_right_boundary_leakage():
@@ -458,9 +478,7 @@ def test_portfolio_mc_causal_only_no_right_boundary_leakage():
 
     # M1: >= 40 prior rows spread across only 25 calendar days (< 30) must be skipped
     all_dates = sorted(oof_df["target_date"].unique())
-    df_25_plus_7 = oof_df[
-        oof_df["target_date"].isin(all_dates[:25] + all_dates[25:32])
-    ].copy()
+    df_25_plus_7 = oof_df[oof_df["target_date"].isin(all_dates[:25] + all_dates[25:32])].copy()
     # Prior rows before window_start=all_dates[25]: 25 days * 3 wells = 75 rows (>= 40), only 25 unique dates (< 30)
     val_25 = validate_portfolio_mc_calibration(
         df_25_plus_7,
@@ -474,9 +492,7 @@ def test_portfolio_mc_causal_only_no_right_boundary_leakage():
     assert len(val_25) == 0
 
     # Expanding to 31 prior calendar days (>= 30) allows the window through
-    df_31_plus_7 = oof_df[
-        oof_df["target_date"].isin(all_dates[:38])
-    ].copy()
+    df_31_plus_7 = oof_df[oof_df["target_date"].isin(all_dates[:38])].copy()
     val_31 = validate_portfolio_mc_calibration(
         df_31_plus_7,
         window_days=(7,),
@@ -555,7 +571,9 @@ def _make_coupled_calendar_frames(seed: int = 202):
         n_t = len(te_d)
         r_hat_t = np.full(n_t, base * 0.95)
         u_hat_t = np.full(n_t, 0.60 if wi == 2 else 0.92)
-        u_act_t = np.clip(rng.choice([0.0, 0.9, 1.0], size=n_t, p=[0.35, 0.15, 0.50] if wi == 2 else [0.08, 0.12, 0.80]), 0.0, 1.0)
+        u_act_t = np.clip(
+            rng.choice([0.0, 0.9, 1.0], size=n_t, p=[0.35, 0.15, 0.50] if wi == 2 else [0.08, 0.12, 0.80]), 0.0, 1.0
+        )
         te_parts.append(
             pd.DataFrame(
                 {
@@ -683,10 +701,34 @@ def test_calendar_mc_full_uptime_history_bias_and_method_selector():
     # select_calendar_mc_method must prefer method with mean(|P50 Drift|) <= 2.5% over out-of-drift method
     fake_val = pd.DataFrame(
         [
-            {"Uptime Method": "markov_turnaround", "Window (days)": 30, "MC Cov 80 (%)": 80.0, "MC Winkler (kSm3)": 80.0, "Mean P50 Drift (%)": -4.0},
-            {"Uptime Method": "markov_turnaround", "Window (days)": 90, "MC Cov 80 (%)": 80.0, "MC Winkler (kSm3)": 100.0, "Mean P50 Drift (%)": -2.0},
-            {"Uptime Method": "moving_block_uptime", "Window (days)": 30, "MC Cov 80 (%)": 72.0, "MC Winkler (kSm3)": 95.0, "Mean P50 Drift (%)": -1.5},
-            {"Uptime Method": "moving_block_uptime", "Window (days)": 90, "MC Cov 80 (%)": 78.0, "MC Winkler (kSm3)": 110.0, "Mean P50 Drift (%)": 0.5},
+            {
+                "Uptime Method": "markov_turnaround",
+                "Window (days)": 30,
+                "MC Cov 80 (%)": 80.0,
+                "MC Winkler (kSm3)": 80.0,
+                "Mean P50 Drift (%)": -4.0,
+            },
+            {
+                "Uptime Method": "markov_turnaround",
+                "Window (days)": 90,
+                "MC Cov 80 (%)": 80.0,
+                "MC Winkler (kSm3)": 100.0,
+                "Mean P50 Drift (%)": -2.0,
+            },
+            {
+                "Uptime Method": "moving_block_uptime",
+                "Window (days)": 30,
+                "MC Cov 80 (%)": 72.0,
+                "MC Winkler (kSm3)": 95.0,
+                "Mean P50 Drift (%)": -1.5,
+            },
+            {
+                "Uptime Method": "moving_block_uptime",
+                "Window (days)": 90,
+                "MC Cov 80 (%)": 78.0,
+                "MC Winkler (kSm3)": 110.0,
+                "Mean P50 Drift (%)": 0.5,
+            },
         ]
     )
     assert select_calendar_mc_method(fake_val) == "moving_block_uptime"
@@ -701,9 +743,7 @@ def test_portfolio_mc_zero_p50_produces_no_phantom_oil(method):
         te_zero.loc[z_mask, col] = 0.0
     te_zero.loc[z_mask, "oil_actual"] = 0.0
 
-    sum_df, _ = simulate_correlated_cumulative_oil(
-        te_zero, oof_df, n_sims=300, seed=42, method=method, block_days=14
-    )
+    sum_df, _ = simulate_correlated_cumulative_oil(te_zero, oof_df, n_sims=300, seed=42, method=method, block_days=14)
     z_row = sum_df.loc[sum_df["Well"] == "15/9-F-14"].iloc[0]
     assert z_row["P90_mc (kSm3)"] == 0.0
     assert z_row["P50_mc (kSm3)"] == 0.0
@@ -765,9 +805,7 @@ def test_dynamic_oil_log_floor_and_stripper_well_mc():
     np.testing.assert_allclose(np.exp(mid_log), 0.4, rtol=1e-6)
     assert np.all(sig_lo > 0.02) and np.all(sig_hi > 0.02)
 
-    sum_df, _ = simulate_correlated_cumulative_oil(
-        te_strip, oof_strip, n_sims=500, seed=42, method="gaussian_ar1"
-    )
+    sum_df, _ = simulate_correlated_cumulative_oil(te_strip, oof_strip, n_sims=500, seed=42, method="gaussian_ar1")
     row = sum_df.loc[sum_df["Well"] == "STRIP-1"].iloc[0]
     p50_expected = 0.4 * len(te_d) / 1000.0
     assert row["P50_daily_sum (kSm3)"] == pytest.approx(p50_expected, rel=1e-9)

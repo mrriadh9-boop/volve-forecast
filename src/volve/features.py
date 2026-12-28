@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import joblib
 import numpy as np
@@ -122,13 +122,13 @@ class HorizonDataset:
     static_raw: np.ndarray
     X_tab: pd.DataFrame
     meta: pd.DataFrame
-    seq_feature_names: List[str]
-    binary_seq_indices: List[int]
-    static_feature_names: List[str]
-    scale_static_indices: List[int]
+    seq_feature_names: list[str]
+    binary_seq_indices: list[int]
+    static_feature_names: list[str]
+    scale_static_indices: list[int]
     horizon_days: int
     feature_set: str
-    well_names: List[str]
+    well_names: list[str]
 
 
 @dataclass(frozen=True)
@@ -137,23 +137,23 @@ class TargetFeatureSlice:
 
     target: str
     pruning_preset: str
-    seq_idx: List[int]
-    static_idx: List[int]
-    seq_names: List[str]
-    static_names: List[str]
-    tab_cols: List[str]
+    seq_idx: list[int]
+    static_idx: list[int]
+    seq_names: list[str]
+    static_names: list[str]
+    tab_cols: list[str]
 
 
 def build_target_feature_slices(
-    seq_names: List[str],
-    static_names: List[str],
+    seq_names: list[str],
+    static_names: list[str],
     n_wells_oh: int,
-    tab_cols: List[str],
+    tab_cols: list[str],
     pruning_preset: str = "none",
-    oil_pruning_preset: Optional[str] = None,
-    wc_pruning_preset: Optional[str] = None,
-    custom_pruning_spec: Optional[Dict[str, Any]] = None,
-) -> Dict[str, TargetFeatureSlice]:
+    oil_pruning_preset: str | None = None,
+    wc_pruning_preset: str | None = None,
+    custom_pruning_spec: dict[str, Any] | None = None,
+) -> dict[str, TargetFeatureSlice]:
     """Build strictly causal target-specific feature slices preserving leading well one-hot columns."""
     preset_map = {
         "oil": oil_pruning_preset or pruning_preset,
@@ -180,11 +180,8 @@ def build_target_feature_slices(
                         f"got {list(entries)!r}."
                     )
         elif p_name not in PRUNING_PRESETS:
-            raise ValueError(
-                f"Unsupported pruning_preset for {t_name}: {p_name!r}. "
-                f"Expected one of {valid_names}."
-            )
-    slices: Dict[str, TargetFeatureSlice] = {}
+            raise ValueError(f"Unsupported pruning_preset for {t_name}: {p_name!r}. Expected one of {valid_names}.")
+    slices: dict[str, TargetFeatureSlice] = {}
     for target in ("oil", "wc"):
         p_name = preset_map[target]
         if p_name == "cv_derived":
@@ -203,9 +200,7 @@ def build_target_feature_slices(
 
         kept_stat_rel = [i for i, n in enumerate(static_names) if n not in drop_static]
         static_idx = list(range(n_wells_oh)) + [n_wells_oh + i for i in kept_stat_rel]
-        kept_stat_names = [f"well_oh_{i}" for i in range(n_wells_oh)] + [
-            static_names[i] for i in kept_stat_rel
-        ]
+        kept_stat_names = [f"well_oh_{i}" for i in range(n_wells_oh)] + [static_names[i] for i in kept_stat_rel]
 
         kept_tab = [c for c in tab_cols if (c == "well_id") or (c not in drop_tab)]
 
@@ -230,7 +225,7 @@ def slice_features_for_target(
     static_all: np.ndarray,
     X_tab: pd.DataFrame,
     target_slice: TargetFeatureSlice,
-) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
     """Slice scaled `(X_seq, static_all, X_tab)` strictly post-scaling for a single target."""
     return (
         X_seq[:, :, target_slice.seq_idx],
@@ -239,7 +234,7 @@ def slice_features_for_target(
     )
 
 
-def _causal_cyclic_arrays(is_act_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _causal_cyclic_arrays(is_act_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Compute strictly causal days_since_restart and prev_shutin_len arrays."""
     n = len(is_act_arr)
     dsr = np.zeros(n, dtype=np.float32)
@@ -280,16 +275,16 @@ def _causal_days_since_peak(series_arr: np.ndarray) -> np.ndarray:
 
 def _resolve_physics_models_for_v3(
     prod_filtered: pd.DataFrame,
-    inj_df: Optional[pd.DataFrame],
-    crmp_model: Optional[Any],
-    koval_model: Optional[Any],
-    physics_fit_cutoff: Optional[str],
+    inj_df: pd.DataFrame | None,
+    crmp_model: Any | None,
+    koval_model: Any | None,
+    physics_fit_cutoff: str | None,
     horizon_days: int,
     min_on_stream_hrs: float,
     crmp_refine_tau: bool = False,
     koval_throughput_mode: str = "produced_liquid",
     koval_k_ridge: float = 0.0,
-) -> Tuple[Any, Any, Dict[str, pd.DataFrame]]:
+) -> tuple[Any, Any, dict[str, pd.DataFrame]]:
     """Validate zero-leakage preconditions and compute causal CRMP+Koval daily tables."""
     from volve.physics import CRMPModel, KovalFractionalFlowModel, compute_crmp_features
 
@@ -301,9 +296,7 @@ def _resolve_physics_models_for_v3(
                 "feature_set='v3_crm_physics' requires either pre-fitted `(crmp_model, koval_model)` "
                 "or an explicit `physics_fit_cutoff` to prevent full-series leakage."
             )
-        crmp_model = CRMPModel(refine_tau=crmp_refine_tau).fit(
-            prod_filtered, inj_df, fit_cutoff=physics_fit_cutoff
-        )
+        crmp_model = CRMPModel(refine_tau=crmp_refine_tau).fit(prod_filtered, inj_df, fit_cutoff=physics_fit_cutoff)
         koval_model = KovalFractionalFlowModel(
             throughput_mode=koval_throughput_mode,
             k_ridge=koval_k_ridge,
@@ -329,7 +322,7 @@ def _row_crmp_koval_features_with_pred(
     cum_liq_lag: float,
     crmp_model: Any,
     koval_model: Any,
-) -> Tuple[float, float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, float]:
     """Row-level strictly causal `(crm_eff_inj, crm_vrr_30d, crm_log_oil_ratio, koval_wc_delta, koval_wc_resid, koval_wc_pred)`."""
     anc_o = max(0.0, float(anchor_oil))
     anc_w = float(np.clip(anchor_wc, 0.0, 0.999))
@@ -365,9 +358,9 @@ def _prepare_well_daily_feature_arrays(
     min_on_stream_hrs: float,
     use_v2: bool,
     use_v3: bool,
-    phys_daily_map: Dict[str, pd.DataFrame],
+    phys_daily_map: dict[str, pd.DataFrame],
     include_inf_fallbacks: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Build daily reindexed frame and strictly causal feature arrays for a single well."""
     active_dates = grp.loc[grp["BORE_OIL_VOL"] > 0, "DATEPRD"]
     first_oil = active_dates.min()
@@ -418,7 +411,7 @@ def _prepare_well_daily_feature_arrays(
     log_dsr = np.log1p(dsr)
     log_psl = np.log1p(psl)
 
-    arrs: Dict[str, Any] = {
+    arrs: dict[str, Any] = {
         "idx": idx,
         "is_act_arr": is_act_arr,
         "on_hrs_arr": on_hrs_arr,
@@ -480,7 +473,9 @@ def _prepare_well_daily_feature_arrays(
             0.0,
         ).astype(np.float64)
         arrs["wc_30d_arr"] = wc_raw.dropna().rolling(30, min_periods=5).median().reindex(idx).to_numpy(dtype=np.float64)
-        arrs["oil_std_30d_arr"] = oil_raw.dropna().rolling(30, min_periods=5).std().reindex(idx).to_numpy(dtype=np.float64)
+        arrs["oil_std_30d_arr"] = (
+            oil_raw.dropna().rolling(30, min_periods=5).std().reindex(idx).to_numpy(dtype=np.float64)
+        )
         arrs["whp_std_14d_arr"] = whp_ff.rolling(14, min_periods=2).std().fillna(0.0).to_numpy(dtype=np.float64)
 
     if use_v3:
@@ -495,7 +490,7 @@ def _prepare_well_daily_feature_arrays(
 
 
 def _assemble_window_sample(
-    arrs: Dict[str, Any],
+    arrs: dict[str, Any],
     pos: int,
     lag_pos: int,
     horizon_days: int,
@@ -507,7 +502,7 @@ def _assemble_window_sample(
     crmp_model: Any,
     koval_model: Any,
     used_fallback: bool = False,
-) -> Tuple[np.ndarray, List[float], List[float], float, float, float, float, Optional[float]]:
+) -> tuple[np.ndarray, list[float], list[float], float, float, float, float, float | None]:
     """Assemble causal sequence tensor, static/tabular rows, and anchors for one target index."""
     anchor_oil = float(arrs["oil_7d_arr"][lag_pos])
     anchor_wc = float(arrs["wc_7d_arr"][lag_pos])
@@ -547,24 +542,28 @@ def _assemble_window_sample(
         arrs["pdg_miss_arr"][w_s:w_e],
     ]
     if use_v2:
-        channels.extend([
-            arrs["delta_whp_7d"][w_s:w_e],
-            arrs["delta_chk_7d"][w_s:w_e],
-            arrs["chk_vol_14d"][w_s:w_e],
-            arrs["dp_choke_arr"][w_s:w_e],
-            arrs["cum_wor_log"][w_s:w_e],
-            arrs["days_since_peak_log"][w_s:w_e],
-            arrs["ratio_to_peak_log"][w_s:w_e],
-            arrs["shut_in_90d_arr"][w_s:w_e],
-            arrs["restart_transient"][w_s:w_e],
-        ])
+        channels.extend(
+            [
+                arrs["delta_whp_7d"][w_s:w_e],
+                arrs["delta_chk_7d"][w_s:w_e],
+                arrs["chk_vol_14d"][w_s:w_e],
+                arrs["dp_choke_arr"][w_s:w_e],
+                arrs["cum_wor_log"][w_s:w_e],
+                arrs["days_since_peak_log"][w_s:w_e],
+                arrs["ratio_to_peak_log"][w_s:w_e],
+                arrs["shut_in_90d_arr"][w_s:w_e],
+                arrs["restart_transient"][w_s:w_e],
+            ]
+        )
     if use_v3:
-        channels.extend([
-            arrs["p_eff_inj"][w_s:w_e],
-            arrs["p_vrr"][w_s:w_e],
-            arrs["p_log_ratio"][w_s:w_e],
-            arrs["p_wc_delta"][w_s:w_e],
-        ])
+        channels.extend(
+            [
+                arrs["p_eff_inj"][w_s:w_e],
+                arrs["p_vrr"][w_s:w_e],
+                arrs["p_log_ratio"][w_s:w_e],
+                arrs["p_wc_delta"][w_s:w_e],
+            ]
+        )
 
     seq = np.stack(channels, axis=-1).astype(np.float32)
 
@@ -624,31 +623,35 @@ def _assemble_window_sample(
         o_std30 = arrs["oil_std_30d_arr"][lag_pos]
         o_std_rel = float(o_std30 / max(anchor_oil, 1.0)) if np.isfinite(o_std30) else 0.0
 
-        stat_row.extend([
-            float(arrs["chk_vol_14d"][lag_pos]),
-            dp_chk_val,
-            float(arrs["cum_wor_log"][lag_pos]),
-            float(arrs["days_since_peak_log"][lag_pos]),
-            float(arrs["ratio_to_peak_log"][lag_pos]),
-            float(arrs["shut_in_90d_arr"][lag_pos]),
-            float(arrs["restart_transient"][lag_pos]),
-        ])
-        tab_row.extend([
-            float(arrs["delta_whp_7d"][lag_pos]),
-            float(arrs["delta_chk_7d"][lag_pos]),
-            float(arrs["chk_vol_14d"][lag_pos]),
-            dp_choke_arr[lag_pos],
-            float(arrs["cum_wor_log"][lag_pos]),
-            float(arrs["days_since_peak_log"][lag_pos]),
-            float(arrs["ratio_to_peak_log"][lag_pos]),
-            float(arrs["shut_in_90d_arr"][lag_pos]),
-            float(arrs["restart_transient"][lag_pos]),
-            wc_trend,
-            o_std_rel,
-            float(arrs["whp_std_14d_arr"][lag_pos]),
-        ])
+        stat_row.extend(
+            [
+                float(arrs["chk_vol_14d"][lag_pos]),
+                dp_chk_val,
+                float(arrs["cum_wor_log"][lag_pos]),
+                float(arrs["days_since_peak_log"][lag_pos]),
+                float(arrs["ratio_to_peak_log"][lag_pos]),
+                float(arrs["shut_in_90d_arr"][lag_pos]),
+                float(arrs["restart_transient"][lag_pos]),
+            ]
+        )
+        tab_row.extend(
+            [
+                float(arrs["delta_whp_7d"][lag_pos]),
+                float(arrs["delta_chk_7d"][lag_pos]),
+                float(arrs["chk_vol_14d"][lag_pos]),
+                dp_choke_arr[lag_pos],
+                float(arrs["cum_wor_log"][lag_pos]),
+                float(arrs["days_since_peak_log"][lag_pos]),
+                float(arrs["ratio_to_peak_log"][lag_pos]),
+                float(arrs["shut_in_90d_arr"][lag_pos]),
+                float(arrs["restart_transient"][lag_pos]),
+                wc_trend,
+                o_std_rel,
+                float(arrs["whp_std_14d_arr"][lag_pos]),
+            ]
+        )
 
-    koval_wc_pred_val: Optional[float] = None
+    koval_wc_pred_val: float | None = None
     if use_v3:
         r_eff, r_vrr, r_lr, r_wcd, r_wcr, r_wcp = _row_crmp_koval_features_with_pred(
             name,
@@ -678,11 +681,11 @@ def build_horizon_dataset(
     lag_tolerance_days: int = 10,
     min_well_samples: int = 100,
     min_on_stream_hrs: float = 6.0,
-    excluded_producers: Tuple[str, ...] = ("15/9-F-5",),
-    inj_df: Optional[pd.DataFrame] = None,
-    crmp_model: Optional[Any] = None,
-    koval_model: Optional[Any] = None,
-    physics_fit_cutoff: Optional[str] = None,
+    excluded_producers: tuple[str, ...] = ("15/9-F-5",),
+    inj_df: pd.DataFrame | None = None,
+    crmp_model: Any | None = None,
+    koval_model: Any | None = None,
+    physics_fit_cutoff: str | None = None,
     crmp_refine_tau: bool = False,
     koval_throughput_mode: str = "produced_liquid",
     koval_k_ridge: float = 0.0,
@@ -711,13 +714,13 @@ def build_horizon_dataset(
     )
     tab_cols = list(V1_TAB_COLS) + extra_tab
 
-    x_seq_list: List[np.ndarray] = []
-    static_list: List[List[float]] = []
-    tab_list: List[List[float]] = []
-    meta_list: List[Dict[str, object]] = []
+    x_seq_list: list[np.ndarray] = []
+    static_list: list[list[float]] = []
+    tab_list: list[list[float]] = []
+    meta_list: list[dict[str, object]] = []
 
     prod_filtered = prod_all[~prod_all["NPD_WELL_BORE_NAME"].isin(excluded_producers)]
-    phys_daily_map: Dict[str, pd.DataFrame] = {}
+    phys_daily_map: dict[str, pd.DataFrame] = {}
     if use_v3:
         crmp_model, koval_model, phys_daily_map = _resolve_physics_models_for_v3(
             prod_filtered,
@@ -758,10 +761,10 @@ def build_horizon_dataset(
         chk_arr = arrs["chk_arr"]
         shut_in_30d_arr = arrs["shut_in_30d_arr"]
 
-        w_seq: List[np.ndarray] = []
-        w_stat: List[List[float]] = []
-        w_tab: List[List[float]] = []
-        w_meta: List[Dict[str, object]] = []
+        w_seq: list[np.ndarray] = []
+        w_stat: list[list[float]] = []
+        w_tab: list[list[float]] = []
+        w_meta: list[dict[str, object]] = []
 
         start_pos = horizon_days + seq_len - 1
         for pos in range(start_pos, len(idx)):
@@ -871,11 +874,11 @@ def build_calendar_stage2_dataset(
     lag_tolerance_days: int = 10,
     min_well_samples: int = 100,
     min_on_stream_hrs: float = 6.0,
-    excluded_producers: Tuple[str, ...] = ("15/9-F-5",),
-    inj_df: Optional[pd.DataFrame] = None,
-    crmp_model: Optional[Any] = None,
-    koval_model: Optional[Any] = None,
-    physics_fit_cutoff: Optional[str] = None,
+    excluded_producers: tuple[str, ...] = ("15/9-F-5",),
+    inj_df: pd.DataFrame | None = None,
+    crmp_model: Any | None = None,
+    koval_model: Any | None = None,
+    physics_fit_cutoff: str | None = None,
     crmp_refine_tau: bool = False,
     koval_throughput_mode: str = "produced_liquid",
     koval_k_ridge: float = 0.0,
@@ -902,13 +905,13 @@ def build_calendar_stage2_dataset(
     )
     tab_cols = list(V1_TAB_COLS) + extra_tab
 
-    x_seq_list: List[np.ndarray] = []
-    static_list: List[List[float]] = []
-    tab_list: List[List[float]] = []
-    meta_list: List[Dict[str, object]] = []
+    x_seq_list: list[np.ndarray] = []
+    static_list: list[list[float]] = []
+    tab_list: list[list[float]] = []
+    meta_list: list[dict[str, object]] = []
 
     prod_filtered = prod_all[~prod_all["NPD_WELL_BORE_NAME"].isin(excluded_producers)]
-    phys_daily_map: Dict[str, pd.DataFrame] = {}
+    phys_daily_map: dict[str, pd.DataFrame] = {}
     if use_v3:
         crmp_model, koval_model, phys_daily_map = _resolve_physics_models_for_v3(
             prod_filtered,
@@ -951,10 +954,10 @@ def build_calendar_stage2_dataset(
         chk_arr = arrs["chk_arr"]
         shut_in_30d_arr = arrs["shut_in_30d_arr"]
 
-        w_seq: List[np.ndarray] = []
-        w_stat: List[List[float]] = []
-        w_tab: List[List[float]] = []
-        w_meta: List[Dict[str, object]] = []
+        w_seq: list[np.ndarray] = []
+        w_stat: list[list[float]] = []
+        w_tab: list[list[float]] = []
+        w_meta: list[dict[str, object]] = []
 
         start_pos = horizon_days + seq_len - 1
         for pos in range(start_pos, len(idx)):
@@ -965,7 +968,7 @@ def build_calendar_stage2_dataset(
             valid = np.where(np.isfinite(recent))[0]
 
             used_fallback = False
-            lag_pos: Optional[int] = None
+            lag_pos: int | None = None
             if len(valid) > 0:
                 cand_pos = lag_lo + int(valid[-1])
                 if (
@@ -1063,7 +1066,7 @@ def build_calendar_stage2_dataset(
     )
 
 
-def _resolve_wc_bound(wc_target_mode: str, wc_residual_bound: Optional[float]) -> Optional[float]:
+def _resolve_wc_bound(wc_target_mode: str, wc_residual_bound: float | None) -> float | None:
     """Validate and resolve symmetric water-cut residual bound (default 0.15 for koval_residual_bounded)."""
     if wc_residual_bound is not None:
         bound = float(wc_residual_bound)
@@ -1093,7 +1096,7 @@ def make_targets(
     meta: pd.DataFrame,
     target_mode: str = "median_log",
     wc_target_mode: str = "anchor_delta",
-    wc_residual_bound: Optional[float] = None,
+    wc_residual_bound: float | None = None,
 ) -> np.ndarray:
     """Compute clipped delta targets (oil, water cut) relative to anchor, last value, or Koval prediction."""
     oil_act = meta["oil_actual"].to_numpy(dtype=np.float64)
@@ -1124,8 +1127,8 @@ def invert_predictions(
     meta: pd.DataFrame,
     target_mode: str = "median_log",
     wc_target_mode: str = "anchor_delta",
-    wc_residual_bound: Optional[float] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
+    wc_residual_bound: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Invert predicted deltas back to oil (Sm3/24h) and water cut ([0, 1]).
 
     Supports both point arrays `(N, 2)` and quantile arrays `(N, 2, Q)`.
@@ -1170,16 +1173,16 @@ def invert_predictions(
 class PreCutoffScaler:
     """Scaler, well vocabulary, sample weights, and regime classifier fit strictly pre-cutoff."""
 
-    cont_seq_idx: List[int] = field(default_factory=list)
-    scale_static_idx: List[int] = field(default_factory=list)
-    seq_mean: Optional[np.ndarray] = None
-    seq_std: Optional[np.ndarray] = None
-    static_mean: Optional[np.ndarray] = None
-    static_std: Optional[np.ndarray] = None
-    well_names: List[str] = field(default_factory=list)
-    well_to_idx: Dict[str, int] = field(default_factory=dict)
-    well_weight_map: Dict[str, float] = field(default_factory=dict)
-    well_regime: Dict[str, str] = field(default_factory=dict)
+    cont_seq_idx: list[int] = field(default_factory=list)
+    scale_static_idx: list[int] = field(default_factory=list)
+    seq_mean: np.ndarray | None = None
+    seq_std: np.ndarray | None = None
+    static_mean: np.ndarray | None = None
+    static_std: np.ndarray | None = None
+    well_names: list[str] = field(default_factory=list)
+    well_to_idx: dict[str, int] = field(default_factory=dict)
+    well_weight_map: dict[str, float] = field(default_factory=dict)
+    well_regime: dict[str, str] = field(default_factory=dict)
     fit_max_date: str = ""
     regime_max_date: str = ""
 
@@ -1187,15 +1190,12 @@ class PreCutoffScaler:
         self,
         dataset: HorizonDataset,
         fit_mask: np.ndarray,
-        regime_mask: Optional[np.ndarray] = None,
-        cutoff_date: Optional[str] = None,
+        regime_mask: np.ndarray | None = None,
+        cutoff_date: str | None = None,
         shutin_threshold: float = 0.15,
-    ) -> "PreCutoffScaler":
+    ) -> PreCutoffScaler:
         fit_mask = np.asarray(fit_mask, dtype=bool)
-        if regime_mask is None:
-            regime_mask = fit_mask
-        else:
-            regime_mask = np.asarray(regime_mask, dtype=bool)
+        regime_mask = fit_mask if regime_mask is None else np.asarray(regime_mask, dtype=bool)
 
         if fit_mask.sum() == 0:
             raise ValueError("fit_mask selects zero samples.")
@@ -1255,21 +1255,15 @@ class PreCutoffScaler:
 
         shut_rate = dataset.meta.loc[regime_mask].groupby("well")["shut_in_30d_lag"].mean()
         self.well_regime = {
-            w: ("Cyclic" if float(r) >= shutin_threshold else "Continuous")
-            for w, r in shut_rate.items()
+            w: ("Cyclic" if float(r) >= shutin_threshold else "Continuous") for w, r in shut_rate.items()
         }
         return self
 
     def transform(
         self,
         dataset: HorizonDataset,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, pd.Series]:
-        if (
-            self.seq_mean is None
-            or self.seq_std is None
-            or self.static_mean is None
-            or self.static_std is None
-        ):
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, pd.Series]:
+        if self.seq_mean is None or self.seq_std is None or self.static_mean is None or self.static_std is None:
             raise RuntimeError("PreCutoffScaler must be fitted before transform().")
 
         X_seq = dataset.X_seq_raw.copy()
@@ -1304,5 +1298,5 @@ class PreCutoffScaler:
         joblib.dump(self, Path(path))
 
     @staticmethod
-    def load(path: Path | str) -> "PreCutoffScaler":
+    def load(path: Path | str) -> PreCutoffScaler:
         return joblib.load(Path(path))

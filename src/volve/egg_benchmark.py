@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import argparse
 import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any
 
 import pandas as pd
 
@@ -17,28 +18,28 @@ from volve.egg_decks import (
     EGG_STEP_DAYS,
     EGG_TCUT_DAYS,
 )
+from volve.egg_mode1 import _fit_predict_arps_dca as _fit_predict_arps_dca
+from volve.egg_mode1 import _fit_predict_crmp_koval_open_loop as _fit_predict_crmp_koval_open_loop
+from volve.egg_mode1 import _fit_predict_crmp_koval_rolling_origin as _fit_predict_crmp_koval_rolling_origin
+from volve.egg_mode1 import _infer_step_days as _infer_step_days
 from volve.egg_mode1 import (
-    _fit_predict_arps_dca,
-    _fit_predict_crmp_koval_open_loop,
-    _fit_predict_crmp_koval_rolling_origin,
-    _infer_step_days,
     _panel_to_monthly_crmp_inputs,
-    _predict_last30d_median,
     _simulate_toy_egg_summary,
     generate_synthetic_egg_dataset,
     run_egg_mode1_open_loop,
 )
+from volve.egg_mode1 import _predict_last30d_median as _predict_last30d_median
+from volve.egg_mode2 import _build_causal_3d_sequences as _build_causal_3d_sequences
+from volve.egg_mode2 import _build_rolling_features as _build_rolling_features
+from volve.egg_mode2 import _enforce_non_crossing as _enforce_non_crossing
+from volve.egg_mode2 import _fit_predict_egg_models_for_split as _fit_predict_egg_models_for_split
+from volve.egg_mode2 import _macro_well_oil_wc as _macro_well_oil_wc
 from volve.egg_mode2 import (
-    _build_causal_3d_sequences,
-    _build_rolling_features,
-    _enforce_non_crossing,
-    _fit_predict_egg_models_for_split,
-    _macro_well_oil_wc,
     _portfolio_mc_bands,
-    _resolve_opm_lead_days,
     _train_predict_torch_quantile,
     run_egg_mode2_rolling,
 )
+from volve.egg_mode2 import _resolve_opm_lead_days as _resolve_opm_lead_days
 from volve.io_utils import atomic_write_csv
 
 __all__ = [
@@ -53,9 +54,9 @@ __all__ = [
 ]
 
 
-def _load_realization_csvs(summary_dir: Path, pattern: str) -> Dict[int, pd.DataFrame]:
+def _load_realization_csvs(summary_dir: Path, pattern: str) -> dict[int, pd.DataFrame]:
     """Load realization summary CSVs matching ``pattern`` (e.g. ``prior_frozen_r*.csv``)."""
-    out: Dict[int, pd.DataFrame] = {}
+    out: dict[int, pd.DataFrame] = {}
     for p in sorted(summary_dir.glob(pattern)):
         m = re.search(r"_r(\d+)\.csv$", p.name)
         if not m:
@@ -65,7 +66,7 @@ def _load_realization_csvs(summary_dir: Path, pattern: str) -> Dict[int, pd.Data
     return out
 
 
-def _write_egg_outputs(out_dir: Path, m1: Dict[str, Any], m2: Dict[str, Any]) -> None:
+def _write_egg_outputs(out_dir: Path, m1: dict[str, Any], m2: dict[str, Any]) -> None:
     """Persist all 8 Egg benchmark CSV deliverables atomically."""
     atomic_write_csv(m1["scoreboard"], out_dir / "egg_mode1_scoreboard.csv", index=False)
     atomic_write_csv(m1["per_well"], out_dir / "egg_mode1_per_well.csv", index=False)
@@ -75,16 +76,15 @@ def _write_egg_outputs(out_dir: Path, m1: Dict[str, Any], m2: Dict[str, Any]) ->
     atomic_write_csv(m2["cv_summary"], out_dir / "egg_mode2_cv.csv", index=False)
     if not m2["h90_exact_parity"].empty:
         atomic_write_csv(m2["h90_exact_parity"], out_dir / "egg_mode2_h90_exact_parity.csv", index=False)
-    mc_df = pd.DataFrame.from_dict(m2["portfolio_mc"], orient="index").reset_index().rename(
-        columns={"index": "horizon"}
+    mc_df = (
+        pd.DataFrame.from_dict(m2["portfolio_mc"], orient="index").reset_index().rename(columns={"index": "horizon"})
     )
     atomic_write_csv(mc_df, out_dir / "egg_portfolio_mc.csv", index=False)
 
 
-def main(argv: Optional[Sequence[str]] = None, prog: Optional[str] = None) -> int:
+def main(argv: Sequence[str] | None = None, prog: str | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog=prog,
-        description="Run Egg Model OPM Twin-Experiment Mode 1 & Mode 2 benchmarks."
+        prog=prog, description="Run Egg Model OPM Twin-Experiment Mode 1 & Mode 2 benchmarks."
     )
     parser.add_argument(
         "--egg-dir",
@@ -162,9 +162,7 @@ def main(argv: Optional[Sequence[str]] = None, prog: Optional[str] = None) -> in
         obs_path = sdir / "egg_observed_panel.csv"
         inj_path = sdir / "egg_injector_panel.csv"
         if not obs_path.is_file() or not inj_path.is_file():
-            raise FileNotFoundError(
-                f"Expected egg_observed_panel.csv and egg_injector_panel.csv in {sdir}"
-            )
+            raise FileNotFoundError(f"Expected egg_observed_panel.csv and egg_injector_panel.csv in {sdir}")
         obs_df = pd.read_csv(obs_path)
         inj_df = pd.read_csv(inj_path)
         prior_frozen = _load_realization_csvs(sdir, "prior_frozen_r*.csv")

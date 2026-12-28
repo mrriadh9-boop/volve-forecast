@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -37,7 +38,7 @@ def _dynamic_oil_log_floor(p50_vals: np.ndarray) -> float:
     return min(1.0, max(1e-3, 0.1 * float(np.median(pos)))) if pos.size > 0 else 1.0
 
 
-def _extract_log_scales(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _extract_log_scales(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract (mid_log, sig_lo, sig_hi) from calibrated (preferred) or raw oil quantile bands."""
     lo_col = "oil_P90_cal" if "oil_P90_cal" in df.columns else "oil_P90_low"
     hi_col = "oil_P10_cal" if "oil_P10_cal" in df.columns else "oil_P10_high"
@@ -57,7 +58,7 @@ def _cap_mc_log_scales(
     clip_lo: float = MC_LOG_CLIP_LO,
     clip_hi: float = MC_LOG_CLIP_HI,
     sigma_clip_z: float = MC_SIGMA_CLIP_Z,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Bound effective MC log-scales consistently with the draw clip range `[clip_lo, clip_hi]`."""
     max_sl = abs(float(clip_lo)) / float(sigma_clip_z)
     max_sh = float(clip_hi) / float(sigma_clip_z)
@@ -157,8 +158,8 @@ def _clipped_empirical_log_shift(
 class ResidualCorrelationModel:
     """Pre-cutoff OOF standardized residual autocorrelation & cross-well correlation model."""
 
-    well_names: List[str]
-    phi_per_well: Dict[str, float]
+    well_names: list[str]
+    phi_per_well: dict[str, float]
     corr_matrix: np.ndarray
     chol_init: np.ndarray
     chol_innov: np.ndarray
@@ -167,13 +168,13 @@ class ResidualCorrelationModel:
     oof_max_date: str
     n_oof_rows: int
     block_days: int = 14
-    gamma_per_well: Dict[str, float] = field(default_factory=dict)
+    gamma_per_well: dict[str, float] = field(default_factory=dict)
     pooled_gamma: float = 0.0
 
 
 def fit_residual_correlation_model(
     oof_df: pd.DataFrame,
-    cutoff_date: Optional[str] = None,
+    cutoff_date: str | None = None,
     shrinkage: float = 0.15,
     min_pairs: int = 10,
     block_days: int = 14,
@@ -192,8 +193,7 @@ def fit_residual_correlation_model(
         cutoff_ts = pd.Timestamp(cutoff_date)
         if oof_max >= cutoff_ts:
             raise ValueError(
-                f"Post-cutoff residual leakage detected: oof max target_date ({oof_max}) "
-                f">= cutoff ({cutoff_ts})."
+                f"Post-cutoff residual leakage detected: oof max target_date ({oof_max}) >= cutoff ({cutoff_ts})."
             )
 
     mid_log, sig_lo, sig_hi = _extract_log_scales(df)
@@ -207,15 +207,14 @@ def fit_residual_correlation_model(
     wells = sorted(df["well"].astype(str).unique().tolist())
     n_wells = len(wells)
     cal_idx = pd.date_range(oof_min, oof_max, freq="D")
-    panel = (
-        df.pivot_table(index="target_date", columns="well", values="_z", aggfunc="mean")
-        .reindex(index=cal_idx, columns=wells)
+    panel = df.pivot_table(index="target_date", columns="well", values="_z", aggfunc="mean").reindex(
+        index=cal_idx, columns=wells
     )
     z_mat = panel.to_numpy(dtype=np.float64)
 
     # Estimate raw lag-1 AR(1) autocorrelation per well with empirical-Bayes shrinkage
-    raw_phis: List[Optional[float]] = []
-    n_pair_list: List[int] = []
+    raw_phis: list[float | None] = []
+    n_pair_list: list[int] = []
     for wi in range(n_wells):
         col = z_mat[:, wi]
         ok = np.isfinite(col[:-1]) & np.isfinite(col[1:])
@@ -291,13 +290,13 @@ def fit_residual_correlation_model(
     # Estimate strictly pre-cutoff multi-quarter persistent bias variance fraction (gamma)
     # from non-overlapping `bias_block_days` blocks in OOF (excess block-mean variance over pure AR(1)).
     df["_blk"] = ((df["target_date"] - oof_min).dt.days // max(int(bias_block_days), 30)).astype(int)
-    raw_gammas: Dict[str, float] = {}
-    block_counts: Dict[str, int] = {}
+    raw_gammas: dict[str, float] = {}
+    block_counts: dict[str, int] = {}
     for wi, w in enumerate(wells):
         gw = df[df["well"].astype(str) == w]
         phi_w = float(phi_vec[wi])
-        b_means: List[float] = []
-        v_ar1s: List[float] = []
+        b_means: list[float] = []
+        v_ar1s: list[float] = []
         for _, gb in gw.groupby("_blk"):
             if len(gb) < 15:
                 continue
@@ -313,7 +312,7 @@ def fit_residual_correlation_model(
             block_counts[w] = len(b_means)
 
     pooled_gamma = float(np.mean(list(raw_gammas.values()))) if raw_gammas else 0.0
-    gamma_per_well: Dict[str, float] = {}
+    gamma_per_well: dict[str, float] = {}
     for w in wells:
         n_b = block_counts.get(w, 0)
         wt_b = n_b / (n_b + 3.0) if n_b > 0 else 0.0
@@ -338,8 +337,8 @@ def fit_residual_correlation_model(
 
 def _align_corr_model_to_wells(
     corr_model: ResidualCorrelationModel,
-    target_wells: List[str],
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    target_wells: list[str],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Extract (phi_vec, chol_init, chol_innov, z_panel_aligned) for arbitrary target well list."""
     n_t = len(target_wells)
     if target_wells == corr_model.well_names:
@@ -372,9 +371,9 @@ def simulate_correlated_cumulative_oil(
     block_days: int = 14,
     scale_factor: float = 1.0,
     sm3_to_bbl: float = SM3_TO_BBL,
-    corr_model: Optional[ResidualCorrelationModel] = None,
+    corr_model: ResidualCorrelationModel | None = None,
     allow_in_sample_validation: bool = False,
-) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Simulate correlated multi-well cumulative oil distributions strictly from pre-cutoff OOF residuals.
 
     Supports:
@@ -426,7 +425,7 @@ def simulate_correlated_cumulative_oil(
 
     rng = np.random.default_rng(seed)
     z_sim = np.empty((n_sims, t_len, n_w), dtype=np.float64)
-    b_sim: Optional[np.ndarray] = None
+    b_sim: np.ndarray | None = None
     if method == "gaussian_ar1":
         cur = rng.standard_normal((n_sims, n_w)) @ chol_init.T
         z_sim[:, 0, :] = cur
@@ -477,7 +476,7 @@ def simulate_correlated_cumulative_oil(
     # Accumulate per-well total draws (n_sims, W) and daily portfolio sums (n_sims, T)
     well_totals = np.zeros((n_sims, n_w), dtype=np.float64)
     field_daily_sim = np.zeros((n_sims, t_len), dtype=np.float64)
-    for wi, w in enumerate(wells):
+    for wi, _w in enumerate(wells):
         mask = w_idx == wi
         if not mask.any():
             continue
@@ -528,12 +527,7 @@ def simulate_correlated_cumulative_oil(
     np.add.at(daily_nlo, t_idx, df[lo_col].to_numpy(dtype=np.float64) / 1e3)
     np.add.at(daily_nhi, t_idx, df[hi_col].to_numpy(dtype=np.float64) / 1e3)
 
-    order = (
-        df.groupby("well")["oil_actual"]
-        .mean()
-        .sort_values(ascending=False)
-        .index.tolist()
-    )
+    order = df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
     rows = []
     for w in order:
         g = df[df["well"] == w]
@@ -611,7 +605,7 @@ def simulate_correlated_cumulative_oil(
     }
     summary_df = pd.concat([pd.DataFrame(rows), pd.DataFrame([tot_row])], ignore_index=True)
 
-    sim_bundle: Dict[str, Any] = {
+    sim_bundle: dict[str, Any] = {
         "dates": cal_dates,
         "cum_actual": np.cumsum(daily_act),
         "cum_p90_mc": cum_p90_mc,

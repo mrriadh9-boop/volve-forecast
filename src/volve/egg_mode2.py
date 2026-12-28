@@ -7,7 +7,8 @@ from ``volve.egg_decks`` and ``volve.egg_eval``.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -63,7 +64,7 @@ def _build_rolling_features(
     inj_roll3 = inj_total.rolling(3, min_periods=1).mean()
     inj_roll6 = inj_total.rolling(6, min_periods=1).mean()
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for wi, w in enumerate(wells):
         gw = obs_df.loc[(obs_df["well"] == w) & (obs_df["days"] > 0.0)].sort_values("days").reset_index(drop=True)
         n = len(gw)
@@ -132,7 +133,7 @@ def _build_causal_3d_sequences(
     meta_df: pd.DataFrame,
     seq_len: int = 12,
     wells: Sequence[str] = EGG_PRODUCERS,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Build strictly causal 3D sequences ``(N, seq_len, 5)`` and static ``(N, W + 4)``."""
     inj_pos = inj_df.loc[inj_df["days"] > 0.0]
     inj_total = (
@@ -143,8 +144,8 @@ def _build_causal_3d_sequences(
     )
     n_wells = len(wells)
     well_to_oh = {w: i for i, w in enumerate(wells)}
-    per_well_mat: Dict[str, np.ndarray] = {}
-    per_well_idx: Dict[str, Dict[float, int]] = {}
+    per_well_mat: dict[str, np.ndarray] = {}
+    per_well_idx: dict[str, dict[float, int]] = {}
     for w in wells:
         gw = obs_df.loc[(obs_df["well"] == w) & (obs_df["days"] > 0.0)].sort_values("days").reset_index(drop=True)
         d_arr = gw["days"].to_numpy(dtype=np.float64)
@@ -199,7 +200,7 @@ def _train_predict_torch_quantile(
     val_frac: float = 0.15,
     patience: int = 10,
     grad_clip: float = 1.0,
-    wc_residual_bound: Optional[float] = None,
+    wc_residual_bound: float | None = None,
 ) -> np.ndarray:
     """Deterministic torch quantile trainer with chronological val split, early stopping, and grad clipping."""
     import torch
@@ -254,7 +255,7 @@ def _train_predict_torch_quantile(
     xs_te = torch.tensor(xs_te_np, dtype=torch.float32, device=device)
     st_te = torch.tensor(st_te_np.astype(np.float32), dtype=torch.float32, device=device)
 
-    kwargs: Dict[str, Any] = {
+    kwargs: dict[str, Any] = {
         "n_seq_feats": xs_tr.shape[-1],
         "n_static_feats": st_tr.shape[-1],
         "hidden": 24,
@@ -277,7 +278,7 @@ def _train_predict_torch_quantile(
     bs = max(2, int(batch_size))
     gen = torch.Generator(device=device).manual_seed(int(seed))
     best_val = float("inf")
-    best_state: Optional[Dict[str, torch.Tensor]] = None
+    best_state: dict[str, torch.Tensor] | None = None
     bad_epochs = 0
 
     try:
@@ -337,11 +338,11 @@ def _enforce_non_crossing(pred: pd.DataFrame) -> pd.DataFrame:
 
 def _portfolio_mc_bands(
     pred_cal: pd.DataFrame,
-    oof_df: Optional[pd.DataFrame] = None,
+    oof_df: pd.DataFrame | None = None,
     n_paths: int = 2000,
     seed: int = 2026,
     shrinkage: float = 0.15,
-) -> Dict[str, float]:
+) -> dict[str, float]:
     """Correlated temporal AR(1) + cross-well VAR(1) Portfolio MC cumulative oil bands (kSm3)."""
     rng = np.random.default_rng(int(seed))
     wells = sorted(pred_cal["well"].astype(str).unique().tolist())
@@ -385,8 +386,8 @@ def _portfolio_mc_bands(
         )
         z_mat = piv.to_numpy(dtype=np.float64)
 
-        raw_phis: List[Optional[float]] = []
-        n_pairs: List[int] = []
+        raw_phis: list[float | None] = []
+        n_pairs: list[int] = []
         for wi in range(n_w):
             col = z_mat[:, wi]
             ok = np.isfinite(col[:-1]) & np.isfinite(col[1:])
@@ -506,7 +507,7 @@ def _fit_predict_egg_models_for_split(
     max_epochs: int,
     wells: Sequence[str],
     seq_len: int = 12,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Fit HistGBR, GRU, TCN, and Ensemble strictly on ``tr_df`` and predict on ``va_df``."""
     X_tr_raw = tr_df[list(feat_cols)].to_numpy(dtype=np.float64)
     X_va_raw = va_df[list(feat_cols)].to_numpy(dtype=np.float64)
@@ -660,7 +661,7 @@ def _fit_predict_egg_models_for_split(
     }
 
 
-def _macro_well_oil_wc(df: pd.DataFrame, oil_pred: np.ndarray, wc_pred: np.ndarray) -> Tuple[float, float]:
+def _macro_well_oil_wc(df: pd.DataFrame, oil_pred: np.ndarray, wc_pred: np.ndarray) -> tuple[float, float]:
     tmp = pd.DataFrame(
         {
             "well": df["well"].to_numpy(),
@@ -670,8 +671,8 @@ def _macro_well_oil_wc(df: pd.DataFrame, oil_pred: np.ndarray, wc_pred: np.ndarr
             "p_wc": np.clip(np.asarray(wc_pred, dtype=np.float64), 0.0, 1.0),
         }
     )
-    wapes: List[float] = []
-    wc_maes: List[float] = []
+    wapes: list[float] = []
+    wc_maes: list[float] = []
     for _w, gw in tmp.groupby("well", sort=True):
         yo = gw["y_oil"].to_numpy(dtype=np.float64)
         po = gw["p_oil"].to_numpy(dtype=np.float64)
@@ -682,14 +683,13 @@ def _macro_well_oil_wc(df: pd.DataFrame, oil_pred: np.ndarray, wc_pred: np.ndarr
     return float(np.mean(wapes)), float(np.mean(wc_maes))
 
 
-def _resolve_opm_lead_days(panel: pd.DataFrame) -> Optional[np.ndarray]:
+def _resolve_opm_lead_days(panel: pd.DataFrame) -> np.ndarray | None:
     if "lead_days" in panel.columns:
         return pd.to_numeric(panel["lead_days"], errors="coerce").to_numpy(dtype=np.float64)
     if "origin_days" in panel.columns and "days" in panel.columns:
-        return (
-            pd.to_numeric(panel["days"], errors="coerce").to_numpy(dtype=np.float64)
-            - pd.to_numeric(panel["origin_days"], errors="coerce").to_numpy(dtype=np.float64)
-        )
+        return pd.to_numeric(panel["days"], errors="coerce").to_numpy(dtype=np.float64) - pd.to_numeric(
+            panel["origin_days"], errors="coerce"
+        ).to_numpy(dtype=np.float64)
     return None
 
 
@@ -703,9 +703,9 @@ def run_egg_mode2_rolling(
     max_epochs: int = 20,
     n_mc_paths: int = 2000,
     wells: Sequence[str] = EGG_PRODUCERS,
-    opm_rolling_90d_panel: Optional[pd.DataFrame] = None,
-    opm_quarterly_open_loop_panel: Optional[pd.DataFrame] = None,
-) -> Dict[str, Any]:
+    opm_rolling_90d_panel: pd.DataFrame | None = None,
+    opm_quarterly_open_loop_panel: pd.DataFrame | None = None,
+) -> dict[str, Any]:
     """Run Mode 2 rolling causal benchmark at ``H=30d`` and ``H=90d`` with CQR+ACI warmup."""
     feat_cols = [
         "well_idx",
@@ -724,19 +724,22 @@ def run_egg_mode2_rolling(
         "f_inj_r6",
         "f_log_age",
     ]
-    all_scoreboard_rows: List[Dict[str, Any]] = []
-    all_per_well: List[pd.DataFrame] = []
-    cv_rows: List[Dict[str, Any]] = []
-    mc_summary: Dict[str, Dict[str, float]] = {}
-    predictions_by_h: Dict[int, Dict[str, pd.DataFrame]] = {}
-    h90_exact_parity_rows: List[Dict[str, Any]] = []
+    all_scoreboard_rows: list[dict[str, Any]] = []
+    all_per_well: list[pd.DataFrame] = []
+    cv_rows: list[dict[str, Any]] = []
+    mc_summary: dict[str, dict[str, float]] = {}
+    predictions_by_h: dict[int, dict[str, pd.DataFrame]] = {}
+    h90_exact_parity_rows: list[dict[str, Any]] = []
     obs_blind_total = obs_df.loc[(obs_df["days"] > float(t_cut_days)) & (obs_df["well"].isin(wells))].copy()
-    expected_obs_ksm3 = float(
-        np.sum(
-            obs_blind_total["oil_rate_sm3d"].to_numpy(dtype=np.float64)
-            * obs_blind_total["dt_days"].to_numpy(dtype=np.float64)
+    expected_obs_ksm3 = (
+        float(
+            np.sum(
+                obs_blind_total["oil_rate_sm3d"].to_numpy(dtype=np.float64)
+                * obs_blind_total["dt_days"].to_numpy(dtype=np.float64)
+            )
         )
-    ) / 1000.0
+        / 1000.0
+    )
     blind_days_set = {round(float(d), 3) for d in obs_blind_total["days"].unique()}
 
     def _make_pred_frame(meta_df: pd.DataFrame, o_q: np.ndarray, wc_q: np.ndarray) -> pd.DataFrame:
@@ -781,7 +784,7 @@ def run_egg_mode2_rolling(
         ]
         cv_seeds = (int(seeds[0]),)
         cv_epochs = min(int(max_epochs), 30)
-        oof_parts: List[pd.DataFrame] = []
+        oof_parts: list[pd.DataFrame] = []
 
         for fi, tr_end, va_end in fold_specs:
             if tr_end >= va_end:
@@ -851,15 +854,17 @@ def run_egg_mode2_rolling(
                 )
             )
 
-        oof_ens_df: Optional[pd.DataFrame] = None
+        oof_ens_df: pd.DataFrame | None = None
         if oof_parts:
             oof_ens_df = pd.concat(oof_parts, ignore_index=True)
             oof_ens_df["target_date"] = _as_dt64_ns(oof_ens_df["target_date"])
-            oof_ens_df = oof_ens_df.drop_duplicates(subset=["well", "days"], keep="last").sort_values(
-                ["well", "target_date"]
-            ).reset_index(drop=True)
+            oof_ens_df = (
+                oof_ens_df.drop_duplicates(subset=["well", "days"], keep="last")
+                .sort_values(["well", "target_date"])
+                .reset_index(drop=True)
+            )
 
-        h_preds: Dict[str, pd.DataFrame] = {}
+        h_preds: dict[str, pd.DataFrame] = {}
 
         t0 = time.perf_counter()
         med_o = te_df["f_oil_med3"].to_numpy(dtype=np.float64)
@@ -873,7 +878,7 @@ def run_egg_mode2_rolling(
         rt_med = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        dca_rows: List[pd.DataFrame] = []
+        dca_rows: list[pd.DataFrame] = []
         for d_orig, grp in te_df.groupby("origin_days", sort=True):
             t_days = np.sort(grp["days"].unique().astype(np.float64))
             sub = _fit_predict_arps_dca(obs_df, float(d_orig), t_days, wells=wells)
@@ -884,9 +889,7 @@ def run_egg_mode2_rolling(
             if dca_rows
             else pd.DataFrame(columns=["well", "origin_days", "days", "oil_P50", "wc_P50"])
         )
-        dca_m = te_df[["well", "origin_days", "days"]].merge(
-            dca_all, on=["well", "origin_days", "days"], how="left"
-        )
+        dca_m = te_df[["well", "origin_days", "days"]].merge(dca_all, on=["well", "origin_days", "days"], how="left")
         dca_o = dca_m["oil_P50"].fillna(te_df["f_oil_med3"]).to_numpy(dtype=np.float64)
         dca_wc = dca_m["wc_P50"].fillna(te_df["f_wc_med3"]).to_numpy(dtype=np.float64)
         p_dca = _make_pred_frame(
@@ -898,9 +901,7 @@ def run_egg_mode2_rolling(
         rt_dca = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        crmp_roll = _fit_predict_crmp_koval_rolling_origin(
-            obs_df, inj_df, float(t_cut_days), te_df, wells=wells
-        )
+        crmp_roll = _fit_predict_crmp_koval_rolling_origin(obs_df, inj_df, float(t_cut_days), te_df, wells=wells)
         crmp_m = te_df[["well", "origin_days", "days"]].merge(
             crmp_roll[["well", "origin_days", "days", "oil_P50", "wc_P50"]],
             on=["well", "origin_days", "days"],
@@ -989,7 +990,7 @@ def run_egg_mode2_rolling(
             seed=int(seeds[0]) + int(h_days),
         )
 
-        exact_h90_opm: Optional[pd.DataFrame] = None
+        exact_h90_opm: pd.DataFrame | None = None
         mixed_label = "OPM Quarterly Open-Loop (10-90d avg)"
         exact_label = "OPM Rolling 90d Posterior (exact H=90d)"
         if int(h_days) == 90:
@@ -1063,12 +1064,15 @@ def run_egg_mode2_rolling(
                 obs_pre_only = obs_df.loc[(obs_df["days"] <= float(t_cut_days)) & (obs_df["well"].isin(wells))].copy()
                 obs_matched_blind = obs_blind_total.merge(ex_keys, on=["well", "days"], how="inner")
                 obs_matched_all = pd.concat([obs_pre_only, obs_matched_blind], ignore_index=True)
-                expected_matched_ksm3 = float(
-                    np.sum(
-                        obs_matched_blind["oil_rate_sm3d"].to_numpy(dtype=np.float64)
-                        * obs_matched_blind["dt_days"].to_numpy(dtype=np.float64)
+                expected_matched_ksm3 = (
+                    float(
+                        np.sum(
+                            obs_matched_blind["oil_rate_sm3d"].to_numpy(dtype=np.float64)
+                            * obs_matched_blind["dt_days"].to_numpy(dtype=np.float64)
+                        )
                     )
-                ) / 1000.0
+                    / 1000.0
+                )
                 for name, pdf in h_preds.items():
                     if name in (mixed_label, exact_label):
                         continue
@@ -1097,9 +1101,7 @@ def run_egg_mode2_rolling(
                 row_opm_ex["model"] = exact_label
                 row_opm_ex["n_matched_rows"] = int(len(ex_opm))
                 h90_exact_parity_rows.append(row_opm_ex)
-                verify_egg_obs_conservation(
-                    pd.DataFrame(h90_exact_parity_rows), expected_matched_ksm3, tol_ksm3=1e-3
-                )
+                verify_egg_obs_conservation(pd.DataFrame(h90_exact_parity_rows), expected_matched_ksm3, tol_ksm3=1e-3)
 
         predictions_by_h[int(h_days)] = h_preds
 

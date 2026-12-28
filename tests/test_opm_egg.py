@@ -395,19 +395,12 @@ def test_b09_partial_post_tcut_wconinje_caught_by_verifier(tmp_path):
 
     # Partial post-T_cut block updates only INJECT1 to 100.0 while INJECT2 stays at pre-T_cut 80.0 -> total 180.0.
     ref_text = ref_deck.read_text(encoding="utf-8")
-    partial_block = (
-        f"{POST_TCUT_FORECAST_MARKER}\n"
-        "WCONINJE\n"
-        "  'INJECT1' 'WATER' 'OPEN' 'RATE' 100.000 1* 500.0 /\n"
-        "/"
-    )
+    partial_block = f"{POST_TCUT_FORECAST_MARKER}\nWCONINJE\n  'INJECT1' 'WATER' 'OPEN' 'RATE' 100.000 1* 500.0 /\n/"
     cf_partial = tmp_path / "cf_partial.DATA"
     cf_partial.write_text(ref_text.replace(POST_TCUT_FORECAST_MARKER, partial_block), encoding="utf-8")
 
     with pytest.raises(AssertionError, match="exceeds capacity"):
-        verify_counterfactual_deck_causality(
-            cf_partial, ref_deck, total_inj_cap_sm3d=170.0, injectors=inj_sub
-        )
+        verify_counterfactual_deck_causality(cf_partial, ref_deck, total_inj_cap_sm3d=170.0, injectors=inj_sub)
     with pytest.raises(AssertionError, match="equality cap"):
         verify_counterfactual_deck_causality(
             cf_partial, ref_deck, total_inj_cap_sm3d=200.0, injectors=inj_sub, equality_total_inj=True
@@ -462,4 +455,3 @@ def test_b10_posterior_weights_nonfinite_handling():
         priors_all_bad[k] = d2
     with pytest.raises(ValueError, match="Zero finite"):
         compute_pre_tcut_posterior_weights(obs, priors_all_bad, t_cut_days=120)
-

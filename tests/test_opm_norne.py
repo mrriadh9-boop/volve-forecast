@@ -276,13 +276,34 @@ def test_zero_leakage_restart_decks_cases_1_2_3(tmp_path: Path) -> None:
 
     # Cases 1, 2, 3
     d1 = build_norne_restart_deck(
-        deck, tmp_path / "case1" / "NORNE_C1.DATA", "NORNE_HIST_REF", 2, NORNE_DEFAULT_TCUT, ctrl, "bhp_frozen_inj", schedule_info=info
+        deck,
+        tmp_path / "case1" / "NORNE_C1.DATA",
+        "NORNE_HIST_REF",
+        2,
+        NORNE_DEFAULT_TCUT,
+        ctrl,
+        "bhp_frozen_inj",
+        schedule_info=info,
     )
     d2 = build_norne_restart_deck(
-        deck, tmp_path / "case2" / "NORNE_C2.DATA", "NORNE_HIST_REF", 2, NORNE_DEFAULT_TCUT, ctrl, "lrat_frozen_inj", schedule_info=info
+        deck,
+        tmp_path / "case2" / "NORNE_C2.DATA",
+        "NORNE_HIST_REF",
+        2,
+        NORNE_DEFAULT_TCUT,
+        ctrl,
+        "lrat_frozen_inj",
+        schedule_info=info,
     )
     d3 = build_norne_restart_deck(
-        deck, tmp_path / "case3" / "NORNE_C3.DATA", "NORNE_HIST_REF", 2, NORNE_DEFAULT_TCUT, ctrl, "oracle_inj_bhp", schedule_info=info
+        deck,
+        tmp_path / "case3" / "NORNE_C3.DATA",
+        "NORNE_HIST_REF",
+        2,
+        NORNE_DEFAULT_TCUT,
+        ctrl,
+        "oracle_inj_bhp",
+        schedule_info=info,
     )
 
     for p, mode in [(d1, "bhp_frozen_inj"), (d2, "lrat_frozen_inj"), (d3, "oracle_inj_bhp")]:
@@ -367,14 +388,80 @@ def test_post_tcut_only_exclusion_oracle_guard_and_metric_parity() -> None:
     pred_rows = []
     for m in months:
         # Well B-1H: obs oil=100, pred oil=80 (20% WAPE), obs wc=0.20, pred wc=0.25 (5 pts)
-        obs_rows.append({"month_start": m, "days_in_period": 30.0, "well": "B-1H", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 3000.0})
-        pred_rows.append({"month_start": m, "days_in_period": 30.0, "well": "B-1H", "oil_rate_sim": 80.0, "water_rate_sim": 26.67, "liq_rate_sim": 106.67, "wc_sim": 0.25, "oil_vol_sim": 2400.0})
+        obs_rows.append(
+            {
+                "month_start": m,
+                "days_in_period": 30.0,
+                "well": "B-1H",
+                "oil_rate_obs": 100.0,
+                "water_rate_obs": 25.0,
+                "liq_rate_obs": 125.0,
+                "wc_obs": 0.20,
+                "oil_vol_obs": 3000.0,
+            }
+        )
+        pred_rows.append(
+            {
+                "month_start": m,
+                "days_in_period": 30.0,
+                "well": "B-1H",
+                "oil_rate_sim": 80.0,
+                "water_rate_sim": 26.67,
+                "liq_rate_sim": 106.67,
+                "wc_sim": 0.25,
+                "oil_vol_sim": 2400.0,
+            }
+        )
         # Well B-2H: obs oil=200, pred oil=220 (10% WAPE), obs wc=0.50, pred wc=0.47 (3 pts)
-        obs_rows.append({"month_start": m, "days_in_period": 30.0, "well": "B-2H", "oil_rate_obs": 200.0, "water_rate_obs": 200.0, "liq_rate_obs": 400.0, "wc_obs": 0.50, "oil_vol_obs": 6000.0})
-        pred_rows.append({"month_start": m, "days_in_period": 30.0, "well": "B-2H", "oil_rate_sim": 220.0, "water_rate_sim": 195.0, "liq_rate_sim": 415.0, "wc_sim": 0.47, "oil_vol_sim": 6600.0})
+        obs_rows.append(
+            {
+                "month_start": m,
+                "days_in_period": 30.0,
+                "well": "B-2H",
+                "oil_rate_obs": 200.0,
+                "water_rate_obs": 200.0,
+                "liq_rate_obs": 400.0,
+                "wc_obs": 0.50,
+                "oil_vol_obs": 6000.0,
+            }
+        )
+        pred_rows.append(
+            {
+                "month_start": m,
+                "days_in_period": 30.0,
+                "well": "B-2H",
+                "oil_rate_sim": 220.0,
+                "water_rate_sim": 195.0,
+                "liq_rate_sim": 415.0,
+                "wc_sim": 0.47,
+                "oil_vol_sim": 6600.0,
+            }
+        )
         # Post-only well B-1AH (MUST be excluded even with horrible 900% error)
-        obs_rows.append({"month_start": m, "days_in_period": 30.0, "well": "B-1AH", "oil_rate_obs": 10.0, "water_rate_obs": 0.0, "liq_rate_obs": 10.0, "wc_obs": 0.0, "oil_vol_obs": 300.0})
-        pred_rows.append({"month_start": m, "days_in_period": 30.0, "well": "B-1AH", "oil_rate_sim": 100.0, "water_rate_sim": 90.0, "liq_rate_sim": 190.0, "wc_sim": 0.90, "oil_vol_sim": 3000.0})
+        obs_rows.append(
+            {
+                "month_start": m,
+                "days_in_period": 30.0,
+                "well": "B-1AH",
+                "oil_rate_obs": 10.0,
+                "water_rate_obs": 0.0,
+                "liq_rate_obs": 10.0,
+                "wc_obs": 0.0,
+                "oil_vol_obs": 300.0,
+            }
+        )
+        pred_rows.append(
+            {
+                "month_start": m,
+                "days_in_period": 30.0,
+                "well": "B-1AH",
+                "oil_rate_sim": 100.0,
+                "water_rate_sim": 90.0,
+                "liq_rate_sim": 190.0,
+                "wc_sim": 0.90,
+                "oil_vol_sim": 3000.0,
+            }
+        )
 
     obs_df = pd.DataFrame(obs_rows)
     pred_df = pd.DataFrame(pred_rows)
@@ -428,6 +515,7 @@ def test_list_unrst_report_steps_mocked_erst(tmp_path: Path, monkeypatch: pytest
     """Verify ERst 2026.10 API compatibility (no has_report_step() method)."""
     import sys
     import types
+
     from volve.opm_norne import list_unrst_report_steps
 
     dummy_unrst = tmp_path / "NORNE_HIST_REF.UNRST"
@@ -504,7 +592,9 @@ WCONHIST
         encoding="utf-8",
     )
     deck = tmp_path / "TEST.DATA"
-    deck.write_text("RUNSPEC\nSTART 1 'AUG' 2005 /\nSCHEDULE\nINCLUDE\n  './INCLUDE/SCH/s.sch' /\nEND\n", encoding="utf-8")
+    deck.write_text(
+        "RUNSPEC\nSTART 1 'AUG' 2005 /\nSCHEDULE\nINCLUDE\n  './INCLUDE/SCH/s.sch' /\nEND\n", encoding="utf-8"
+    )
 
     smry = pd.DataFrame(
         {
@@ -553,23 +643,33 @@ def test_restart_anchor_prepend_conserves_month1_volume() -> None:
     assert anchored.index.min() == pd.Timestamp("2005-09-01")
 
     obs_m = aggregate_summary_to_monthly(base_df, ["B-2H"], include_history=True)
-    pred_m = aggregate_summary_to_monthly(restart_df, ["B-2H"], include_history=False, anchor_df=base_df, t_cut="2005-09-01")
+    pred_m = aggregate_summary_to_monthly(
+        restart_df, ["B-2H"], include_history=False, anchor_df=base_df, t_cut="2005-09-01"
+    )
     assert pd.Timestamp("2005-09-01") in set(pred_m["month_start"])
 
     target_dates = get_common_schedule_dates(base_df, [restart_df], t_cut="2005-09-01")
     obs_n = extract_native_step_panel(base_df, ["B-2H"], include_history=True, target_dates=target_dates)
-    pred_n = extract_native_step_panel(restart_df, ["B-2H"], include_history=False, target_dates=target_dates, anchor_df=base_df, t_cut="2005-09-01")
+    pred_n = extract_native_step_panel(
+        restart_df, ["B-2H"], include_history=False, target_dates=target_dates, anchor_df=base_df, t_cut="2005-09-01"
+    )
     # Non-zero dv_o on 2005-09-14 (13 days * 500 = 6500 Sm3)
     sep14_vol = float(pred_n.loc[pred_n["date"] == pd.Timestamp("2005-09-14"), "oil_vol_sim"].iloc[0])
     assert sep14_vol == pytest.approx(6500.0, abs=1e-6)
 
-    sm_b, _ = compute_norne_opm_scoreboard(pred_m, obs_m, ["B-2H"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="monthly")
-    sn_b, _ = compute_norne_opm_scoreboard(pred_n, obs_n, ["B-2H"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="native")
+    sm_b, _ = compute_norne_opm_scoreboard(
+        pred_m, obs_m, ["B-2H"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="monthly"
+    )
+    sn_b, _ = compute_norne_opm_scoreboard(
+        pred_n, obs_n, ["B-2H"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="native"
+    )
     sm_o, _ = compute_norne_opm_scoreboard(obs_m, obs_m, ["B-2H"], "2005-09-01", "wconhist_oracle", cadence="monthly")
     sn_o, _ = compute_norne_opm_scoreboard(obs_n, obs_n, ["B-2H"], "2005-09-01", "wconhist_oracle", cadence="native")
     sb = pd.DataFrame([sm_b, sn_b, sm_o, sn_o])
 
-    exact = verify_scoreboard_obs_conservation(sb, base_df, ["B-2H"], t_cut="2005-09-01", end_date="2005-11-01", tol_ksm3=1e-3)
+    exact = verify_scoreboard_obs_conservation(
+        sb, base_df, ["B-2H"], t_cut="2005-09-01", end_date="2005-11-01", tol_ksm3=1e-3
+    )
     assert exact == pytest.approx(30.0, abs=1e-6)  # (40000 - 10000) / 1000
 
 
@@ -594,8 +694,12 @@ def test_mismatched_solver_substeps_do_not_drop_volume() -> None:
     assert common == [pd.Timestamp("2005-09-01"), pd.Timestamp("2005-10-01"), pd.Timestamp("2005-11-01")]
 
     obs_n = extract_native_step_panel(base_df, ["B-2H"], include_history=True, target_dates=common)
-    pred_n = extract_native_step_panel(rest_df, ["B-2H"], include_history=False, target_dates=common, anchor_df=base_df, t_cut="2005-09-01")
-    sn, _ = compute_norne_opm_scoreboard(pred_n, obs_n, ["B-2H"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="native")
+    pred_n = extract_native_step_panel(
+        rest_df, ["B-2H"], include_history=False, target_dates=common, anchor_df=base_df, t_cut="2005-09-01"
+    )
+    sn, _ = compute_norne_opm_scoreboard(
+        pred_n, obs_n, ["B-2H"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="native"
+    )
     assert sn["field_cum_oil_obs_ksm3"] == pytest.approx(61.0, abs=1e-6)  # 61 days * 1000 / 1000
 
 
@@ -603,18 +707,30 @@ def test_dead_sim_well_returns_nan_wc_not_zero() -> None:
     """A shut-in simulated well must report wc_sim=NaN and wc_mae_pts=NaN (never 0.0)."""
     dates = pd.to_datetime(["2005-09-01", "2005-10-01", "2005-11-01"])
     df_obs = pd.DataFrame(
-        {"WOPTH:D-X": [0.0, 3000.0, 6100.0], "WWPTH:D-X": [0.0, 300.0, 610.0], "WOPT:D-X": [0.0, 3000.0, 6100.0], "WWPT:D-X": [0.0, 300.0, 610.0]},
+        {
+            "WOPTH:D-X": [0.0, 3000.0, 6100.0],
+            "WWPTH:D-X": [0.0, 300.0, 610.0],
+            "WOPT:D-X": [0.0, 3000.0, 6100.0],
+            "WWPT:D-X": [0.0, 300.0, 610.0],
+        },
         index=dates,
     )
     df_dead = pd.DataFrame(
-        {"WOPT:D-X": [0.0, 0.0, 0.0], "WWPT:D-X": [0.0, 0.0, 0.0], "WOPR:D-X": [0.0, 0.0, 0.0], "WWPR:D-X": [0.0, 0.0, 0.0]},
+        {
+            "WOPT:D-X": [0.0, 0.0, 0.0],
+            "WWPT:D-X": [0.0, 0.0, 0.0],
+            "WOPR:D-X": [0.0, 0.0, 0.0],
+            "WWPR:D-X": [0.0, 0.0, 0.0],
+        },
         index=dates,
     )
     obs_m = aggregate_summary_to_monthly(df_obs, ["D-X"], include_history=True)
     pred_m = aggregate_summary_to_monthly(df_dead, ["D-X"], include_history=False)
     assert pred_m["wc_sim"].isna().all()
 
-    sm, pwm = compute_norne_opm_scoreboard(pred_m, obs_m, ["D-X"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="monthly")
+    sm, pwm = compute_norne_opm_scoreboard(
+        pred_m, obs_m, ["D-X"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="monthly"
+    )
     assert np.isnan(sm["wc_mean_error_pts"])
     assert np.isnan(pwm["wc_mae_pts"].iloc[0])
 
@@ -628,17 +744,89 @@ def test_regime_stratification_vol_weighted_and_active_only_wape() -> None:
     months = pd.to_datetime(["2005-09-01", "2005-10-01"])
     obs_rows = [
         # Continuous well C1: obs=[100, 100], pred=[90, 110] -> WAPE=10%, vol_err=600/6000, wc MAE=2 pts
-        {"month_start": months[0], "days_in_period": 30.0, "well": "C1", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 3000.0},
-        {"month_start": months[1], "days_in_period": 30.0, "well": "C1", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 3000.0},
+        {
+            "month_start": months[0],
+            "days_in_period": 30.0,
+            "well": "C1",
+            "oil_rate_obs": 100.0,
+            "water_rate_obs": 25.0,
+            "liq_rate_obs": 125.0,
+            "wc_obs": 0.20,
+            "oil_vol_obs": 3000.0,
+        },
+        {
+            "month_start": months[1],
+            "days_in_period": 30.0,
+            "well": "C1",
+            "oil_rate_obs": 100.0,
+            "water_rate_obs": 25.0,
+            "liq_rate_obs": 125.0,
+            "wc_obs": 0.20,
+            "oil_vol_obs": 3000.0,
+        },
         # Intermittent well I1: obs=[100, 0], pred=[80, 100] -> WAPE=120%, active_only WAPE=20%, wc MAE=10 pts
-        {"month_start": months[0], "days_in_period": 30.0, "well": "I1", "oil_rate_obs": 100.0, "water_rate_obs": 100.0, "liq_rate_obs": 200.0, "wc_obs": 0.50, "oil_vol_obs": 3000.0},
-        {"month_start": months[1], "days_in_period": 30.0, "well": "I1", "oil_rate_obs": 0.0, "water_rate_obs": 0.0, "liq_rate_obs": 0.0, "wc_obs": np.nan, "oil_vol_obs": 0.0},
+        {
+            "month_start": months[0],
+            "days_in_period": 30.0,
+            "well": "I1",
+            "oil_rate_obs": 100.0,
+            "water_rate_obs": 100.0,
+            "liq_rate_obs": 200.0,
+            "wc_obs": 0.50,
+            "oil_vol_obs": 3000.0,
+        },
+        {
+            "month_start": months[1],
+            "days_in_period": 30.0,
+            "well": "I1",
+            "oil_rate_obs": 0.0,
+            "water_rate_obs": 0.0,
+            "liq_rate_obs": 0.0,
+            "wc_obs": np.nan,
+            "oil_vol_obs": 0.0,
+        },
     ]
     pred_rows = [
-        {"month_start": months[0], "days_in_period": 30.0, "well": "C1", "oil_rate_sim": 90.0, "water_rate_sim": 25.0, "liq_rate_sim": 115.0, "wc_sim": 0.22, "oil_vol_sim": 2700.0},
-        {"month_start": months[1], "days_in_period": 30.0, "well": "C1", "oil_rate_sim": 110.0, "water_rate_sim": 25.0, "liq_rate_sim": 135.0, "wc_sim": 0.18, "oil_vol_sim": 3300.0},
-        {"month_start": months[0], "days_in_period": 30.0, "well": "I1", "oil_rate_sim": 80.0, "water_rate_sim": 100.0, "liq_rate_sim": 180.0, "wc_sim": 0.60, "oil_vol_sim": 2400.0},
-        {"month_start": months[1], "days_in_period": 30.0, "well": "I1", "oil_rate_sim": 100.0, "water_rate_sim": 100.0, "liq_rate_sim": 200.0, "wc_sim": 0.50, "oil_vol_sim": 3000.0},
+        {
+            "month_start": months[0],
+            "days_in_period": 30.0,
+            "well": "C1",
+            "oil_rate_sim": 90.0,
+            "water_rate_sim": 25.0,
+            "liq_rate_sim": 115.0,
+            "wc_sim": 0.22,
+            "oil_vol_sim": 2700.0,
+        },
+        {
+            "month_start": months[1],
+            "days_in_period": 30.0,
+            "well": "C1",
+            "oil_rate_sim": 110.0,
+            "water_rate_sim": 25.0,
+            "liq_rate_sim": 135.0,
+            "wc_sim": 0.18,
+            "oil_vol_sim": 3300.0,
+        },
+        {
+            "month_start": months[0],
+            "days_in_period": 30.0,
+            "well": "I1",
+            "oil_rate_sim": 80.0,
+            "water_rate_sim": 100.0,
+            "liq_rate_sim": 180.0,
+            "wc_sim": 0.60,
+            "oil_vol_sim": 2400.0,
+        },
+        {
+            "month_start": months[1],
+            "days_in_period": 30.0,
+            "well": "I1",
+            "oil_rate_sim": 100.0,
+            "water_rate_sim": 100.0,
+            "liq_rate_sim": 200.0,
+            "wc_sim": 0.50,
+            "oil_vol_sim": 3000.0,
+        },
     ]
     sm, _ = compute_norne_opm_scoreboard(
         pd.DataFrame(pred_rows),
@@ -649,7 +837,7 @@ def test_regime_stratification_vol_weighted_and_active_only_wape() -> None:
         cadence="monthly",
         regime_map={"C1": "continuous", "I1": "intermittent"},
     )
-    assert sm["oil_mean_error_pct"] == pytest.approx(65.0, abs=1e-12)            # (10 + 120) / 2
+    assert sm["oil_mean_error_pct"] == pytest.approx(65.0, abs=1e-12)  # (10 + 120) / 2
     assert sm["oil_wape_continuous_pct"] == pytest.approx(10.0, abs=1e-12)
     assert sm["wc_mae_continuous_pts"] == pytest.approx(2.0, abs=1e-12)
     assert sm["oil_wape_intermittent_pct"] == pytest.approx(120.0, abs=1e-12)
@@ -746,9 +934,7 @@ DATES
 
     # Case 1 restart deck: _pre_tcut.inc ends cleanly right after DATES 1 'SEP' 2005 /
     c1_dir = tmp_path / "c1"
-    d1 = build_norne_restart_deck(
-        deck, c1_dir / "C1.DATA", "REF", 2, t_cut, ctrl, "bhp_frozen_inj", schedule_info=info
-    )
+    d1 = build_norne_restart_deck(deck, c1_dir / "C1.DATA", "REF", 2, t_cut, ctrl, "bhp_frozen_inj", schedule_info=info)
     inc1_path = c1_dir / "C1_pre_tcut.inc"
     inc1 = inc1_path.read_text(encoding="utf-8")
     assert "1 'AUG' 2005" in inc1
@@ -776,8 +962,16 @@ DATES
     # Restore clean include; tampering post-marker with newly expanded forbidden keywords MUST also fail
     inc1_path.write_text(inc1, encoding="utf-8")
     d1_clean = d1.read_text(encoding="utf-8")
-    for kw_block in ("WEFAC\n  'B-1H' 0.5 /\n/", "WELTARG\n  'B-1H' 'BHP' 100 /\n/", "WPIMULT\n  'B-1H' 0.5 /\n/", "TSTEP\n  5 /\n", "INCLUDE\n  'x.inc' /\n"):
-        d1.write_text(d1_clean.replace(POST_TCUT_FORECAST_MARKER, POST_TCUT_FORECAST_MARKER + "\n" + kw_block), encoding="utf-8")
+    for kw_block in (
+        "WEFAC\n  'B-1H' 0.5 /\n/",
+        "WELTARG\n  'B-1H' 'BHP' 100 /\n/",
+        "WPIMULT\n  'B-1H' 0.5 /\n/",
+        "TSTEP\n  5 /\n",
+        "INCLUDE\n  'x.inc' /\n",
+    ):
+        d1.write_text(
+            d1_clean.replace(POST_TCUT_FORECAST_MARKER, POST_TCUT_FORECAST_MARKER + "\n" + kw_block), encoding="utf-8"
+        )
         with pytest.raises(ValueError, match="Forbidden post-T_cut"):
             verify_deck_zero_leakage(d1, "bhp_frozen_inj", ctrl, t_cut=t_cut)
     d1.write_text(d1_clean, encoding="utf-8")
@@ -807,7 +1001,13 @@ DATES
     assert base_m_txt.index("BASIC=2") < base_m_txt.index("1 'SEP' 2005")
 
     c1_m = build_norne_restart_deck(
-        mdeck, tmp_path / "m1" / "M1.DATA", "M0", 2, t_cut, ctrl, "bhp_frozen_inj",
+        mdeck,
+        tmp_path / "m1" / "M1.DATA",
+        "M0",
+        2,
+        t_cut,
+        ctrl,
+        "bhp_frozen_inj",
         schedule_info=parse_norne_schedule_dates_and_wells(mdeck, t_cut=t_cut),
     )
     inc_m = (tmp_path / "m1" / "M1_pre_tcut.inc").read_text(encoding="utf-8")
@@ -960,9 +1160,13 @@ def test_leading_pre_tcut_nans_fill_zero_no_bfill() -> None:
     # Monthly aggregation keeps all 3.0 kSm3 between T_cut (0.0) and 2005-10-01 (3000.0)
     obs_m = aggregate_summary_to_monthly(df, ["W1"], include_history=True)
     pred_m = aggregate_summary_to_monthly(df, ["W1"], include_history=False)
-    sm, _ = compute_norne_opm_scoreboard(pred_m, obs_m, ["W1"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="monthly")
+    sm, _ = compute_norne_opm_scoreboard(
+        pred_m, obs_m, ["W1"], "2005-09-01", "opm_blind_bhp_frozen_inj", cadence="monthly"
+    )
     assert sm["field_cum_oil_obs_ksm3"] == pytest.approx(3.0, abs=1e-6)
-    exact = verify_scoreboard_obs_conservation(pd.DataFrame([sm]), df, ["W1"], t_cut="2005-09-01", end_date="2005-10-01")
+    exact = verify_scoreboard_obs_conservation(
+        pd.DataFrame([sm]), df, ["W1"], t_cut="2005-09-01", end_date="2005-10-01"
+    )
     assert exact == pytest.approx(3.0, abs=1e-6)
 
 
@@ -978,23 +1182,96 @@ def test_day_weighted_native_metrics_and_wc_parity_counts() -> None:
     # Uniform W1 oil WAPE = 100/200 * 100 = 50%, wc MAE = 30 pts
     obs_df = pd.DataFrame(
         [
-            {"date": dates[0], "days_in_period": 1.0, "well": "W1", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 100.0},
-            {"date": dates[1], "days_in_period": 30.0, "well": "W1", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 3000.0},
-            {"date": dates[0], "days_in_period": 1.0, "well": "W2", "oil_rate_obs": 100.0, "water_rate_obs": 25.0, "liq_rate_obs": 125.0, "wc_obs": 0.20, "oil_vol_obs": 100.0},
-            {"date": dates[1], "days_in_period": 30.0, "well": "W2", "oil_rate_obs": 0.0, "water_rate_obs": 0.0, "liq_rate_obs": 0.0, "wc_obs": np.nan, "oil_vol_obs": 0.0},
+            {
+                "date": dates[0],
+                "days_in_period": 1.0,
+                "well": "W1",
+                "oil_rate_obs": 100.0,
+                "water_rate_obs": 25.0,
+                "liq_rate_obs": 125.0,
+                "wc_obs": 0.20,
+                "oil_vol_obs": 100.0,
+            },
+            {
+                "date": dates[1],
+                "days_in_period": 30.0,
+                "well": "W1",
+                "oil_rate_obs": 100.0,
+                "water_rate_obs": 25.0,
+                "liq_rate_obs": 125.0,
+                "wc_obs": 0.20,
+                "oil_vol_obs": 3000.0,
+            },
+            {
+                "date": dates[0],
+                "days_in_period": 1.0,
+                "well": "W2",
+                "oil_rate_obs": 100.0,
+                "water_rate_obs": 25.0,
+                "liq_rate_obs": 125.0,
+                "wc_obs": 0.20,
+                "oil_vol_obs": 100.0,
+            },
+            {
+                "date": dates[1],
+                "days_in_period": 30.0,
+                "well": "W2",
+                "oil_rate_obs": 0.0,
+                "water_rate_obs": 0.0,
+                "liq_rate_obs": 0.0,
+                "wc_obs": np.nan,
+                "oil_vol_obs": 0.0,
+            },
         ]
     )
     pred_dead_w2 = pd.DataFrame(
         [
-            {"date": dates[0], "well": "W1", "oil_rate_sim": 200.0, "water_rate_sim": 800.0, "liq_rate_sim": 1000.0, "wc_sim": 0.80, "oil_vol_sim": 200.0},
-            {"date": dates[1], "well": "W1", "oil_rate_sim": 100.0, "water_rate_sim": 25.0, "liq_rate_sim": 125.0, "wc_sim": 0.20, "oil_vol_sim": 3000.0},
-            {"date": dates[0], "well": "W2", "oil_rate_sim": 0.0, "water_rate_sim": 0.0, "liq_rate_sim": 0.0, "wc_sim": np.nan, "oil_vol_sim": 0.0},
-            {"date": dates[1], "well": "W2", "oil_rate_sim": 0.0, "water_rate_sim": 0.0, "liq_rate_sim": 0.0, "wc_sim": np.nan, "oil_vol_sim": 0.0},
+            {
+                "date": dates[0],
+                "well": "W1",
+                "oil_rate_sim": 200.0,
+                "water_rate_sim": 800.0,
+                "liq_rate_sim": 1000.0,
+                "wc_sim": 0.80,
+                "oil_vol_sim": 200.0,
+            },
+            {
+                "date": dates[1],
+                "well": "W1",
+                "oil_rate_sim": 100.0,
+                "water_rate_sim": 25.0,
+                "liq_rate_sim": 125.0,
+                "wc_sim": 0.20,
+                "oil_vol_sim": 3000.0,
+            },
+            {
+                "date": dates[0],
+                "well": "W2",
+                "oil_rate_sim": 0.0,
+                "water_rate_sim": 0.0,
+                "liq_rate_sim": 0.0,
+                "wc_sim": np.nan,
+                "oil_vol_sim": 0.0,
+            },
+            {
+                "date": dates[1],
+                "well": "W2",
+                "oil_rate_sim": 0.0,
+                "water_rate_sim": 0.0,
+                "liq_rate_sim": 0.0,
+                "wc_sim": np.nan,
+                "oil_vol_sim": 0.0,
+            },
         ]
     )
     sm, pw = compute_norne_opm_scoreboard(
-        pred_dead_w2, obs_df, eval_wells=["W1", "W2"], t_cut="2005-09-01",
-        case_name="case_a", cadence="native", regime_map={"W1": "continuous", "W2": "intermittent"},
+        pred_dead_w2,
+        obs_df,
+        eval_wells=["W1", "W2"],
+        t_cut="2005-09-01",
+        case_name="case_a",
+        cadence="native",
+        regime_map={"W1": "continuous", "W2": "intermittent"},
     )
     w1_row = pw.loc[pw["well"] == "W1"].iloc[0]
     assert w1_row["oil_wape_pct"] == pytest.approx(100.0 / 31.0, abs=1e-9)
@@ -1008,8 +1285,13 @@ def test_day_weighted_native_metrics_and_wc_parity_counts() -> None:
     # Uniform fallback when days_in_period is absent or sums to 0
     obs_no_days = obs_df.drop(columns=["days_in_period"])
     sm_u, pw_u = compute_norne_opm_scoreboard(
-        pred_dead_w2, obs_no_days, eval_wells=["W1", "W2"], t_cut="2005-09-01",
-        case_name="case_a", cadence="native", regime_map={"W1": "continuous", "W2": "intermittent"},
+        pred_dead_w2,
+        obs_no_days,
+        eval_wells=["W1", "W2"],
+        t_cut="2005-09-01",
+        case_name="case_a",
+        cadence="native",
+        regime_map={"W1": "continuous", "W2": "intermittent"},
     )
     w1_u = pw_u.loc[pw_u["well"] == "W1"].iloc[0]
     assert w1_u["oil_wape_pct"] == pytest.approx(50.0, abs=1e-9)
@@ -1018,8 +1300,13 @@ def test_day_weighted_native_metrics_and_wc_parity_counts() -> None:
     obs_zero_days = obs_df.copy()
     obs_zero_days["days_in_period"] = 0.0
     _, pw_z = compute_norne_opm_scoreboard(
-        pred_dead_w2, obs_zero_days, eval_wells=["W1", "W2"], t_cut="2005-09-01",
-        case_name="case_a", cadence="native", regime_map={"W1": "continuous", "W2": "intermittent"},
+        pred_dead_w2,
+        obs_zero_days,
+        eval_wells=["W1", "W2"],
+        t_cut="2005-09-01",
+        case_name="case_a",
+        cadence="native",
+        regime_map={"W1": "continuous", "W2": "intermittent"},
     )
     assert pw_z.loc[pw_z["well"] == "W1", "oil_wape_pct"].iloc[0] == pytest.approx(50.0, abs=1e-9)
     assert sm_u["n_wc_scored_wells"] == 1

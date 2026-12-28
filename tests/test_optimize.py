@@ -6,7 +6,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Tuple
 
 import numpy as np
 import pandas as pd
@@ -31,7 +30,6 @@ from volve.optimize import (
     optimize_waterflood_allocation,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -42,7 +40,7 @@ def _make_asymmetric_toy_twin(
     step_days: int = 10,
     t_cut_days: int = 1080,
     seed: int = 101,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, np.ndarray]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, np.ndarray]:
     """Build an asymmetric 2-producer, 2-injector toy reservoir where one channel wastes water.
 
     I1 connects primarily to P1 (high wc_speed -> already watered out by T_cut).
@@ -82,9 +80,7 @@ def _make_asymmetric_toy_twin(
     data = {"days": days, "date": dates, "WWIR:I1": inj_mat[:, 0], "WWIR:I2": inj_mat[:, 1]}
     fopr = np.zeros(n_steps, dtype=np.float64)
     fwpr = np.zeros(n_steps, dtype=np.float64)
-    for p_idx, (prod, wc_spd, pv, k_val) in enumerate(
-        (("P1", 8.0, 50000.0, 3.0), ("P2", 0.55, 220000.0, 2.2))
-    ):
+    for p_idx, (prod, wc_spd, pv, k_val) in enumerate((("P1", 8.0, 50000.0, 3.0), ("P2", 0.55, 220000.0, 2.2))):
         q_state = 80.0
         cum_alloc = 0.0
         q_o = np.zeros(n_steps, dtype=np.float64)
@@ -133,9 +129,7 @@ def _simulate_asymmetric_truth(
     alpha = float(np.exp(-float(step_days) / 80.0))
     inj_mat = sched_df[["I1", "I2"]].to_numpy(dtype=np.float64)
     data = {"days": days, "date": dates, "WWIR:I1": inj_mat[:, 0], "WWIR:I2": inj_mat[:, 1]}
-    for p_idx, (prod, wc_spd, pv, k_val) in enumerate(
-        (("P1", 8.0, 50000.0, 3.0), ("P2", 0.55, 220000.0, 2.2))
-    ):
+    for p_idx, (prod, wc_spd, pv, k_val) in enumerate((("P1", 8.0, 50000.0, 3.0), ("P2", 0.55, 220000.0, 2.2))):
         q_state = 80.0
         cum_alloc = 0.0
         q_o = np.zeros(n_steps, dtype=np.float64)
@@ -290,7 +284,7 @@ def test_optimizer_beats_frozen_and_equal_on_asymmetric_twin() -> None:
     )
     opt_res = optimize_waterflood_allocation(obs_df, inj_df, cutoff=t_cut, config=cfg)
 
-    def _build_sched(rates_i1_i2: Tuple[float, float]) -> pd.DataFrame:
+    def _build_sched(rates_i1_i2: tuple[float, float]) -> pd.DataFrame:
         s = sched_base[["days", "date", "I1", "I2"]].copy()
         s.loc[s["days"] > t_cut, "I1"] = rates_i1_i2[0]
         s.loc[s["days"] > t_cut, "I2"] = rates_i1_i2[1]
@@ -315,7 +309,7 @@ def test_optimizer_beats_frozen_and_equal_on_asymmetric_twin() -> None:
         producers=("P1", "P2"),
         injectors=("I1", "I2"),
     )
-    oil_map = dict(zip(eval_df["policy"], eval_df["cum_oil_ksm3"]))
+    oil_map = dict(zip(eval_df["policy"], eval_df["cum_oil_ksm3"], strict=True))
     assert opt_rates[1] > opt_rates[0]  # Shifts water to oil-rich I2
     assert oil_map["Optimized"] > oil_map["Frozen Pre-T_cut"]
     assert oil_map["Optimized"] > oil_map["Equal Allocation"]
@@ -382,13 +376,13 @@ def test_counterfactual_deck_builder_and_verifier(tmp_path: Path) -> None:
 def test_evaluate_egg_counterfactual_policies_catches_pre_tcut_drift() -> None:
     sched = generate_egg_injection_schedule(total_days=200, step_days=10, change_interval_days=50, seed=3)
     conn = np.full((len(EGG_PRODUCERS), len(EGG_INJECTORS)), 0.12)
-    s_base = _simulate_toy_egg_summary(sched, perm_scale=1.0, conn_matrix=conn, tau_days=100.0, wc_speed=1.0, koval_k=2.5)
+    s_base = _simulate_toy_egg_summary(
+        sched, perm_scale=1.0, conn_matrix=conn, tau_days=100.0, wc_speed=1.0, koval_k=2.5
+    )
     s_drift = s_base.copy()
     s_drift.loc[s_drift["days"] <= 100, "WOPR:PROD1"] *= 1.05
     with pytest.raises(AssertionError, match="conservation violated"):
-        evaluate_egg_counterfactual_policies(
-            {"base": s_base, "drift": s_drift}, baseline_key="base", t_cut_days=100
-        )
+        evaluate_egg_counterfactual_policies({"base": s_base, "drift": s_drift}, baseline_key="base", t_cut_days=100)
 
 
 # ---------------------------------------------------------------------------
@@ -403,9 +397,9 @@ def test_cli_optimize_subcommand_end_to_end_and_help(tmp_path: Path) -> None:
     obs_df[["date", "well", "oil_rate_sm3d", "wat_rate_sm3d"]].rename(
         columns={"oil_rate_sm3d": "oil_rate", "wat_rate_sm3d": "water_rate"}
     ).to_csv(p_csv, index=False)
-    inj_df[["date", "well", "winj_rate_sm3d"]].rename(
-        columns={"winj_rate_sm3d": "water_inj_rate"}
-    ).to_csv(i_csv, index=False)
+    inj_df[["date", "well", "winj_rate_sm3d"]].rename(columns={"winj_rate_sm3d": "water_inj_rate"}).to_csv(
+        i_csv, index=False
+    )
     out_dir = tmp_path / "opt_out"
 
     with pytest.raises(SystemExit) as exc:
@@ -415,15 +409,26 @@ def test_cli_optimize_subcommand_end_to_end_and_help(tmp_path: Path) -> None:
     cli_main(
         [
             "optimize",
-            "--csv", str(p_csv),
-            "--injectors-csv", str(i_csv),
-            "--horizon", "360",
-            "--blocks", "2",
-            "--n-bootstrap", "4",
-            "--output-dir", str(out_dir),
+            "--csv",
+            str(p_csv),
+            "--injectors-csv",
+            str(i_csv),
+            "--horizon",
+            "360",
+            "--blocks",
+            "2",
+            "--n-bootstrap",
+            "4",
+            "--output-dir",
+            str(out_dir),
         ]
     )
-    for fname in ("optimal_schedule.csv", "connectivity_bootstrap.csv", "member_outcomes.csv", "optimization_summary.json"):
+    for fname in (
+        "optimal_schedule.csv",
+        "connectivity_bootstrap.csv",
+        "member_outcomes.csv",
+        "optimization_summary.json",
+    ):
         assert (out_dir / fname).exists(), f"Missing {fname}"
     summary = json.loads((out_dir / "optimization_summary.json").read_text(encoding="utf-8"))
     assert summary["n_control_blocks"] == 2
@@ -541,7 +546,9 @@ def test_gentil_and_koval_modes_equality_vs_throttling() -> None:
     )
     res_t = optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=cfg_t)
     assert float(res_t.optimal_schedule_df["total_inj_sm3d"].iloc[0]) < 200.0 - 1e-3
-    assert res_t.surrogate_summary["optimized_risk_obj_ksm3"] >= res_t.surrogate_summary["baseline_risk_obj_ksm3"] - 1e-9
+    assert (
+        res_t.surrogate_summary["optimized_risk_obj_ksm3"] >= res_t.surrogate_summary["baseline_risk_obj_ksm3"] - 1e-9
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -571,7 +578,7 @@ def test_b01_koval_use_alloc_simulation_parity() -> None:
     # Place initial dimensionless times firmly inside the Koval transition zone (1/K, K).
     ens._td0_mat[:] = 1.0 / np.maximum(ens._k_mat, 1.0 + 1e-6) + 0.08
 
-    def _manual_koval(use_alloc: bool) -> Tuple[np.ndarray, np.ndarray]:
+    def _manual_koval(use_alloc: bool) -> tuple[np.ndarray, np.ndarray]:
         n_boot, n_prod = ens._tau.shape
         q_liq = ens._q0_mat.copy()
         td = ens._td0_mat.copy()
@@ -636,6 +643,7 @@ def test_b02_string_vs_numeric_cutoff_parity_shifted_origin() -> None:
 
 def test_b07_slsqp_convergence_metadata_and_post_projection_ranking(monkeypatch: pytest.MonkeyPatch) -> None:
     from scipy.optimize import OptimizeResult
+
     import volve.optimize as opt_mod
     from volve.optimize import _crmp_bases
 
@@ -837,9 +845,9 @@ def test_optimize_field_dataset_auto_cutoff(tmp_path: Path) -> None:
     obs_df[["date", "well", "oil_rate_sm3d", "wat_rate_sm3d"]].rename(
         columns={"oil_rate_sm3d": "oil_rate", "wat_rate_sm3d": "water_rate"}
     ).to_csv(p_csv, index=False)
-    inj_df[["date", "well", "winj_rate_sm3d"]].rename(
-        columns={"winj_rate_sm3d": "water_inj_rate"}
-    ).to_csv(i_csv, index=False)
+    inj_df[["date", "well", "winj_rate_sm3d"]].rename(columns={"winj_rate_sm3d": "water_inj_rate"}).to_csv(
+        i_csv, index=False
+    )
 
     ds = load_field_csv(p_csv, injectors_csv=i_csv)
     u_dates = sorted(pd.Timestamp(d) for d in pd.to_datetime(ds.obs_panel_df["date"]).dropna().unique())
@@ -852,5 +860,3 @@ def test_optimize_field_dataset_auto_cutoff(tmp_path: Path) -> None:
     assert len(res.optimal_schedule_df) == 1
     assert not res.connectivity_df.empty
     assert len(res.member_outcomes_df) == 4
-
-

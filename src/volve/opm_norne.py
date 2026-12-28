@@ -7,18 +7,15 @@ Re-exports all public and tested symbols from ``volve.eclipse_parser``, ``volve.
 
 from __future__ import annotations
 
+from volve.eclipse_parser import _EXPAND_SECTIONS as _EXPAND_SECTIONS
+from volve.eclipse_parser import _INCLUDE_NAME_HINTS as _INCLUDE_NAME_HINTS
+from volve.eclipse_parser import _MONTH_FMT as _MONTH_FMT
+from volve.eclipse_parser import _MONTH_MAP as _MONTH_MAP
+from volve.eclipse_parser import _SECTIONS as _SECTIONS
+from volve.eclipse_parser import _SKIP_DATA_KEYWORDS as _SKIP_DATA_KEYWORDS
 from volve.eclipse_parser import (
-    _EXPAND_SECTIONS,
-    _INCLUDE_NAME_HINTS,
-    _MONTH_FMT,
-    _MONTH_MAP,
-    _SECTIONS,
-    _SKIP_DATA_KEYWORDS,
     FORBIDDEN_POST_TCUT_KEYWORDS,
     POST_TCUT_FORECAST_MARKER,
-    _coerce_date,
-    _is_non_default_conn_token,
-    _safe_float,
     expand_path_aliases,
     find_record_terminator,
     find_unquoted_slash,
@@ -30,22 +27,25 @@ from volve.eclipse_parser import (
     strip_eclipse_comment,
     tokenize_record,
 )
+from volve.eclipse_parser import _coerce_date as _coerce_date
+from volve.eclipse_parser import _is_non_default_conn_token as _is_non_default_conn_token
+from volve.eclipse_parser import _safe_float as _safe_float
+from volve.norne_deck import _audit_pre_tcut_include as _audit_pre_tcut_include
+from volve.norne_deck import _build_pre_tcut_schedule_lines as _build_pre_tcut_schedule_lines
+from volve.norne_deck import _build_wconinje_block as _build_wconinje_block
 from volve.norne_deck import (
-    _audit_pre_tcut_include,
-    _build_pre_tcut_schedule_lines,
-    _build_wconinje_block,
     _build_wconprod_block,
-    _ensure_summary_vectors_lines,
-    _extract_path_aliases_from_deck,
-    _format_wconinje_record,
-    _rewrite_include_lines_abs,
-    _split_deck_sections,
     build_norne_base_deck_with_rptrst,
     build_norne_restart_deck,
     extract_pre_tcut_flowing_controls,
     parse_norne_schedule_dates_and_wells,
     verify_deck_zero_leakage,
 )
+from volve.norne_deck import _ensure_summary_vectors_lines as _ensure_summary_vectors_lines
+from volve.norne_deck import _extract_path_aliases_from_deck as _extract_path_aliases_from_deck
+from volve.norne_deck import _format_wconinje_record as _format_wconinje_record
+from volve.norne_deck import _rewrite_include_lines_abs as _rewrite_include_lines_abs
+from volve.norne_deck import _split_deck_sections as _split_deck_sections
 from volve.norne_scoring import (
     FLOWING_LOOKBACK_DAYS,
     FLOWING_OIL_RATE_THRESHOLD_SM3D,
@@ -57,7 +57,6 @@ from volve.norne_scoring import (
     REQUIRED_SUMMARY_VECTORS,
     VALID_CASE_MODES,
     _cumulative_from_vector_or_trapezoid,
-    _safe_period_weights,
     aggregate_summary_to_monthly,
     check_step1_collapse,
     classify_norne_well_regimes,
@@ -69,9 +68,10 @@ from volve.norne_scoring import (
     recompute_norne_opm_outputs,
     verify_scoreboard_obs_conservation,
 )
+from volve.norne_scoring import _safe_period_weights as _safe_period_weights
+from volve.opm_io import _get_well_series as _get_well_series
+from volve.opm_io import _normalize_summary_index as _normalize_summary_index
 from volve.opm_io import (
-    _get_well_series,
-    _normalize_summary_index,
     list_unrst_report_steps,
     read_opm_summary_dataframe,
 )

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -50,7 +51,7 @@ from volve.models import (
 )
 from volve.physics import CRMPModel, KovalFractionalFlowModel
 
-_MULTIDAY_TAB_COLS: Tuple[str, ...] = (
+_MULTIDAY_TAB_COLS: tuple[str, ...] = (
     "well_idx",
     "f_oil_cur",
     "f_oil_r3",
@@ -75,14 +76,14 @@ _MULTIDAY_TAB_COLS: Tuple[str, ...] = (
 class FieldForecastConfig:
     """Configuration for generic zero-leakage field forecasting and calibration."""
 
-    cutoff_date: Optional[str] = None
-    val_start: Optional[str] = None
+    cutoff_date: str | None = None
+    val_start: str | None = None
     horizon_days: int = 30
     seq_len: int = 30
     lag_tolerance_days: int = 10
     min_well_samples: int = 30
     model_family: str = "blend_all"  # "blend_all" | "gbr" | "gru" | "tcn"
-    ensemble_seeds: Tuple[int, ...] = (42, 43, 44)
+    ensemble_seeds: tuple[int, ...] = (42, 43, 44)
     max_epochs: int = 40
     alpha: float = 0.20
     aci_gamma: float = 0.01
@@ -94,8 +95,7 @@ class FieldForecastConfig:
     def __post_init__(self) -> None:
         if self.model_family not in {"blend_all", "gbr", "gru", "tcn"}:
             raise ValueError(
-                f"Unsupported model_family={self.model_family!r}. "
-                "Expected one of ('blend_all', 'gbr', 'gru', 'tcn')."
+                f"Unsupported model_family={self.model_family!r}. Expected one of ('blend_all', 'gbr', 'gru', 'tcn')."
             )
         if self.horizon_days < 1:
             raise ValueError(f"horizon_days must be >= 1, got {self.horizon_days!r}.")
@@ -125,8 +125,8 @@ class FieldForecastResult:
     portfolio_mc_df: pd.DataFrame
     crmp_params_df: pd.DataFrame
     koval_params_df: pd.DataFrame
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    output_dir: Optional[Path] = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    output_dir: Path | None = None
 
 
 def _enforce_calibrated_non_crossing(df: pd.DataFrame) -> pd.DataFrame:
@@ -165,9 +165,9 @@ def _enforce_calibrated_non_crossing(df: pd.DataFrame) -> pd.DataFrame:
 
 def _resolve_splits(
     dates: pd.Series,
-    cutoff_date: Optional[str],
-    val_start: Optional[str],
-) -> Tuple[str, str]:
+    cutoff_date: str | None,
+    val_start: str | None,
+) -> tuple[str, str]:
     """Resolve and validate strictly ordered chronological splits (min < val_start < cutoff < max)."""
     d_norm = _as_dt64_ns(dates)
     u_dates = sorted(pd.Timestamp(d) for d in d_norm.dropna().unique())
@@ -185,8 +185,7 @@ def _resolve_splits(
         pre_dates = [d for d in u_dates if d < cut_ts]
         if len(pre_dates) < 2:
             raise ValueError(
-                f"Insufficient dates before cutoff_date={cut_ts.strftime('%Y-%m-%d')} "
-                f"(found {len(pre_dates)})."
+                f"Insufficient dates before cutoff_date={cut_ts.strftime('%Y-%m-%d')} (found {len(pre_dates)})."
             )
         # Target ~15% of total timeline (≈20% of a 75% pre-cutoff window).
         target_len = max(1, int(round(0.15 * len(u_dates))))
@@ -205,7 +204,7 @@ def _resolve_splits(
     return val_ts.strftime("%Y-%m-%d"), cut_ts.strftime("%Y-%m-%d")
 
 
-def _family_weights(model_family: str) -> Tuple[float, float, float]:
+def _family_weights(model_family: str) -> tuple[float, float, float]:
     if model_family == "blend_all":
         return (0.50, 0.25, 0.25)
     if model_family == "gru":
@@ -228,7 +227,7 @@ def _run_daily_forecast(
     val_start: str,
     cutoff_date: str,
     device: torch.device,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, str, Dict[str, Any]]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, str, dict[str, Any]]:
     cutoff_ts = pd.Timestamp(cutoff_date)
     val_start_ts = pd.Timestamp(val_start)
 
@@ -240,23 +239,20 @@ def _run_daily_forecast(
         if len(inj_pre) > 0 and float(inj_pre.to_numpy(dtype=np.float64).sum()) > 0.0:
             has_pre_inj = True
 
-    crmp_model: Optional[CRMPModel] = None
-    koval_model: Optional[KovalFractionalFlowModel] = None
+    crmp_model: CRMPModel | None = None
+    koval_model: KovalFractionalFlowModel | None = None
     crmp_params_df = pd.DataFrame()
     koval_params_df = pd.DataFrame()
 
     prod_pre = dataset.prod_df.loc[pd.to_datetime(dataset.prod_df["DATEPRD"]) < cutoff_ts]
     has_pre_surface_sensors = bool(
-        len(prod_pre) > 0
-        and all(prod_pre[c].notna().any() for c in ("AVG_WHP_P", "AVG_WHT_P", "AVG_CHOKE_SIZE_P"))
+        len(prod_pre) > 0 and all(prod_pre[c].notna().any() for c in ("AVG_WHP_P", "AVG_WHT_P", "AVG_CHOKE_SIZE_P"))
     )
 
     if has_pre_inj:
         feature_set = "v3_crm_physics"
         crmp_model = CRMPModel().fit(dataset.prod_df, dataset.inj_df, fit_cutoff=cutoff_ts)
-        koval_model = KovalFractionalFlowModel().fit(
-            dataset.prod_df, crmp_model, dataset.inj_df, fit_cutoff=cutoff_ts
-        )
+        koval_model = KovalFractionalFlowModel().fit(dataset.prod_df, crmp_model, dataset.inj_df, fit_cutoff=cutoff_ts)
         crmp_params_df = crmp_model.to_parameters_df()
         koval_params_df = koval_model.to_parameters_df()
     elif has_pre_surface_sensors:
@@ -322,13 +318,13 @@ def _run_daily_forecast(
         device=str(device),
     )
 
-    va_parts: List[np.ndarray] = []
-    te_parts: List[np.ndarray] = []
-    part_weights: List[float] = []
+    va_parts: list[np.ndarray] = []
+    te_parts: list[np.ndarray] = []
+    part_weights: list[float] = []
 
     if wg > 0.0:
-        gru_va_list: List[np.ndarray] = []
-        gru_te_list: List[np.ndarray] = []
+        gru_va_list: list[np.ndarray] = []
+        gru_te_list: list[np.ndarray] = []
         for sd in seeds:
             seed_everything(int(sd), deterministic=True)
             m_gru = QuantileMultiWellGRU(
@@ -363,8 +359,8 @@ def _run_daily_forecast(
         part_weights.append(wg)
 
     if wt > 0.0:
-        tcn_va_list: List[np.ndarray] = []
-        tcn_te_list: List[np.ndarray] = []
+        tcn_va_list: list[np.ndarray] = []
+        tcn_te_list: list[np.ndarray] = []
         for sd in seeds:
             seed_everything(int(sd), deterministic=False)
             m_tcn = QuantileMultiWellTCN(
@@ -425,15 +421,11 @@ def _run_daily_forecast(
 
     meta_va = ds.meta.loc[va_mask].reset_index(drop=True)
     reg_va = regimes.loc[va_mask].reset_index(drop=True)
-    val_oof_df = _enforce_calibrated_non_crossing(
-        _preds_to_df(meta_va, reg_va, va_raw, target_mode="median_log")
-    )
+    val_oof_df = _enforce_calibrated_non_crossing(_preds_to_df(meta_va, reg_va, va_raw, target_mode="median_log"))
 
     meta_te = ds.meta.loc[te_mask].reset_index(drop=True)
     reg_te = regimes.loc[te_mask].reset_index(drop=True)
-    pred_te_df = _enforce_calibrated_non_crossing(
-        _preds_to_df(meta_te, reg_te, te_raw, target_mode="median_log")
-    )
+    pred_te_df = _enforce_calibrated_non_crossing(_preds_to_df(meta_te, reg_te, te_raw, target_mode="median_log"))
 
     cal_df = apply_causal_cqr_aci(
         pred_te_df,
@@ -511,7 +503,7 @@ def _build_multiday_features(
         inj_roll3 = pd.Series(dtype=np.float64)
         inj_roll6 = pd.Series(dtype=np.float64)
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for wi, w in enumerate(wells):
         gw = obs_panel_df.loc[obs_panel_df["well"] == w].sort_values("date").reset_index(drop=True)
         n = len(gw)
@@ -579,7 +571,7 @@ def _build_multiday_sequences(
     meta_df: pd.DataFrame,
     seq_len: int,
     wells: Sequence[str],
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Build causal 3D sequences `(N, seq_len, 5)` and static `(N, W + 4)` for multi-day cadence."""
     if not inj_panel_df.empty:
         inj_total = (
@@ -593,8 +585,8 @@ def _build_multiday_sequences(
 
     n_wells = len(wells)
     well_to_oh = {w: i for i, w in enumerate(wells)}
-    per_well_mat: Dict[str, np.ndarray] = {}
-    per_well_idx: Dict[str, Dict[pd.Timestamp, int]] = {}
+    per_well_mat: dict[str, np.ndarray] = {}
+    per_well_idx: dict[str, dict[pd.Timestamp, int]] = {}
     for w in wells:
         gw = obs_panel_df.loc[obs_panel_df["well"] == w].sort_values("date").reset_index(drop=True)
         d_idx = pd.DatetimeIndex(_as_dt64_ns(gw["date"]).to_numpy())
@@ -650,8 +642,8 @@ def _train_predict_multiday_torch(
     batch_size: int = 64,
     val_frac: float = 0.15,
     patience: int = 8,
-    wc_residual_bound: Optional[float] = None,
-) -> List[np.ndarray]:
+    wc_residual_bound: float | None = None,
+) -> list[np.ndarray]:
     """Train a single-target quantile GRU/TCN strictly on training split and predict on eval arrays."""
     is_conv = model_cls is SingleTargetQuantileTCN
     seed_everything(int(seed), deterministic=not is_conv)
@@ -699,7 +691,7 @@ def _train_predict_multiday_torch(
     st_va = torch.tensor(st_va_np.astype(np.float32), device=device)
     yt_va = torch.tensor(np.asarray(y_tr[va_m], dtype=np.float32).reshape(-1), device=device)
 
-    kwargs: Dict[str, Any] = {
+    kwargs: dict[str, Any] = {
         "n_seq_feats": xs_tr.shape[-1],
         "n_static_feats": st_tr.shape[-1],
         "hidden": 24,
@@ -722,7 +714,7 @@ def _train_predict_multiday_torch(
     bs = max(2, int(batch_size))
     gen = torch.Generator(device=device).manual_seed(int(seed))
     best_val = float("inf")
-    best_state: Optional[Dict[str, torch.Tensor]] = None
+    best_state: dict[str, torch.Tensor] | None = None
     bad_epochs = 0
 
     try:
@@ -757,9 +749,9 @@ def _train_predict_multiday_torch(
         if best_state is not None:
             model.load_state_dict(best_state)
         model.eval()
-        outputs: List[np.ndarray] = []
+        outputs: list[np.ndarray] = []
         with torch.no_grad():
-            for x_ev, s_ev in zip(X_seq_eval_list, X_stat_eval_list):
+            for x_ev, s_ev in zip(X_seq_eval_list, X_stat_eval_list, strict=True):
                 xs_ev = torch.tensor(
                     ((np.asarray(x_ev, dtype=np.float64) - seq_mu) / seq_sd).astype(np.float32),
                     device=device,
@@ -788,9 +780,7 @@ def _multiday_portfolio_mc_df(
     oof_max = pd.to_datetime(oof_df["target_date"]).max()
     blind_min = pd.to_datetime(cal_df["target_date"]).min()
     if oof_max >= blind_min:
-        raise ValueError(
-            f"Multi-day MC leakage detected: oof max target_date ({oof_max}) >= blind min ({blind_min})."
-        )
+        raise ValueError(f"Multi-day MC leakage detected: oof max target_date ({oof_max}) >= blind min ({blind_min}).")
 
     wells = sorted(cal_df["well"].astype(str).unique().tolist())
     n_w = len(wells)
@@ -814,8 +804,8 @@ def _multiday_portfolio_mc_df(
     z_mat = piv.to_numpy(dtype=np.float64)
 
     phi_vec = np.full(n_w, 0.50, dtype=np.float64)
-    raw_phis: List[Optional[float]] = []
-    n_pairs: List[int] = []
+    raw_phis: list[float | None] = []
+    n_pairs: list[int] = []
     for wi in range(n_w):
         col = z_mat[:, wi]
         ok = np.isfinite(col[:-1]) & np.isfinite(col[1:])
@@ -873,7 +863,7 @@ def _multiday_portfolio_mc_df(
     tot_p50_sum = 0.0
     tot_nlo = 0.0
     tot_nhi = 0.0
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for wi, w in enumerate(wells):
         gw = cal_df.loc[cal_df["well"].astype(str) == w].sort_values("target_date")
         ti = np.array([date_to_ti[pd.Timestamp(d)] for d in gw["target_date"]], dtype=np.int64)
@@ -988,7 +978,7 @@ def _run_multiday_forecast(
     val_start: str,
     cutoff_date: str,
     device: torch.device,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, str, Dict[str, Any]]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, str, dict[str, Any]]:
     cutoff_ts = pd.Timestamp(cutoff_date)
     val_start_ts = pd.Timestamp(val_start)
 
@@ -1045,16 +1035,23 @@ def _run_multiday_forecast(
     y_do_tr_g = tr_gbr_df["oil_actual"].to_numpy(dtype=np.float64) - o_base_tr_g
     y_dw_tr_g = tr_gbr_df["wc_actual"].to_numpy(dtype=np.float64) - w_base_tr_g
 
-    va_o_parts: List[np.ndarray] = []
-    va_w_parts: List[np.ndarray] = []
-    te_o_parts: List[np.ndarray] = []
-    te_w_parts: List[np.ndarray] = []
-    part_weights: List[float] = []
+    va_o_parts: list[np.ndarray] = []
+    va_w_parts: list[np.ndarray] = []
+    te_o_parts: list[np.ndarray] = []
+    te_w_parts: list[np.ndarray] = []
+    part_weights: list[float] = []
 
     if wb > 0.0:
         gbr_max_iter = 40 if cfg.smoke else 100
 
-        def _fit_pred_gbr(df_fit: pd.DataFrame, do_fit: np.ndarray, dw_fit: np.ndarray, df_ev: pd.DataFrame, ob_ev: np.ndarray, wb_ev: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        def _fit_pred_gbr(
+            df_fit: pd.DataFrame,
+            do_fit: np.ndarray,
+            dw_fit: np.ndarray,
+            df_ev: pd.DataFrame,
+            ob_ev: np.ndarray,
+            wb_ev: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
             X_fit = df_fit[feat_cols].to_numpy(dtype=np.float64).copy()
             X_ev = df_ev[feat_cols].to_numpy(dtype=np.float64).copy()
             mu = np.mean(X_fit[:, 1:], axis=0, keepdims=True)
@@ -1102,9 +1099,15 @@ def _run_multiday_forecast(
         part_weights.append(wb)
 
     if wg > 0.0 or wt > 0.0:
-        x_seq_tr, x_stat_tr = _build_multiday_sequences(dataset.obs_panel_df, dataset.inj_panel_df, tr_df, seq_len=lookback_steps, wells=wells)
-        x_seq_va, x_stat_va = _build_multiday_sequences(dataset.obs_panel_df, dataset.inj_panel_df, va_df, seq_len=lookback_steps, wells=wells)
-        x_seq_te, x_stat_te = _build_multiday_sequences(dataset.obs_panel_df, dataset.inj_panel_df, te_df, seq_len=lookback_steps, wells=wells)
+        x_seq_tr, x_stat_tr = _build_multiday_sequences(
+            dataset.obs_panel_df, dataset.inj_panel_df, tr_df, seq_len=lookback_steps, wells=wells
+        )
+        x_seq_va, x_stat_va = _build_multiday_sequences(
+            dataset.obs_panel_df, dataset.inj_panel_df, va_df, seq_len=lookback_steps, wells=wells
+        )
+        x_seq_te, x_stat_te = _build_multiday_sequences(
+            dataset.obs_panel_df, dataset.inj_panel_df, te_df, seq_len=lookback_steps, wells=wells
+        )
         o_scale = max(float(np.std(y_do_tr)), 1.0)
         y_do_tr_s = y_do_tr / o_scale
         dates_tr = tr_df["target_date"].to_numpy()
@@ -1155,10 +1158,10 @@ def _run_multiday_forecast(
 
     w_norm = np.asarray(part_weights, dtype=np.float64)
     w_norm = w_norm / np.sum(w_norm)
-    va_oil_q = np.sort(sum(wi * a for wi, a in zip(w_norm, va_o_parts)), axis=-1)
-    va_wc_q = np.sort(sum(wi * a for wi, a in zip(w_norm, va_w_parts)), axis=-1)
-    te_oil_q = np.sort(sum(wi * a for wi, a in zip(w_norm, te_o_parts)), axis=-1)
-    te_wc_q = np.sort(sum(wi * a for wi, a in zip(w_norm, te_w_parts)), axis=-1)
+    va_oil_q = np.sort(sum(wi * a for wi, a in zip(w_norm, va_o_parts, strict=True)), axis=-1)
+    va_wc_q = np.sort(sum(wi * a for wi, a in zip(w_norm, va_w_parts, strict=True)), axis=-1)
+    te_oil_q = np.sort(sum(wi * a for wi, a in zip(w_norm, te_o_parts, strict=True)), axis=-1)
+    te_wc_q = np.sort(sum(wi * a for wi, a in zip(w_norm, te_w_parts, strict=True)), axis=-1)
 
     def _assemble_df(df_sub: pd.DataFrame, oq: np.ndarray, wq: np.ndarray) -> pd.DataFrame:
         out = df_sub[
@@ -1227,8 +1230,8 @@ def _run_multiday_forecast(
 
 def run_field_forecast(
     dataset: FieldDataset,
-    config: Optional[FieldForecastConfig] = None,
-    output_dir: Optional[Path | str] = None,
+    config: FieldForecastConfig | None = None,
+    output_dir: Path | str | None = None,
 ) -> FieldForecastResult:
     """Run zero-leakage forecasting, causal CQR+ACI calibration, and Portfolio MC on a ``FieldDataset``."""
     cfg = config if config is not None else FieldForecastConfig()
@@ -1263,8 +1266,8 @@ def run_field_forecast(
             extra_meta,
         ) = _run_multiday_forecast(dataset, cfg, val_start, cutoff_date, device)
 
-    out_path: Optional[Path] = Path(output_dir) if output_dir is not None else None
-    metadata: Dict[str, Any] = {
+    out_path: Path | None = Path(output_dir) if output_dir is not None else None
+    metadata: dict[str, Any] = {
         "cadence": dataset.cadence,
         "step_days": float(dataset.step_days),
         "val_start": val_start,

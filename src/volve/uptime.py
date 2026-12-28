@@ -6,7 +6,6 @@ import os
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
 import joblib
 import numpy as np
@@ -18,7 +17,7 @@ from volve.features import _causal_cyclic_arrays
 
 SM3_TO_BBL = 6.28981077
 
-UPTIME_FEATURE_COLS: List[str] = [
+UPTIME_FEATURE_COLS: list[str] = [
     "uptime_mean_7d",
     "uptime_mean_14d",
     "uptime_mean_30d",
@@ -48,7 +47,7 @@ UPTIME_FEATURE_COLS: List[str] = [
     "well_id",
 ]
 
-UPTIME_MODES: Tuple[str, ...] = (
+UPTIME_MODES: tuple[str, ...] = (
     "naive_trailing_30d",
     "naive_trailing_60d",
     "hurdle_cls_cond",
@@ -62,12 +61,12 @@ class CalendarUptimeDataset:
 
     X: pd.DataFrame
     meta: pd.DataFrame
-    feature_cols: List[str]
+    feature_cols: list[str]
     horizon_days: int
-    well_names: List[str]
+    well_names: list[str]
 
 
-def _causal_shutin_streak(is_act_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _causal_shutin_streak(is_act_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return strictly causal (cur_shutin_streak, shutin_start_flag)."""
     n = len(is_act_arr)
     streak = np.zeros(n, dtype=np.float64)
@@ -91,7 +90,7 @@ def build_calendar_uptime_dataset(
     seq_len: int = 30,
     min_on_stream_hrs: float = 6.0,
     min_well_samples: int = 100,
-    excluded_producers: Tuple[str, ...] = ("15/9-F-5",),
+    excluded_producers: tuple[str, ...] = ("15/9-F-5",),
 ) -> CalendarUptimeDataset:
     """Build strictly causal calendar-day uptime dataset covering ALL days (including shut-ins).
 
@@ -100,8 +99,8 @@ def build_calendar_uptime_dataset(
       - `excluded_producers` (e.g. `15/9-F-5`) are never modeled as producers.
       - Targets: `uptime_frac = clip(ON_STREAM_HRS / 24.0, 0.0, 1.0)` and `is_active_target`.
     """
-    feat_rows: List[List[float]] = []
-    meta_rows: List[Dict[str, object]] = []
+    feat_rows: list[list[float]] = []
+    meta_rows: list[dict[str, object]] = []
 
     prod_filtered = prod_all[~prod_all["NPD_WELL_BORE_NAME"].isin(excluded_producers)]
 
@@ -171,8 +170,8 @@ def build_calendar_uptime_dataset(
         cum_oil_mm3 = (booked_oil.cumsum() / 1e6).to_numpy(dtype=np.float64)
         wi_30_arr = field_wi_df.reindex(idx)["field_wi_30d"].fillna(0.0).to_numpy(dtype=np.float64)
 
-        w_feats: List[List[float]] = []
-        w_meta: List[Dict[str, object]] = []
+        w_feats: list[list[float]] = []
+        w_meta: list[dict[str, object]] = []
         start_pos = horizon_days + seq_len - 1
         for pos in range(start_pos, len(idx)):
             w_end = pos - horizon_days
@@ -292,11 +291,11 @@ class Stage1UptimePredictor:
         self.max_iter = max_iter
         self.min_samples_leaf = min_samples_leaf
         self.l2_regularization = l2_regularization
-        self.feature_cols: List[str] = []
-        self.cls_model: Optional[HistGradientBoostingClassifier] = None
-        self.reg_model: Optional[HistGradientBoostingRegressor] = None
-        self.const_prob: Optional[float] = None
-        self.cond_uptime_by_well: Dict[str, float] = {}
+        self.feature_cols: list[str] = []
+        self.cls_model: HistGradientBoostingClassifier | None = None
+        self.reg_model: HistGradientBoostingRegressor | None = None
+        self.const_prob: float | None = None
+        self.cond_uptime_by_well: dict[str, float] = {}
         self.global_cond_uptime: float = 0.95
         self.fit_max_date: str = ""
 
@@ -304,17 +303,15 @@ class Stage1UptimePredictor:
         self,
         X: pd.DataFrame,
         meta: pd.DataFrame,
-        cutoff_date: Optional[str] = None,
-        sample_weight: Optional[np.ndarray] = None,
-    ) -> "Stage1UptimePredictor":
+        cutoff_date: str | None = None,
+        sample_weight: np.ndarray | None = None,
+    ) -> Stage1UptimePredictor:
         td = pd.to_datetime(meta["target_date"])
         max_td = td.max()
         if cutoff_date is not None:
             cutoff_ts = pd.Timestamp(cutoff_date)
             if max_td >= cutoff_ts:
-                raise ValueError(
-                    f"Uptime Stage-1 leakage: fit max target_date ({max_td}) >= cutoff ({cutoff_ts})."
-                )
+                raise ValueError(f"Uptime Stage-1 leakage: fit max target_date ({max_td}) >= cutoff ({cutoff_ts}).")
         self.fit_max_date = max_td.strftime("%Y-%m-%d")
         self.feature_cols = list(X.columns)
 
@@ -330,8 +327,7 @@ class Stage1UptimePredictor:
                 self.global_cond_uptime = float(np.clip(np.mean(u_arr[act_mask]), 0.25, 1.0))
                 df_tmp = pd.DataFrame({"well": meta["well"].to_numpy()[act_mask], "u": u_arr[act_mask]})
                 self.cond_uptime_by_well = {
-                    str(w): float(np.clip(v, 0.25, 1.0))
-                    for w, v in df_tmp.groupby("well")["u"].mean().items()
+                    str(w): float(np.clip(v, 0.25, 1.0)) for w, v in df_tmp.groupby("well")["u"].mean().items()
                 }
             else:
                 self.global_cond_uptime = 0.95
@@ -370,7 +366,7 @@ class Stage1UptimePredictor:
     def predict_active_prob(
         self,
         X: pd.DataFrame,
-        meta: Optional[pd.DataFrame] = None,
+        meta: pd.DataFrame | None = None,
     ) -> np.ndarray:
         if self.mode == "naive_trailing_30d":
             col = "uptime_mean_30d" if "uptime_mean_30d" in X.columns else "trailing_uptime_30d"
@@ -388,7 +384,7 @@ class Stage1UptimePredictor:
     def predict(
         self,
         X: pd.DataFrame,
-        meta: Optional[pd.DataFrame] = None,
+        meta: pd.DataFrame | None = None,
     ) -> np.ndarray:
         if self.mode == "naive_trailing_30d":
             return self.predict_active_prob(X, meta)
@@ -415,14 +411,14 @@ class Stage1UptimePredictor:
         os.replace(tmp, p)
 
     @staticmethod
-    def load(path: Path | str) -> "Stage1UptimePredictor":
+    def load(path: Path | str) -> Stage1UptimePredictor:
         return joblib.load(Path(path))
 
 
 def run_uptime_pre_cutoff_cv(
     uptime_ds: CalendarUptimeDataset,
     cfg: PipelineConfig,
-) -> Tuple[pd.DataFrame, str, str, str]:
+) -> tuple[pd.DataFrame, str, str, str]:
     """Evaluate all 4 Stage-1 uptime predictors on expanding pre-cutoff CV (< test_cutoff).
 
     Returns `(cv_df, selected_mode, best_ml_mode, best_naive_mode)`.
@@ -544,12 +540,7 @@ def build_booked_calendar_oil_table(
     df["_shutin_err"] = shutin_err
     df["_rate_err"] = rate_err
 
-    order = (
-        df.groupby("well")["booked_oil_actual"]
-        .sum()
-        .sort_values(ascending=False)
-        .index.tolist()
-    )
+    order = df.groupby("well")["booked_oil_actual"].sum().sort_values(ascending=False).index.tolist()
     rows = []
     for w in order:
         g = df[df["well"] == w]

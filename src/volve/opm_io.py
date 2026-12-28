@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import datetime as dt
 from pathlib import Path
-from typing import List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -32,16 +31,17 @@ def _get_well_series(df: pd.DataFrame, prefix: str, well: str) -> pd.Series:
     return pd.Series(np.nan, index=df.index, dtype=np.float64)
 
 
-def read_opm_summary_dataframe(deck_or_smspec_path: Path | str) -> Tuple[pd.DataFrame, str]:
+def read_opm_summary_dataframe(deck_or_smspec_path: Path | str) -> tuple[pd.DataFrame, str]:
     """Read an Eclipse/OPM ``.DATA`` / ``.SMSPEC`` case into a Pandas DataFrame via 3-tier fallback."""
     p = Path(deck_or_smspec_path).resolve()
     data_path = p if p.suffix.upper() == ".DATA" else p.with_suffix(".DATA")
     smspec_path = p if p.suffix.upper() == ".SMSPEC" else p.with_suffix(".SMSPEC")
-    errors: List[str] = []
+    errors: list[str] = []
 
     if data_path.is_file():
         try:
-            from res2df import ResdataFiles, summary as res2df_summary
+            from res2df import ResdataFiles
+            from res2df import summary as res2df_summary
 
             df = res2df_summary.df(ResdataFiles(str(data_path)), time_index="raw")
             return _normalize_summary_index(df), "res2df"
@@ -57,7 +57,7 @@ def read_opm_summary_dataframe(deck_or_smspec_path: Path | str) -> Tuple[pd.Data
                 df = smry.pandas_frame()
             except Exception:
                 df = pd.DataFrame(
-                    {k: smry.numpy_vector(k) for k in smry.keys()},
+                    {k: smry.numpy_vector(k) for k in list(smry.keys())},
                     index=pd.to_datetime(smry.dates),
                 )
             return _normalize_summary_index(df), "resdata"
@@ -70,7 +70,7 @@ def read_opm_summary_dataframe(deck_or_smspec_path: Path | str) -> Tuple[pd.Data
             esmry = ESmry(str(smspec_path))
             dates = esmry.dates() if callable(esmry.dates) else esmry.dates
             df = pd.DataFrame(
-                {k: esmry[k] for k in esmry.keys()},
+                {k: esmry[k] for k in list(esmry.keys())},
                 index=pd.to_datetime(dates),
             )
             return _normalize_summary_index(df), "opm.io.ecl.ESmry"
@@ -80,12 +80,12 @@ def read_opm_summary_dataframe(deck_or_smspec_path: Path | str) -> Tuple[pd.Data
     raise RuntimeError(f"Failed to read OPM summary at {p}. Errors: {errors}")
 
 
-def list_unrst_report_steps(unrst_path: Path | str) -> List[Tuple[int, dt.date]]:
+def list_unrst_report_steps(unrst_path: Path | str) -> list[tuple[int, dt.date]]:
     """Inspect ``.UNRST`` restart snapshots and return sorted ``(report_step, date)`` pairs."""
     p = Path(unrst_path).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"UNRST file not found: {p}")
-    errors: List[str] = []
+    errors: list[str] = []
 
     # Tier 1: opm.io.ecl.ERst (report_steps already lists valid saved steps; no has_report_step() in 2026.10)
     try:
@@ -93,7 +93,7 @@ def list_unrst_report_steps(unrst_path: Path | str) -> List[Tuple[int, dt.date]]
 
         rst = ERst(str(p))
         steps = [int(s) for s in rst.report_steps]
-        out: List[Tuple[int, dt.date]] = []
+        out: list[tuple[int, dt.date]] = []
         for s in steps:
             hdr = rst["INTEHEAD", s]
             day, mon, year = int(hdr[64]), int(hdr[65]), int(hdr[66])
@@ -112,7 +112,7 @@ def list_unrst_report_steps(unrst_path: Path | str) -> List[Tuple[int, dt.date]]
         if n_ih > 0:
             has_seq = hasattr(rf, "count") and int(rf.count("SEQNUM")) == n_ih
             rep_list = list(rf.report_steps) if hasattr(rf, "report_steps") else []
-            out_rd: List[Tuple[int, dt.date]] = []
+            out_rd: list[tuple[int, dt.date]] = []
             for k in range(n_ih):
                 hdr = rf.iget_named_kw("INTEHEAD", k)
                 day, mon, year = int(hdr[64]), int(hdr[65]), int(hdr[66])
@@ -134,8 +134,8 @@ def list_unrst_report_steps(unrst_path: Path | str) -> List[Tuple[int, dt.date]]
     try:
         import resfo
 
-        cur_step: Optional[int] = None
-        out_rf: List[Tuple[int, dt.date]] = []
+        cur_step: int | None = None
+        out_rf: list[tuple[int, dt.date]] = []
         for entry in resfo.lazy_read(str(p)):
             kw = str(entry.read_keyword()).strip().upper()
             if kw == "SEQNUM":

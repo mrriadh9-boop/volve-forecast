@@ -6,7 +6,8 @@ environments without foundation model dependencies remain clean.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -41,7 +42,7 @@ def _as_dt64_ns(values: Any) -> pd.Series | pd.DatetimeIndex:
     return pd.to_datetime(values).astype("datetime64[ns]")
 
 
-def _infer_freq_str(index: pd.DatetimeIndex) -> Optional[str]:
+def _infer_freq_str(index: pd.DatetimeIndex) -> str | None:
     """Infer frequency string without Pandas4Warning across pandas 2.2+, 3.x, and 4.x."""
     try:
         with pd.option_context("future.infer_freq_returns_offset", True):
@@ -67,7 +68,7 @@ def load_chronos3_pipeline(
     except ImportError as exc:
         raise ImportError(
             "The optional 'chronos-forecasting>=3.0' dependency is not installed. "
-            "Install it with: pip install -e \".[foundation]\""
+            'Install it with: pip install -e ".[foundation]"'
         ) from exc
 
     return Chronos3Pipeline.from_pretrained(model_id, device_map=device)
@@ -81,7 +82,7 @@ def build_causal_chronos_context(
     target_col: str = "oil_rate_sm3d",
     past_covariate_cols: Sequence[str] = (),
     max_context_steps: int = 512,
-    freq: Optional[str] = None,
+    freq: str | None = None,
     min_context_steps: int = 3,
     require_exact_origin: bool = True,
 ) -> pd.DataFrame:
@@ -101,9 +102,7 @@ def build_causal_chronos_context(
 
     df = panel_df.copy()
     if date_col not in df.columns or well_col not in df.columns or target_col not in df.columns:
-        raise KeyError(
-            f"panel_df must contain ({well_col!r}, {date_col!r}, {target_col!r})."
-        )
+        raise KeyError(f"panel_df must contain ({well_col!r}, {date_col!r}, {target_col!r}).")
     df[date_col] = _as_dt64_ns(df[date_col])
     ctx = df.loc[df[date_col] <= origin_ts].copy()
     if ctx.empty:
@@ -111,12 +110,10 @@ def build_causal_chronos_context(
 
     # Hard causality assertion.
     if bool((ctx[date_col] > origin_ts).any()):
-        raise AssertionError(
-            f"Causality violation: context contains timestamps > origin_date ({origin_ts})."
-        )
+        raise AssertionError(f"Causality violation: context contains timestamps > origin_date ({origin_ts}).")
 
-    keep_cols: List[str] = [well_col, date_col, target_col]
-    cov_cols: List[str] = []
+    keep_cols: list[str] = [well_col, date_col, target_col]
+    cov_cols: list[str] = []
     for c in past_covariate_cols:
         lc = str(c).lower()
         if any(hint in lc for hint in _FORBIDDEN_FUTURE_HINTS):
@@ -125,11 +122,9 @@ def build_causal_chronos_context(
             keep_cols.append(c)
             cov_cols.append(c)
 
-    ctx = ctx[keep_cols].sort_values([well_col, date_col]).drop_duplicates(
-        subset=[well_col, date_col], keep="last"
-    )
+    ctx = ctx[keep_cols].sort_values([well_col, date_col]).drop_duplicates(subset=[well_col, date_col], keep="last")
 
-    per_well_parts: List[pd.DataFrame] = []
+    per_well_parts: list[pd.DataFrame] = []
     for well_id, grp in ctx.groupby(well_col, sort=True):
         gw = grp.sort_values(date_col).copy()
         well_max_d = pd.Timestamp(gw[date_col].max())
@@ -168,9 +163,7 @@ def build_causal_chronos_context(
     out = pd.concat(per_well_parts, ignore_index=True).sort_values([well_col, date_col]).reset_index(drop=True)
     out[date_col] = _as_dt64_ns(out[date_col])
     if bool((out[date_col] > origin_ts).any()):
-        raise AssertionError(
-            f"Causality violation after reindexing: max date > origin_date ({origin_ts})."
-        )
+        raise AssertionError(f"Causality violation after reindexing: max date > origin_date ({origin_ts}).")
     return out
 
 
@@ -179,7 +172,7 @@ def prepare_volve_chronos_panels(
     cutoff_date: str = "2015-06-01",
     excluded_producers: Sequence[str] = ("15/9-F-5",),
     min_on_stream_hrs: float = 6.0,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Build regular daily causal context panel and unfiltered active blind scoring panel for Volve.
 
     Reuses ``volve.data.prepare_producer_daily`` and ``volve.data.build_field_water_injection``
@@ -218,14 +211,11 @@ def prepare_volve_chronos_panels(
     active_blind_df["date"] = _as_dt64_ns(active_blind_df["date"])
     active_blind_df = active_blind_df.sort_values(["well", "date"]).reset_index(drop=True)
 
-    ctx_parts: List[pd.DataFrame] = []
+    ctx_parts: list[pd.DataFrame] = []
     for well_name in sorted(prod["NPD_WELL_BORE_NAME"].astype(str).unique()):
         gw = prod.loc[prod["NPD_WELL_BORE_NAME"].astype(str) == well_name].sort_values("DATEPRD").copy()
         valid_act = gw.loc[
-            (gw["is_active"] == 1.0)
-            & np.isfinite(gw["oil_24h"])
-            & (gw["oil_24h"] > 0.0)
-            & np.isfinite(gw["water_cut"])
+            (gw["is_active"] == 1.0) & np.isfinite(gw["oil_24h"]) & (gw["oil_24h"] > 0.0) & np.isfinite(gw["water_cut"])
         ]
         if valid_act.empty:
             continue
@@ -257,7 +247,12 @@ def prepare_volve_chronos_panels(
         part["date"] = _as_dt64_ns(part["date"])
         if len(part) >= 3:
             assert _infer_freq_str(pd.DatetimeIndex(part["date"])) == "D"
-        assert not part[["oil_rate_sm3d", "wc_frac", "liq_rate_sm3d", "on_stream_hrs", "is_active", "field_wi_30d"]].isna().any().any()
+        assert (
+            not part[["oil_rate_sm3d", "wc_frac", "liq_rate_sm3d", "on_stream_hrs", "is_active", "field_wi_30d"]]
+            .isna()
+            .any()
+            .any()
+        )
         ctx_parts.append(part)
 
     if ctx_parts:
@@ -265,7 +260,16 @@ def prepare_volve_chronos_panels(
         context_panel_df["date"] = _as_dt64_ns(context_panel_df["date"])
     else:
         context_panel_df = pd.DataFrame(
-            columns=["well", "date", "oil_rate_sm3d", "wc_frac", "liq_rate_sm3d", "on_stream_hrs", "is_active", "field_wi_30d"]
+            columns=[
+                "well",
+                "date",
+                "oil_rate_sm3d",
+                "wc_frac",
+                "liq_rate_sm3d",
+                "on_stream_hrs",
+                "is_active",
+                "field_wi_30d",
+            ]
         )
         context_panel_df["date"] = _as_dt64_ns(context_panel_df["date"])
     return context_panel_df, active_blind_df
@@ -279,9 +283,7 @@ def _extract_quantile_column(pred_df: pd.DataFrame, q: float, fallback_col: str 
             return pd.to_numeric(pred_df[cand], errors="coerce").to_numpy(dtype=np.float64)
     if fallback_col in pred_df.columns:
         return pd.to_numeric(pred_df[fallback_col], errors="coerce").to_numpy(dtype=np.float64)
-    raise KeyError(
-        f"Quantile column for q={q} not found in Chronos output columns: {list(pred_df.columns)}"
-    )
+    raise KeyError(f"Quantile column for q={q} not found in Chronos output columns: {list(pred_df.columns)}")
 
 
 def predict_chronos3_rolling(
@@ -293,13 +295,13 @@ def predict_chronos3_rolling(
     oil_col: str = "oil_rate_sm3d",
     wc_col: str = "wc_frac",
     past_covariate_cols: Sequence[str] = (),
-    pipeline: Optional[Any] = None,
+    pipeline: Any | None = None,
     model_id: str = DEFAULT_CHRONOS3_MODEL_ID,
     device: str = "auto",
     quantiles: Sequence[float] = (0.1, 0.5, 0.9),
     max_context_steps: int = 512,
     keep_final_step_only: bool = True,
-    freq: Optional[str] = None,
+    freq: str | None = None,
     min_context_steps: int = 3,
 ) -> pd.DataFrame:
     """Run strictly zero-future-leakage rolling forecasts with ``Chronos3Pipeline.predict_df``.
@@ -323,14 +325,10 @@ def predict_chronos3_rolling(
     if len(q_list) != 3:
         raise ValueError(f"Expected 3 quantile levels (e.g. (0.1, 0.5, 0.9)), got {q_list}.")
 
-    step_offset = (
-        pd.tseries.frequencies.to_offset(freq)
-        if freq is not None
-        else None
-    )
+    step_offset = pd.tseries.frequencies.to_offset(freq) if freq is not None else None
     pipe = pipeline if pipeline is not None else load_chronos3_pipeline(model_id=model_id, device=device)
     q_lo, q_mid, q_hi = q_list[0], q_list[1], q_list[2]
-    all_rows: List[pd.DataFrame] = []
+    all_rows: list[pd.DataFrame] = []
 
     for orig in origins:
         orig_ts = pd.Timestamp(orig)
@@ -490,8 +488,8 @@ def score_foundation_challenger(
     oil_col: str = "oil_rate_sm3d",
     wc_col: str = "wc_frac",
     strict_coverage: bool = False,
-    matched_keys_df: Optional[pd.DataFrame] = None,
-) -> Dict[str, Any]:
+    matched_keys_df: pd.DataFrame | None = None,
+) -> dict[str, Any]:
     """Score a foundation challenger rolling forecast against observed producer rates and water cut.
 
     Computes equal-well macro ``oil_wape_pct``, ``wc_mae_pts``, ``oil_cov_80_macro_pct``,
@@ -518,7 +516,7 @@ def score_foundation_challenger(
     )
     o_valid = o_valid.loc[obs_finite].copy()
 
-    keys: Optional[pd.DataFrame] = None
+    keys: pd.DataFrame | None = None
     if matched_keys_df is not None:
         if not {"well", "date"}.issubset(matched_keys_df.columns):
             raise ValueError("matched_keys_df must contain 'well' and 'date' columns.")
@@ -552,10 +550,10 @@ def score_foundation_challenger(
     w10 = merged["wc_P10"].to_numpy(dtype=np.float64)
 
     # Equal-well macro metrics matching Volve and Egg scoreboards
-    per_well_wape: List[float] = []
-    per_well_wc_mae: List[float] = []
-    per_well_oil_cov: List[float] = []
-    per_well_wc_cov: List[float] = []
+    per_well_wape: list[float] = []
+    per_well_wc_mae: list[float] = []
+    per_well_oil_cov: list[float] = []
+    per_well_wc_cov: list[float] = []
     for _well, gw in merged.groupby("well", sort=True):
         yw_o = gw[oil_col].to_numpy(dtype=np.float64)
         pw_o = gw["oil_P50"].to_numpy(dtype=np.float64)
@@ -565,9 +563,7 @@ def score_foundation_challenger(
         pw_w = gw["wc_P50"].to_numpy(dtype=np.float64)
         ww90 = gw["wc_P90"].to_numpy(dtype=np.float64)
         ww10 = gw["wc_P10"].to_numpy(dtype=np.float64)
-        per_well_wape.append(
-            100.0 * float(np.sum(np.abs(pw_o - yw_o)) / max(float(np.sum(np.abs(yw_o))), 1e-9))
-        )
+        per_well_wape.append(100.0 * float(np.sum(np.abs(pw_o - yw_o)) / max(float(np.sum(np.abs(yw_o))), 1e-9)))
         per_well_wc_mae.append(100.0 * float(np.mean(np.abs(pw_w - yw_w))))
         per_well_oil_cov.append(100.0 * float(np.mean((yw_o >= ow90) & (yw_o <= ow10))))
         per_well_wc_cov.append(100.0 * float(np.mean((yw_w >= ww90) & (yw_w <= ww10))))

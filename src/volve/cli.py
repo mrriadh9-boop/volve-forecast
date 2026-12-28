@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import List, Optional
 
 from volve.data import load_raw_volve
 from volve.evaluation import (
@@ -43,7 +42,7 @@ __all__ = [
 ]
 
 
-def _parse_forecast_args(argv: List[str]) -> argparse.Namespace:
+def _parse_forecast_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="volve forecast",
         description="Run generic zero-leakage waterflood forecasting on custom field CSVs.",
@@ -67,7 +66,9 @@ def _parse_forecast_args(argv: List[str]) -> argparse.Namespace:
         default=[42, 43, 44],
         help="Random seeds for ensemble training (default: 42 43 44).",
     )
-    parser.add_argument("--epochs", type=int, default=40, help="Maximum training epochs for neural models (default: 40).")
+    parser.add_argument(
+        "--epochs", type=int, default=40, help="Maximum training epochs for neural models (default: 40)."
+    )
     parser.add_argument("--output-dir", default=None, help="Directory to write forecast tables and metadata.")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"], help="Compute device.")
     parser.add_argument("--smoke", action="store_true", help="Fast sanity run (1 seed, <=3 epochs, fewer MC sims).")
@@ -88,7 +89,7 @@ def _parse_forecast_args(argv: List[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _run_forecast_cli(argv: List[str]) -> None:
+def _run_forecast_cli(argv: list[str]) -> None:
     from volve.adapter import FieldForecastConfig, FieldSchema, load_field_csv, run_field_forecast
 
     args = _parse_forecast_args(argv)
@@ -126,21 +127,34 @@ def _run_forecast_cli(argv: List[str]) -> None:
         print(f"\nSaved forecast artifacts -> {result.output_dir}")
 
 
-def _parse_optimize_args(argv: List[str]) -> argparse.Namespace:
+def _parse_optimize_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="volve optimize",
         description="Run state-anchored risk-adjusted waterflood injection optimization.",
     )
     parser.add_argument("--csv", required=True, help="Path to producers CSV (or unified producer/injector CSV).")
     parser.add_argument("--injectors-csv", default=None, help="Optional separate injectors CSV.")
-    parser.add_argument("--cutoff", default=None, help="Cutoff date (YYYY-MM-DD) separating history and optimization horizon.")
+    parser.add_argument(
+        "--cutoff", default=None, help="Cutoff date (YYYY-MM-DD) separating history and optimization horizon."
+    )
     parser.add_argument("--horizon", type=int, default=1440, help="Optimization horizon in days (default: 1440).")
-    parser.add_argument("--blocks", type=int, default=1, help="Number of equal post-cutoff control blocks (default: 1).")
+    parser.add_argument(
+        "--blocks", type=int, default=1, help="Number of equal post-cutoff control blocks (default: 1)."
+    )
     parser.add_argument("--inj-min", type=float, default=40.0, help="Minimum rate per injector (Sm3/d, default: 40.0).")
-    parser.add_argument("--inj-max", type=float, default=120.0, help="Maximum rate per injector (Sm3/d, default: 120.0).")
-    parser.add_argument("--total-inj-cap", type=float, default=None, help="Total field injection cap (Sm3/d; defaults to frozen baseline sum).")
+    parser.add_argument(
+        "--inj-max", type=float, default=120.0, help="Maximum rate per injector (Sm3/d, default: 120.0)."
+    )
+    parser.add_argument(
+        "--total-inj-cap",
+        type=float,
+        default=None,
+        help="Total field injection cap (Sm3/d; defaults to frozen baseline sum).",
+    )
     parser.add_argument("--max-ramp", type=float, default=None, help="Optional per-block rate-change cap (Sm3/d).")
-    parser.add_argument("--water-cost-ratio", type=float, default=0.0, help="Water disposal cost ratio c_w in NPV proxy (default: 0.0).")
+    parser.add_argument(
+        "--water-cost-ratio", type=float, default=0.0, help="Water disposal cost ratio c_w in NPV proxy (default: 0.0)."
+    )
     parser.add_argument(
         "--fractional-flow",
         default="gentil_wor",
@@ -153,8 +167,12 @@ def _parse_optimize_args(argv: List[str]) -> argparse.Namespace:
         default=True,
         help="Enforce exact voidage-preserving sum(I_i) == total_inj_cap (default: True).",
     )
-    parser.add_argument("--risk-aversion", type=float, default=0.5, help="CVaR risk-aversion weight in [0, 1] (default: 0.5).")
-    parser.add_argument("--n-bootstrap", type=int, default=32, help="Number of chronological bootstrap ensemble members (default: 32).")
+    parser.add_argument(
+        "--risk-aversion", type=float, default=0.5, help="CVaR risk-aversion weight in [0, 1] (default: 0.5)."
+    )
+    parser.add_argument(
+        "--n-bootstrap", type=int, default=32, help="Number of chronological bootstrap ensemble members (default: 32)."
+    )
     parser.add_argument("--seed", type=int, default=2026, help="Random seed (default: 2026).")
     parser.add_argument("--output-dir", default=None, help="Directory to write optimization tables and summary JSON.")
     parser.add_argument("--date-col", default=None, help="Explicit date column name.")
@@ -166,7 +184,7 @@ def _parse_optimize_args(argv: List[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _run_optimize_cli(argv: List[str]) -> None:
+def _run_optimize_cli(argv: list[str]) -> None:
     from volve.adapter import FieldSchema, load_field_csv
     from volve.optimize import OptimizationConfig, optimize_field_dataset
 
@@ -207,7 +225,7 @@ def _run_optimize_cli(argv: List[str]) -> None:
         print(f"Saved optimization artifacts -> {args.output_dir}")
 
 
-def main(argv: Optional[List[str]] = None) -> None:
+def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in SUBCOMMANDS:
         print(

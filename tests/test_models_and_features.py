@@ -274,9 +274,17 @@ def test_single_target_train_and_checkpoint_reload_parity(tmp_path, cls):
     m = cls(X_seq.shape[2], st_all.shape[1], hidden=16, n_q=3, monotonic_quantiles=True)
     m, _ = train_torch_model(
         m,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m, 0], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m, 0],
-        cfg, device=device, is_quantile=True, seed=42,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m, 0],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m, 0],
+        cfg,
+        device=device,
+        is_quantile=True,
+        seed=42,
     )
     p1, _ = predict_torch_model(m, X_seq[va_m], st_all[va_m], device)
     assert p1.shape == (int(va_m.sum()), 3)
@@ -629,6 +637,7 @@ def test_bounded_wc_residual_head_ood_monotonic_and_checkpoint_roundtrip(tmp_pat
 def test_pre_instantiation_seeding_resume_invariance(tmp_path, family):
     """Training seeds (42, 43) cold must produce bit-for-bit identical seed 43 as resuming seed 42."""
     import shutil
+
     from volve.cli import _train_or_resume_torch
     from volve.config import PipelineConfig
 
@@ -659,33 +668,81 @@ def test_pre_instantiation_seeding_resume_invariance(tmp_path, family):
     # Cold run: train seed 42 then seed 43 in the same process
     cfg.paths.models_dir = cold_dir
     _train_or_resume_torch(
-        cold_dir / f"{family}_seed42.pt", _builder,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m],
-        cfg, device, 42, exp_meta, resume=False, sync_dir=None, is_conv=(family == "tcn"),
+        cold_dir / f"{family}_seed42.pt",
+        _builder,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device,
+        42,
+        exp_meta,
+        resume=False,
+        sync_dir=None,
+        is_conv=(family == "tcn"),
     )
     m43_cold, _, _ = _train_or_resume_torch(
-        cold_dir / f"{family}_seed43.pt", _builder,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m],
-        cfg, device, 43, exp_meta, resume=False, sync_dir=None, is_conv=(family == "tcn"),
+        cold_dir / f"{family}_seed43.pt",
+        _builder,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device,
+        43,
+        exp_meta,
+        resume=False,
+        sync_dir=None,
+        is_conv=(family == "tcn"),
     )
 
     # Resume run: copy seed 42 checkpoint, resume seed 42, train only seed 43
     shutil.copy2(cold_dir / f"{family}_seed42.pt", res_dir / f"{family}_seed42.pt")
     cfg.paths.models_dir = res_dir
     _, _, resumed42 = _train_or_resume_torch(
-        res_dir / f"{family}_seed42.pt", _builder,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m],
-        cfg, device, 42, exp_meta, resume=True, sync_dir=None, is_conv=(family == "tcn"),
+        res_dir / f"{family}_seed42.pt",
+        _builder,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device,
+        42,
+        exp_meta,
+        resume=True,
+        sync_dir=None,
+        is_conv=(family == "tcn"),
     )
     assert resumed42 is True
     m43_res, _, resumed43 = _train_or_resume_torch(
-        res_dir / f"{family}_seed43.pt", _builder,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m],
-        cfg, device, 43, exp_meta, resume=True, sync_dir=None, is_conv=(family == "tcn"),
+        res_dir / f"{family}_seed43.pt",
+        _builder,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device,
+        43,
+        exp_meta,
+        resume=True,
+        sync_dir=None,
+        is_conv=(family == "tcn"),
     )
     assert resumed43 is False
 
@@ -713,8 +770,13 @@ def test_tcn_seq_len_1_singleton_trailing_batch_no_batchnorm_crash():
     m = QuantileMultiWellTCN(n_seq_feats=5, n_static_feats=3, hidden=8)
     _, info = train_torch_model(
         m,
-        X_tr, s_tr, y_tr, w_tr,
-        X_va, s_va, y_va,
+        X_tr,
+        s_tr,
+        y_tr,
+        w_tr,
+        X_va,
+        s_va,
+        y_va,
         cfg,
         device=torch.device("cpu"),
         is_quantile=True,
@@ -746,6 +808,7 @@ def test_predict_torch_model_empty_inputs(cls, expected_shape):
 def test_norne_open_loop_type_hints_resolve():
     import inspect
     import typing
+
     import volve.norne_open_loop as norne_open_loop
 
     checked = 0
@@ -771,6 +834,7 @@ def test_norne_open_loop_type_hints_resolve():
 
 def test_run_cv_model_family_wc_residual_bound():
     import inspect
+
     from volve import cv
     from volve.config import PipelineConfig
 
@@ -814,6 +878,7 @@ def test_run_cv_model_family_wc_residual_bound():
 
 def test_wc_residual_bound_and_wc_blend_weights_forwarding(monkeypatch, tmp_path):
     import inspect
+
     from volve import backtest, cv
     from volve.config import PipelineConfig
 

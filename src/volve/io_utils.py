@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
@@ -28,17 +29,13 @@ def atomic_write_text(text: str, path: Path | str, encoding: str = "utf-8") -> N
             tmp_path = Path(fh.name)
             fh.write(text)
             fh.flush()
-            try:
+            with contextlib.suppress(OSError):
                 os.fsync(fh.fileno())
-            except OSError:
-                pass
         os.replace(tmp_path, p)
     except BaseException:
         if tmp_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
         raise
 
 
@@ -66,15 +63,11 @@ def atomic_write_csv(df: pd.DataFrame, path: Path | str, *, index: bool = False)
             tmp_path = Path(fh.name)
             df.to_csv(fh, index=index)
             fh.flush()
-            try:
+            with contextlib.suppress(OSError):
                 os.fsync(fh.fileno())
-            except OSError:
-                pass
         os.replace(tmp_path, p)
     except BaseException:
         if tmp_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
         raise

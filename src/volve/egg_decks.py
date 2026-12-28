@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -31,8 +32,8 @@ from volve.io_utils import atomic_write_text
 # Locked Egg Model Constants
 # ---------------------------------------------------------------------------
 
-EGG_PRODUCERS: Tuple[str, ...] = ("PROD1", "PROD2", "PROD3", "PROD4")
-EGG_INJECTORS: Tuple[str, ...] = (
+EGG_PRODUCERS: tuple[str, ...] = ("PROD1", "PROD2", "PROD3", "PROD4")
+EGG_INJECTORS: tuple[str, ...] = (
     "INJECT1",
     "INJECT2",
     "INJECT3",
@@ -43,19 +44,19 @@ EGG_INJECTORS: Tuple[str, ...] = (
     "INJECT8",
 )
 EGG_TRUTH_REALIZATION: int = 0
-EGG_PRIOR_REALIZATIONS: Tuple[int, ...] = tuple(range(1, 21))
+EGG_PRIOR_REALIZATIONS: tuple[int, ...] = tuple(range(1, 21))
 EGG_START_DATE: dt.date = dt.date(2010, 1, 1)
 EGG_TCUT_DAYS: int = 2160
 EGG_END_DAYS: int = 3600
 EGG_STEP_DAYS: int = 10
-EGG_CASE_MODES: Tuple[str, ...] = (
+EGG_CASE_MODES: tuple[str, ...] = (
     "prior_frozen_inj",
     "posterior_frozen_inj",
     "oracle_geology_frozen_inj",
     "prior_oracle_inj",
 )
 
-EGG_FIELD_SUMMARY_VECTORS: Tuple[str, ...] = (
+EGG_FIELD_SUMMARY_VECTORS: tuple[str, ...] = (
     "FOPR",
     "FWPR",
     "FWIR",
@@ -65,7 +66,7 @@ EGG_FIELD_SUMMARY_VECTORS: Tuple[str, ...] = (
     "FWCT",
 )
 
-EGG_WELL_SUMMARY_VECTORS: Tuple[str, ...] = (
+EGG_WELL_SUMMARY_VECTORS: tuple[str, ...] = (
     "WOPR",
     "WWPR",
     "WLPR",
@@ -77,9 +78,7 @@ EGG_WELL_SUMMARY_VECTORS: Tuple[str, ...] = (
     "WWIT",
 )
 
-EGG_REQUIRED_SUMMARY_VECTORS: Tuple[str, ...] = (
-    EGG_FIELD_SUMMARY_VECTORS + EGG_WELL_SUMMARY_VECTORS
-)
+EGG_REQUIRED_SUMMARY_VECTORS: tuple[str, ...] = EGG_FIELD_SUMMARY_VECTORS + EGG_WELL_SUMMARY_VECTORS
 
 _EGG_WELL_SUMMARY_SET = frozenset(EGG_WELL_SUMMARY_VECTORS)
 
@@ -95,11 +94,9 @@ _EGG_SECTIONS = {
     "END",
 }
 
-_EGG_FORBIDDEN_POST_TCUT = tuple(
-    sorted(set(FORBIDDEN_POST_TCUT_KEYWORDS) | {"WCONINJE", "WCONPROD"})
-)
+_EGG_FORBIDDEN_POST_TCUT = tuple(sorted(set(FORBIDDEN_POST_TCUT_KEYWORDS) | {"WCONINJE", "WCONPROD"}))
 
-_DEFAULT_WELSPECS: Tuple[Tuple[str, str, int, int, str], ...] = (
+_DEFAULT_WELSPECS: tuple[tuple[str, str, int, int, str], ...] = (
     ("INJECT1", "G1", 5, 57, "WATER"),
     ("INJECT2", "G1", 30, 53, "WATER"),
     ("INJECT3", "G1", 2, 35, "WATER"),
@@ -135,7 +132,7 @@ def _as_dt64_ns(values: Any) -> pd.Series | pd.DatetimeIndex:
     return pd.to_datetime(values).astype("datetime64[ns]")
 
 
-def _extract_keyword(line: str) -> Optional[str]:
+def _extract_keyword(line: str) -> str | None:
     stripped = strip_eclipse_comment(line).strip()
     if not stripped:
         return None
@@ -145,7 +142,7 @@ def _extract_keyword(line: str) -> Optional[str]:
     return None
 
 
-def _find_summary_col(df: pd.DataFrame, vector: str, well: Optional[str] = None) -> Optional[str]:
+def _find_summary_col(df: pd.DataFrame, vector: str, well: str | None = None) -> str | None:
     """Find a matching column in an OPM summary DataFrame (supports ``VEC:WELL`` and ``VEC``)."""
     vec_u = vector.upper()
     if well is None:
@@ -170,7 +167,7 @@ def _find_summary_col(df: pd.DataFrame, vector: str, well: Optional[str] = None)
 def _summary_days_and_dates(
     summary_df: pd.DataFrame,
     start_date: dt.date = EGG_START_DATE,
-) -> Tuple[np.ndarray, pd.Series]:
+) -> tuple[np.ndarray, pd.Series]:
     """Extract elapsed ``days`` and ``date`` series from an OPM summary DataFrame."""
     if "days" in summary_df.columns:
         days = pd.to_numeric(summary_df["days"], errors="coerce").to_numpy(dtype=np.float64)
@@ -191,9 +188,10 @@ def _summary_days_and_dates(
         raise ValueError("Summary DataFrame must have a DatetimeIndex, 'date', or 'days' column.")
 
     d0 = pd.Timestamp(_coerce_date(start_date)) if start_date is not None else dates.iloc[0]
-    if "date" in summary_df.columns or isinstance(summary_df.index, pd.DatetimeIndex):
-        if abs((dates.iloc[0] - d0).total_seconds()) > 86400.0 * 365.0:
-            d0 = dates.iloc[0]
+    if ("date" in summary_df.columns or isinstance(summary_df.index, pd.DatetimeIndex)) and (
+        abs((dates.iloc[0] - d0).total_seconds()) > 86400.0 * 365.0
+    ):
+        d0 = dates.iloc[0]
     days = (dates - d0).dt.total_seconds().to_numpy(dtype=np.float64) / 86400.0
     return days, dates
 
@@ -201,7 +199,7 @@ def _summary_days_and_dates(
 def align_summary_to_schedule_days(
     summary_df: pd.DataFrame,
     schedule_days: Sequence[float],
-    start_date: Optional[dt.date | str] = EGG_START_DATE,
+    start_date: dt.date | str | None = EGG_START_DATE,
     tol_days: float = 1e-3,
 ) -> pd.DataFrame:
     """Filter and snap an OPM summary DataFrame strictly onto exact scheduled report days."""
@@ -228,8 +226,8 @@ def align_summary_to_schedule_days(
 
     finite_mask = np.isfinite(raw_days)
     tol = float(tol_days)
-    picked_indices: List[int] = []
-    missing: List[float] = []
+    picked_indices: list[int] = []
+    missing: list[float] = []
 
     for d_sched in target_days:
         diffs = np.abs(raw_days - d_sched)
@@ -242,17 +240,15 @@ def align_summary_to_schedule_days(
         picked_indices.append(int(tied[-1]))
 
     if missing:
-        raise ValueError(
-            f"Summary missing {len(missing)} scheduled day(s) within tol={tol}d: {missing[:10]}"
-        )
+        raise ValueError(f"Summary missing {len(missing)} scheduled day(s) within tol={tol}d: {missing[:10]}")
 
     out = df.iloc[picked_indices].reset_index(drop=True).copy()
     out["days"] = np.array(target_days, dtype=np.float64)
     if start_date is not None:
         start_ts = pd.Timestamp(_coerce_date(start_date))
-        out["date"] = pd.to_datetime(
-            [start_ts + pd.Timedelta(days=float(d)) for d in target_days]
-        ).astype("datetime64[ns]")
+        out["date"] = pd.to_datetime([start_ts + pd.Timedelta(days=float(d)) for d in target_days]).astype(
+            "datetime64[ns]"
+        )
     elif "date" in out.columns:
         out["date"] = _as_dt64_ns(out["date"])
     return out
@@ -269,9 +265,7 @@ def validate_twin_isolation(truth_id: int, prior_ids: Sequence[int]) -> None:
     if not prior_list:
         raise ValueError("prior_ids must be non-empty.")
     if int(truth_id) in prior_list:
-        raise ValueError(
-            f"Twin-experiment isolation violation: truth_id={truth_id} appears in prior_ids={prior_list}."
-        )
+        raise ValueError(f"Twin-experiment isolation violation: truth_id={truth_id} appears in prior_ids={prior_list}.")
     if len(set(prior_list)) != len(prior_list):
         raise ValueError(f"Duplicate realization IDs found in prior_ids={prior_list}.")
 
@@ -303,7 +297,7 @@ def generate_egg_injection_schedule(
     mid = 0.5 * (min_rate_sm3d + max_rate_sm3d)
     half = 0.5 * (max_rate_sm3d - min_rate_sm3d)
 
-    rates_by_inj: Dict[str, np.ndarray] = {}
+    rates_by_inj: dict[str, np.ndarray] = {}
     for j, inj in enumerate(injectors):
         phase = 2.0 * np.pi * j / max(len(injectors), 1)
         block_vals = np.empty(n_blocks, dtype=np.float64)
@@ -313,10 +307,10 @@ def generate_egg_injection_schedule(
             block_vals[b] = float(np.clip(base + jitter, min_rate_sm3d, max_rate_sm3d))
         rates_by_inj[inj] = np.round(block_vals, 3)
 
-    rows: List[Dict[str, Any]] = []
-    for s, (day, b_idx) in enumerate(zip(day_vals, block_indices)):
+    rows: list[dict[str, Any]] = []
+    for s, (day, b_idx) in enumerate(zip(day_vals, block_indices, strict=True)):
         cur_date = d0 + dt.timedelta(days=day)
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "step": s,
             "days": day,
             "date": pd.Timestamp(cur_date),
@@ -345,8 +339,12 @@ def _resolve_perm_posix(perm_include_path: Path | str, base_path: Path) -> str:
     return str(perm_include_path).replace("\\", "/")
 
 
-def _format_perm_include_line(perm_include_path: Path | str, base_path: Optional[Path] = None) -> str:
-    p = _resolve_perm_posix(perm_include_path, base_path) if base_path is not None else str(perm_include_path).replace("\\", "/")
+def _format_perm_include_line(perm_include_path: Path | str, base_path: Path | None = None) -> str:
+    p = (
+        _resolve_perm_posix(perm_include_path, base_path)
+        if base_path is not None
+        else str(perm_include_path).replace("\\", "/")
+    )
     return f"  '{p}' /"
 
 
@@ -358,21 +356,21 @@ def _extract_inline_rest(raw_line: str) -> str:
 
 def _extract_existing_schedule_well_blocks(
     lines: Sequence[str],
-    base_path: Optional[Path] = None,
-    path_aliases: Optional[Dict[str, str]] = None,
-) -> Tuple[List[str], List[str]]:
+    base_path: Path | None = None,
+    path_aliases: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
     """Extract the first complete WELSPECS and COMPDAT blocks (expanding SCHEDULE INCLUDEs)."""
-    welspecs: List[str] = []
-    compdat: List[str] = []
+    welspecs: list[str] = []
+    compdat: list[str] = []
     welspecs_done = False
     compdat_done = False
 
-    def _scan(src_lines: Sequence[str], cur_file: Optional[Path], in_sched_init: bool, depth: int) -> None:
+    def _scan(src_lines: Sequence[str], cur_file: Path | None, in_sched_init: bool, depth: int) -> None:
         nonlocal welspecs_done, compdat_done
         if depth > 5 or (welspecs_done and compdat_done):
             return
         in_sched = in_sched_init
-        active_kw: Optional[str] = None
+        active_kw: str | None = None
         i = 0
         n = len(src_lines)
         while i < n:
@@ -422,21 +420,15 @@ def _extract_existing_schedule_well_blocks(
     return welspecs, compdat
 
 
-def _default_welspecs_lines() -> List[str]:
-    return [
-        f"  '{name}' '{grp}' {i} {j} 1* '{phase}' /"
-        for name, grp, i, j, phase in _DEFAULT_WELSPECS
-    ]
+def _default_welspecs_lines() -> list[str]:
+    return [f"  '{name}' '{grp}' {i} {j} 1* '{phase}' /" for name, grp, i, j, phase in _DEFAULT_WELSPECS]
 
 
-def _default_compdat_lines() -> List[str]:
-    return [
-        f"  '{name}' {i} {j} 1 7 'OPEN' 1* 1* 0.15 /"
-        for name, _grp, i, j, _phase in _DEFAULT_WELSPECS
-    ]
+def _default_compdat_lines() -> list[str]:
+    return [f"  '{name}' {i} {j} 1 7 'OPEN' 1* 1* 0.15 /" for name, _grp, i, j, _phase in _DEFAULT_WELSPECS]
 
 
-def _format_summary_keyword_lines(keyword: str) -> List[str]:
+def _format_summary_keyword_lines(keyword: str) -> list[str]:
     """Format an Eclipse SUMMARY vector (well vectors require a trailing ``/`` line)."""
     kw = keyword.strip().upper()
     if kw in _EGG_WELL_SUMMARY_SET:
@@ -486,7 +478,7 @@ def build_egg_realization_deck(
     deck_start_str = format_eclipse_date(deck_start_date)
     inj_bhp_str = f"{float(inj_bhp_limit_bara):.1f}"
 
-    path_aliases: Dict[str, str] = {}
+    path_aliases: dict[str, str] = {}
     i_scan = 0
     n_raw = len(raw_lines)
     while i_scan < n_raw:
@@ -512,7 +504,7 @@ def build_egg_realization_deck(
     if not compdat_lines:
         compdat_lines = _default_compdat_lines()
 
-    out_lines: List[str] = []
+    out_lines: list[str] = []
     cur_section = "PREAMBLE"
     start_rewritten = False
     perm_inserted = False
@@ -641,18 +633,14 @@ def build_egg_realization_deck(
     if pre_sched.empty:
         raise ValueError(f"schedule_df has no rows with days <= t_cut_days={t_cut_days}.")
 
-    prev_rates: Optional[Dict[str, float]] = None
+    prev_rates: dict[str, float] | None = None
     for _idx, row in pre_sched.iterrows():
         cur_date = _coerce_date(row["date"])
         cur_rates = {inj: float(row[inj]) for inj in injectors}
-        if prev_rates is None or any(
-            abs(cur_rates[inj] - prev_rates[inj]) > 1e-9 for inj in injectors
-        ):
+        if prev_rates is None or any(abs(cur_rates[inj] - prev_rates[inj]) > 1e-9 for inj in injectors):
             out_lines.append("WCONINJE")
             for inj in injectors:
-                out_lines.append(
-                    f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /"
-                )
+                out_lines.append(f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /")
             out_lines.append("/")
             prev_rates = cur_rates
         if int(row["days"]) > 0:
@@ -662,18 +650,14 @@ def build_egg_realization_deck(
 
     if frozen_post_tcut:
         trail_start = float(t_cut_days) - 30.0
-        trail = pre_sched.loc[
-            (pre_sched["days"] > trail_start) & (pre_sched["days"] <= float(t_cut_days))
-        ]
+        trail = pre_sched.loc[(pre_sched["days"] > trail_start) & (pre_sched["days"] <= float(t_cut_days))]
         if trail.empty:
             trail = pre_sched.tail(1)
         frozen_rates = {inj: float(trail[inj].mean()) for inj in injectors}
         out_lines.append("")
         out_lines.append("WCONINJE")
         for inj in injectors:
-            out_lines.append(
-                f"  '{inj}' 'WATER' 'OPEN' 'RATE' {frozen_rates[inj]:.3f} 1* {inj_bhp_str} /"
-            )
+            out_lines.append(f"  '{inj}' 'WATER' 'OPEN' 'RATE' {frozen_rates[inj]:.3f} 1* {inj_bhp_str} /")
         out_lines.append("/")
 
     out_lines.append("")
@@ -684,14 +668,10 @@ def build_egg_realization_deck(
         cur_date = _coerce_date(row["date"])
         if not frozen_post_tcut:
             cur_rates = {inj: float(row[inj]) for inj in injectors}
-            if prev_rates is None or any(
-                abs(cur_rates[inj] - prev_rates[inj]) > 1e-9 for inj in injectors
-            ):
+            if prev_rates is None or any(abs(cur_rates[inj] - prev_rates[inj]) > 1e-9 for inj in injectors):
                 out_lines.append("WCONINJE")
                 for inj in injectors:
-                    out_lines.append(
-                        f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /"
-                    )
+                    out_lines.append(f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /")
                 out_lines.append("/")
                 prev_rates = cur_rates
         out_lines.append("DATES")
@@ -707,26 +687,24 @@ def build_egg_realization_deck(
 def verify_egg_deck_zero_leakage(
     deck_path: Path | str,
     frozen_post_tcut: bool = True,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Verify an Egg Model Eclipse deck contains ``POST_TCUT_FORECAST_MARKER`` and zero post-``T_cut`` leakage."""
     p = Path(deck_path)
     if not p.is_file():
         raise FileNotFoundError(f"Deck file not found: {p}")
 
     lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-    marker_idx: Optional[int] = None
+    marker_idx: int | None = None
     for idx, line in enumerate(lines):
         if POST_TCUT_FORECAST_MARKER in line:
             marker_idx = idx
             break
 
     if marker_idx is None:
-        raise AssertionError(
-            f"Missing required POST_TCUT_FORECAST_MARKER in Egg deck: {p}"
-        )
+        raise AssertionError(f"Missing required POST_TCUT_FORECAST_MARKER in Egg deck: {p}")
 
     post_lines = lines[marker_idx + 1 :]
-    forbidden_found: List[Tuple[int, str]] = []
+    forbidden_found: list[tuple[int, str]] = []
     n_post_dates = 0
     in_dates = False
     banned = set(_EGG_FORBIDDEN_POST_TCUT) if frozen_post_tcut else set(FORBIDDEN_POST_TCUT_KEYWORDS)
@@ -748,9 +726,7 @@ def verify_egg_deck_zero_leakage(
 
     if forbidden_found:
         details = ", ".join(f"line {ln}: {kw}" for ln, kw in forbidden_found[:10])
-        raise AssertionError(
-            f"Post-T_cut leakage detected in {p} (frozen_post_tcut={frozen_post_tcut}): {details}"
-        )
+        raise AssertionError(f"Post-T_cut leakage detected in {p} (frozen_post_tcut={frozen_post_tcut}): {details}")
 
     return {
         "deck_path": str(p),
@@ -762,7 +738,7 @@ def verify_egg_deck_zero_leakage(
     }
 
 
-def _strip_trailing_pre_marker_freeze(pre_lines: Sequence[str]) -> List[str]:
+def _strip_trailing_pre_marker_freeze(pre_lines: Sequence[str]) -> list[str]:
     """Drop trailing WCONINJE block emitted after the last DATES block before POST_TCUT_FORECAST_MARKER."""
     lines = [ln.rstrip() for ln in pre_lines]
     while lines and not lines[-1].strip():
@@ -830,17 +806,15 @@ def build_egg_counterfactual_deck(
     prefix = lines[: marker_idx + 1]
     inj_bhp_str = f"{float(inj_bhp_limit_bara):.1f}"
 
-    post_lines: List[str] = [""]
-    prev_rates: Optional[Dict[str, float]] = None
+    post_lines: list[str] = [""]
+    prev_rates: dict[str, float] | None = None
     for _, row in post_sched.iterrows():
         cur_date = _coerce_date(row["date"])
         cur_rates = {inj: float(row[inj]) for inj in injectors}
         if prev_rates is None or any(abs(cur_rates[inj] - prev_rates[inj]) > 1e-9 for inj in injectors):
             post_lines.append("WCONINJE")
             for inj in injectors:
-                post_lines.append(
-                    f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /"
-                )
+                post_lines.append(f"  '{inj}' 'WATER' 'OPEN' 'RATE' {cur_rates[inj]:.3f} 1* {inj_bhp_str} /")
             post_lines.append("/")
             prev_rates = cur_rates
         post_lines.append("DATES")
@@ -860,7 +834,7 @@ def verify_counterfactual_deck_causality(
     injectors: Sequence[str] = EGG_INJECTORS,
     tol: float = 1e-3,
     equality_total_inj: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Verify counterfactual deck preserves pre-``T_cut`` schedule and obeys post-``T_cut`` constraints."""
     p = Path(deck_path)
     ref_p = Path(ref_pre_tcut_deck_path)
@@ -883,17 +857,15 @@ def verify_counterfactual_deck_causality(
     ref_cmp = _strip_trailing_pre_marker_freeze(ref_lines[:r_idx])
     if pre_cmp != ref_cmp:
         first_diff = next(
-            (idx for idx, (a, b) in enumerate(zip(pre_cmp, ref_cmp)) if a != b),
+            (idx for idx, (a, b) in enumerate(zip(pre_cmp, ref_cmp, strict=False)) if a != b),
             min(len(pre_cmp), len(ref_cmp)),
         )
-        raise AssertionError(
-            f"Pre-T_cut deck mismatch at line {first_diff + 1} between {p.name} and {ref_p.name}."
-        )
+        raise AssertionError(f"Pre-T_cut deck mismatch at line {first_diff + 1} between {p.name} and {ref_p.name}.")
 
     post_lines = lines[m_idx + 1 :]
     forbidden_kws = {"WCONHIST", "GCONHIST", "INCLUDE"}
     inj_set = {w.upper() for w in injectors}
-    active_rates: Dict[str, float] = {}
+    active_rates: dict[str, float] = {}
     pre_lines = lines[:m_idx]
     j = 0
     n_pre = len(pre_lines)
@@ -926,12 +898,10 @@ def verify_counterfactual_deck_causality(
         i += 1
         kw = _extract_keyword(raw)
         if kw in forbidden_kws:
-            raise AssertionError(
-                f"Forbidden post-T_cut keyword {kw!r} found at line {m_idx + 1 + i} in {p}."
-            )
+            raise AssertionError(f"Forbidden post-T_cut keyword {kw!r} found at line {m_idx + 1 + i} in {p}.")
         if kw == "WCONINJE":
             n_blocks += 1
-            block_rates: Dict[str, float] = {}
+            block_rates: dict[str, float] = {}
             while i < n_post:
                 ln = post_lines[i]
                 i += 1
@@ -986,12 +956,12 @@ def verify_counterfactual_deck_causality(
 
 
 def evaluate_egg_counterfactual_policies(
-    policy_summaries: Dict[str, pd.DataFrame],
+    policy_summaries: dict[str, pd.DataFrame],
     baseline_key: str,
     t_cut_days: int = EGG_TCUT_DAYS,
     water_cost_ratio: float = 0.05,
-    surrogate_preds: Optional[Dict[str, Dict[str, float]]] = None,
-    runtime_secs: Optional[Dict[str, float]] = None,
+    surrogate_preds: dict[str, dict[str, float]] | None = None,
+    runtime_secs: dict[str, float] | None = None,
     producers: Sequence[str] = EGG_PRODUCERS,
     injectors: Sequence[str] = EGG_INJECTORS,
 ) -> pd.DataFrame:
@@ -999,7 +969,7 @@ def evaluate_egg_counterfactual_policies(
     if baseline_key not in policy_summaries:
         raise KeyError(f"baseline_key={baseline_key!r} not found in policy_summaries.")
 
-    def _compute_totals(df: pd.DataFrame) -> Dict[str, float]:
+    def _compute_totals(df: pd.DataFrame) -> dict[str, float]:
         days, _ = _summary_days_and_dates(df)
         order = np.argsort(days)
         d = days[order]
@@ -1017,13 +987,19 @@ def evaluate_egg_counterfactual_policies(
             co = _find_summary_col(df, "WOPR", p)
             cw = _find_summary_col(df, "WWPR", p)
             if co is not None:
-                fopr += np.maximum(pd.to_numeric(df[co], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0)
+                fopr += np.maximum(
+                    pd.to_numeric(df[co], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0
+                )
             if cw is not None:
-                fwpr += np.maximum(pd.to_numeric(df[cw], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0)
+                fwpr += np.maximum(
+                    pd.to_numeric(df[cw], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0
+                )
         for iw in injectors:
             ci = _find_summary_col(df, "WWIR", iw)
             if ci is not None:
-                fwir += np.maximum(pd.to_numeric(df[ci], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0)
+                fwir += np.maximum(
+                    pd.to_numeric(df[ci], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)[order], 0.0
+                )
 
         pre_m = (d > 0.0) & (d <= float(t_cut_days))
         post_m = d > float(t_cut_days)
@@ -1050,7 +1026,7 @@ def evaluate_egg_counterfactual_policies(
         }
 
     base_t = _compute_totals(policy_summaries[baseline_key])
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for name, df in policy_summaries.items():
         cur = _compute_totals(df)
         drift = abs(cur["pre_oil_ksm3"] - base_t["pre_oil_ksm3"])
@@ -1059,7 +1035,7 @@ def evaluate_egg_counterfactual_policies(
                 f"Pre-T_cut cumulative oil conservation violated for policy {name!r}: "
                 f"drift={drift:.6f} kSm3 > 1e-3 kSm3."
             )
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "policy": name,
             "pre_tcut_oil_ksm3": cur["pre_oil_ksm3"],
             "pre_tcut_drift_ksm3": drift,

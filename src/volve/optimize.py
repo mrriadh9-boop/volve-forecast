@@ -12,9 +12,10 @@ from __future__ import annotations
 import datetime as dt
 import time
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -44,18 +45,18 @@ class OptimizationConfig:
     """Configuration for surrogate fitting and risk-adjusted injection allocation."""
 
     horizon_days: int = 1440
-    step_days: Optional[float] = 10.0
+    step_days: float | None = 10.0
     n_control_blocks: int = 1
     inj_min_sm3d: float = 40.0
     inj_max_sm3d: float = 120.0
-    inj_bounds: Optional[Dict[str, Tuple[float, float]]] = None
-    total_inj_cap_sm3d: Optional[float] = None
-    max_ramp_sm3d: Optional[float] = None
+    inj_bounds: dict[str, tuple[float, float]] | None = None
+    total_inj_cap_sm3d: float | None = None
+    max_ramp_sm3d: float | None = None
     water_cost_ratio: float = 0.0
     risk_aversion: float = 0.5
     cvar_alpha: float = 0.10
     n_bootstrap: int = 32
-    block_size_steps: Optional[int] = None
+    block_size_steps: int | None = None
     l2_f_reg: float = 1e-3
     seed: int = 2026
     point_estimate_only: bool = False
@@ -65,8 +66,7 @@ class OptimizationConfig:
     def __post_init__(self) -> None:
         if self.fractional_flow_model not in {"gentil_wor", "koval"}:
             raise ValueError(
-                f"Unsupported fractional_flow_model={self.fractional_flow_model!r}. "
-                "Expected 'gentil_wor' or 'koval'."
+                f"Unsupported fractional_flow_model={self.fractional_flow_model!r}. Expected 'gentil_wor' or 'koval'."
             )
         if self.horizon_days < 1:
             raise ValueError(f"horizon_days must be >= 1, got {self.horizon_days!r}.")
@@ -76,8 +76,7 @@ class OptimizationConfig:
             raise ValueError(f"n_control_blocks must be >= 1, got {self.n_control_blocks!r}.")
         if self.inj_min_sm3d < 0.0 or self.inj_max_sm3d <= self.inj_min_sm3d:
             raise ValueError(
-                f"Expected 0 <= inj_min_sm3d < inj_max_sm3d, got "
-                f"({self.inj_min_sm3d}, {self.inj_max_sm3d})."
+                f"Expected 0 <= inj_min_sm3d < inj_max_sm3d, got ({self.inj_min_sm3d}, {self.inj_max_sm3d})."
             )
         if self.total_inj_cap_sm3d is not None and self.total_inj_cap_sm3d < 0.0:
             raise ValueError(f"total_inj_cap_sm3d must be non-negative, got {self.total_inj_cap_sm3d!r}.")
@@ -100,21 +99,21 @@ class SurrogateMember:
     """Single fitted CRMP+Koval surrogate realization anchored at the cutoff state."""
 
     member_id: int
-    tau_days: Dict[str, float]
-    q0: Dict[str, float]
-    f_weights: Dict[str, Dict[str, float]]
-    K_val: Dict[str, float]
-    V_p: Dict[str, float]
-    q_liq_0: Dict[str, float]
-    wc_0: Dict[str, float]
-    td_0: Dict[str, float]
-    frozen_inj_rates: Dict[str, float]
-    use_allocated_inj: Dict[str, bool]
-    producers: Tuple[str, ...]
-    injectors: Tuple[str, ...]
-    wor_alpha: Dict[str, float] = field(default_factory=dict)
-    wor_beta: Dict[str, float] = field(default_factory=dict)
-    cum_liq_0: Dict[str, float] = field(default_factory=dict)
+    tau_days: dict[str, float]
+    q0: dict[str, float]
+    f_weights: dict[str, dict[str, float]]
+    K_val: dict[str, float]
+    V_p: dict[str, float]
+    q_liq_0: dict[str, float]
+    wc_0: dict[str, float]
+    td_0: dict[str, float]
+    frozen_inj_rates: dict[str, float]
+    use_allocated_inj: dict[str, bool]
+    producers: tuple[str, ...]
+    injectors: tuple[str, ...]
+    wor_alpha: dict[str, float] = field(default_factory=dict)
+    wor_beta: dict[str, float] = field(default_factory=dict)
+    cum_liq_0: dict[str, float] = field(default_factory=dict)
     fractional_flow_model: str = "gentil_wor"
 
 
@@ -126,12 +125,12 @@ class OptimizationResult:
     cutoff_date: str
     horizon_days: int
     n_control_blocks: int
-    injectors: Tuple[str, ...]
-    producers: Tuple[str, ...]
-    frozen_rates_sm3d: Dict[str, float]
+    injectors: tuple[str, ...]
+    producers: tuple[str, ...]
+    frozen_rates_sm3d: dict[str, float]
     optimal_schedule_df: pd.DataFrame
     step_schedule_df: pd.DataFrame
-    surrogate_summary: Dict[str, float]
+    surrogate_summary: dict[str, float]
     member_outcomes_df: pd.DataFrame
     connectivity_df: pd.DataFrame
 
@@ -154,7 +153,7 @@ def _as_dt64_ns(values: Any) -> pd.Series:
     return s.astype("datetime64[ns]")
 
 
-def _is_numeric_cutoff(cutoff: Union[int, float, str, dt.date, pd.Timestamp]) -> bool:
+def _is_numeric_cutoff(cutoff: int | float | str | dt.date | pd.Timestamp) -> bool:
     return isinstance(cutoff, (int, float, np.integer, np.floating)) and not isinstance(cutoff, bool)
 
 
@@ -197,9 +196,7 @@ def _project_box_cap(
     """Exact projection onto ``{lo <= x <= hi, sum(x) <= cap}`` (or ``== cap`` when ``equality=True``)."""
     xc = np.clip(np.asarray(x, dtype=np.float64), lo, hi)
     if float(np.sum(lo)) > cap + 1e-9:
-        raise ValueError(
-            f"Infeasible capacity: sum(inj_min)={float(np.sum(lo)):.3f} > total_inj_cap={cap:.3f}."
-        )
+        raise ValueError(f"Infeasible capacity: sum(inj_min)={float(np.sum(lo)):.3f} > total_inj_cap={cap:.3f}.")
     if equality:
         if float(np.sum(hi)) < cap - 1e-9:
             raise ValueError(
@@ -238,9 +235,9 @@ def _project_schedule(
     lo: np.ndarray,
     hi: np.ndarray,
     cap: float,
-    max_ramp: Optional[float],
+    max_ramp: float | None,
     equality: bool = False,
-    anchor_rates: Optional[np.ndarray] = None,
+    anchor_rates: np.ndarray | None = None,
 ) -> np.ndarray:
     """Project a ``(K, I)`` block schedule onto box, capacity (ineq or eq), and optional ramp constraints."""
     k_blocks = x_mat.shape[0]
@@ -285,7 +282,7 @@ def _project_schedule(
     return out
 
 
-def _crmp_bases(dt_vec: np.ndarray, inj_mat: np.ndarray, tau: float) -> Tuple[np.ndarray, np.ndarray]:
+def _crmp_bases(dt_vec: np.ndarray, inj_mat: np.ndarray, tau: float) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact Sayarpour decay basis ``E (T,)`` and injector response basis ``B (T, I)``."""
     t_len, n_inj = inj_mat.shape
     e_vec = np.empty(t_len, dtype=np.float64)
@@ -307,7 +304,7 @@ def _crmp_bases(dt_vec: np.ndarray, inj_mat: np.ndarray, tau: float) -> Tuple[np
 def _build_block_weights(
     t_len: int,
     n_bootstrap: int,
-    block_size_steps: Optional[int],
+    block_size_steps: int | None,
     seed: int,
 ) -> np.ndarray:
     """Build deterministic chronological Gamma(1,1) block weights ``(B, T)`` with member 0 unweighted."""
@@ -330,7 +327,7 @@ def _build_block_weights(
 def _resolve_bounds(
     injectors: Sequence[str],
     config: OptimizationConfig,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     lo = np.zeros(len(injectors), dtype=np.float64)
     hi = np.zeros(len(injectors), dtype=np.float64)
     for i, iw in enumerate(injectors):
@@ -377,15 +374,15 @@ class WaterfloodSurrogateEnsemble:
     """Chronological bootstrap ensemble of step-aware CRMP + state-anchored Koval surrogates."""
 
     def __init__(self) -> None:
-        self.members: List[SurrogateMember] = []
-        self.producers: Tuple[str, ...] = ()
-        self.injectors: Tuple[str, ...] = ()
+        self.members: list[SurrogateMember] = []
+        self.producers: tuple[str, ...] = ()
+        self.injectors: tuple[str, ...] = ()
         self.cutoff_days: float = 0.0
         self.cutoff_date: str = ""
         self.step_days: float = 10.0
         self.water_cost_ratio: float = 0.0
         self.fractional_flow_model: str = "gentil_wor"
-        self.frozen_inj_rates: Dict[str, float] = {}
+        self.frozen_inj_rates: dict[str, float] = {}
         self.is_fitted: bool = False
         self.crmp_converged_count: int = 0
         self.crmp_total_fits: int = 0
@@ -403,15 +400,15 @@ class WaterfloodSurrogateEnsemble:
         self._wor_beta: np.ndarray = np.empty((0, 0), dtype=np.float64)
         self._cum_liq0: np.ndarray = np.empty((0, 0), dtype=np.float64)
         self._use_alloc: np.ndarray = np.empty((0, 0), dtype=bool)
-        self._cutoff_ts: Optional[pd.Timestamp] = None
+        self._cutoff_ts: pd.Timestamp | None = None
 
     def fit(
         self,
         obs_panel_df: pd.DataFrame,
         inj_panel_df: pd.DataFrame,
-        cutoff: Union[int, float, str, dt.date, pd.Timestamp],
-        config: Optional[OptimizationConfig] = None,
-    ) -> "WaterfloodSurrogateEnsemble":
+        cutoff: int | float | str | dt.date | pd.Timestamp,
+        config: OptimizationConfig | None = None,
+    ) -> WaterfloodSurrogateEnsemble:
         """Fit bootstrap CRMP + fractional-flow ensemble strictly on observations with ``t <= cutoff``."""
         cfg = config if config is not None else OptimizationConfig()
         self.water_cost_ratio = float(cfg.water_cost_ratio)
@@ -464,8 +461,7 @@ class WaterfloodSurrogateEnsemble:
                     d0_inj = inj_pre["date"].iloc[0] - pd.Timedelta(days=float(inj_pre["days"].iloc[0]))
                     if abs((d0_obs - d0_inj).total_seconds()) > 1.0:
                         raise ValueError(
-                            f"Inconsistent 'days' origin between obs_panel_df ({d0_obs}) "
-                            f"and inj_panel_df ({d0_inj})."
+                            f"Inconsistent 'days' origin between obs_panel_df ({d0_obs}) and inj_panel_df ({d0_inj})."
                         )
                 d0 = d0_obs
                 if "days" not in inj_pre.columns:
@@ -517,13 +513,7 @@ class WaterfloodSurrogateEnsemble:
             .sort_index()
         )
         union_idx = inj_piv.index.union(pd.Index(grid_days)).sort_values()
-        i_mat = (
-            inj_piv.reindex(union_idx)
-            .ffill()
-            .fillna(0.0)
-            .reindex(grid_days)
-            .to_numpy(dtype=np.float64)
-        )
+        i_mat = inj_piv.reindex(union_idx).ffill().fillna(0.0).reindex(grid_days).to_numpy(dtype=np.float64)
         i_mat = np.maximum(i_mat, 0.0)
 
         # Build producer liquid rate and water-cut matrices (T, n_prod).
@@ -544,7 +534,7 @@ class WaterfloodSurrogateEnsemble:
 
         # Trailing 30-day pre-cutoff observed anchor (zero post-cutoff access).
         trail_lo = self.cutoff_days - 30.0
-        frozen_rates: Dict[str, float] = {}
+        frozen_rates: dict[str, float] = {}
         for iw in injectors:
             gi = inj_pre.loc[inj_pre["well"].astype(str) == iw]
             tr = gi.loc[(gi["days"] > trail_lo) & (gi["days"] <= self.cutoff_days)]
@@ -553,8 +543,8 @@ class WaterfloodSurrogateEnsemble:
             frozen_rates[iw] = float(max(0.0, tr["winj_rate_sm3d"].mean())) if not tr.empty else 0.0
         self.frozen_inj_rates = frozen_rates
 
-        q_liq_0: Dict[str, float] = {}
-        wc_0: Dict[str, float] = {}
+        q_liq_0: dict[str, float] = {}
+        wc_0: dict[str, float] = {}
         for p_name in producers:
             gp = obs_pre.loc[obs_pre["well"].astype(str) == p_name].sort_values("days")
             tr = gp.loc[(gp["days"] > trail_lo) & (gp["days"] <= self.cutoff_days)]
@@ -582,9 +572,7 @@ class WaterfloodSurrogateEnsemble:
 
         q_scales = np.array(
             [
-                max(float(np.nanmedian(q_mat[valid_mask[:, pj], pj])), 10.0)
-                if np.any(valid_mask[:, pj])
-                else 10.0
+                max(float(np.nanmedian(q_mat[valid_mask[:, pj], pj])), 10.0) if np.any(valid_mask[:, pj]) else 10.0
                 for pj in range(n_prod)
             ],
             dtype=np.float64,
@@ -595,17 +583,17 @@ class WaterfloodSurrogateEnsemble:
         step_weights = _build_block_weights(t_len, n_boot, cfg.block_size_steps, cfg.seed)
 
         self.members = []
-        fit_diag: Dict[str, int] = {
+        fit_diag: dict[str, int] = {
             "crmp_total": 0,
             "crmp_converged": 0,
             "koval_total": 0,
             "koval_converged": 0,
         }
-        pt_tau: Optional[np.ndarray] = None
-        pt_q0: Optional[np.ndarray] = None
-        pt_f: Optional[np.ndarray] = None
-        pt_k: Optional[np.ndarray] = None
-        pt_vp: Optional[np.ndarray] = None
+        pt_tau: np.ndarray | None = None
+        pt_q0: np.ndarray | None = None
+        pt_f: np.ndarray | None = None
+        pt_k: np.ndarray | None = None
+        pt_vp: np.ndarray | None = None
 
         for b in range(n_boot):
             w_step = step_weights[b]
@@ -650,7 +638,7 @@ class WaterfloodSurrogateEnsemble:
             if b == 0:
                 pt_tau, pt_q0, pt_f, pt_k, pt_vp = tau_b.copy(), q0_b.copy(), f_b.copy(), k_b.copy(), vp_b.copy()
 
-            f_dict: Dict[str, Dict[str, float]] = {}
+            f_dict: dict[str, dict[str, float]] = {}
             for pj, p_name in enumerate(producers):
                 f_dict[p_name] = {iw: float(f_b[pj, ii]) for ii, iw in enumerate(injectors)}
 
@@ -706,21 +694,19 @@ class WaterfloodSurrogateEnsemble:
         w_step: np.ndarray,
         q_scales: np.ndarray,
         l2_f_reg: float,
-        init_tau: Optional[np.ndarray],
-        init_q0: Optional[np.ndarray],
+        init_tau: np.ndarray | None,
+        init_q0: np.ndarray | None,
         init_f: np.ndarray,
         is_point: bool,
-        diag: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        diag: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Solve coupled step-aware CRMP with column mass-balance ``sum_j f_ij <= 1.0``."""
         _, n_prod = q_mat.shape
         _, n_inj = i_mat.shape
         tau_lo, tau_hi = 5.0, 180.0
         # Parameter vector: [tau_norm (P), q0_norm (P), f_flat (P * I)].
-        bounds: List[Tuple[float, float]] = (
-            [(tau_lo / 100.0, tau_hi / 100.0)] * n_prod
-            + [(0.0, 5.0)] * n_prod
-            + [(0.0, 1.0)] * (n_prod * n_inj)
+        bounds: list[tuple[float, float]] = (
+            [(tau_lo / 100.0, tau_hi / 100.0)] * n_prod + [(0.0, 5.0)] * n_prod + [(0.0, 1.0)] * (n_prod * n_inj)
         )
 
         # Column mass-balance constraints: 1.0 - sum_j f_{j, i} >= 0 for each injector i.
@@ -728,7 +714,7 @@ class WaterfloodSurrogateEnsemble:
         for ii in range(n_inj):
             col_indices = [2 * n_prod + pj * n_inj + ii for pj in range(n_prod)]
 
-            def _con(theta: np.ndarray, idxs: List[int] = col_indices) -> float:
+            def _con(theta: np.ndarray, idxs: list[int] = col_indices) -> float:
                 return 1.0 - float(np.sum(theta[idxs]))
 
             constraints.append({"type": "ineq", "fun": _con})
@@ -753,7 +739,7 @@ class WaterfloodSurrogateEnsemble:
                 loss += float(l2_f_reg * np.sum(f_mat * f_mat))
             return loss
 
-        starts: List[np.ndarray] = []
+        starts: list[np.ndarray] = []
         if is_point:
             t1 = np.full(n_prod, 1.2, dtype=np.float64)
             q1 = np.array(
@@ -771,11 +757,13 @@ class WaterfloodSurrogateEnsemble:
         else:
             assert init_tau is not None and init_q0 is not None
             starts.append(
-                np.concatenate([
-                    np.clip(init_tau / 100.0, tau_lo / 100.0, tau_hi / 100.0),
-                    np.clip(init_q0 / q_scales, 0.0, 5.0),
-                    np.clip(init_f, 0.0, 1.0).ravel(),
-                ])
+                np.concatenate(
+                    [
+                        np.clip(init_tau / 100.0, tau_lo / 100.0, tau_hi / 100.0),
+                        np.clip(init_q0 / q_scales, 0.0, 5.0),
+                        np.clip(init_f, 0.0, 1.0).ravel(),
+                    ]
+                )
             )
 
         best_x = starts[0].copy()
@@ -836,12 +824,12 @@ class WaterfloodSurrogateEnsemble:
         w_step: np.ndarray,
         f_mat: np.ndarray,
         producers: Sequence[str],
-        wc_0: Dict[str, float],
-        init_k: Optional[np.ndarray],
-        init_vp: Optional[np.ndarray],
+        wc_0: dict[str, float],
+        init_k: np.ndarray | None,
+        init_vp: np.ndarray | None,
         is_point: bool,
-        diag: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        diag: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Fit oil-cut-weighted Koval ``(K, V_p)`` strictly pre-cutoff and anchor ``td_0`` at ``T_cut``."""
         n_prod = len(producers)
         k_lo, k_hi = 1.05, 40.0
@@ -879,20 +867,21 @@ class WaterfloodSurrogateEnsemble:
             # Anchor initial dimensionless time if producer already had water cut > 0.02 at history start.
             wc_start = float(wc_ok[0])
 
-            def _res(params: np.ndarray) -> np.ndarray:
+            def _res(
+                params: np.ndarray,
+                *,
+                wc_start: float = wc_start,
+                w_ok: np.ndarray = w_ok,
+                sw_ok: np.ndarray = sw_ok,
+                wc_ok: np.ndarray = wc_ok,
+            ) -> np.ndarray:
                 k_val = float(params[0])
                 vp_val = float(np.exp(params[1]))
-                td_init = (
-                    KovalFractionalFlowModel.koval_invert_td(wc_start, k_val)
-                    if wc_start > 0.02
-                    else 0.0
-                )
+                td_init = KovalFractionalFlowModel.koval_invert_td(wc_start, k_val) if wc_start > 0.02 else 0.0
                 td = td_init + (w_ok - w_ok[0]) / max(vp_val, 1.0) if wc_start > 0.02 else w_ok / max(vp_val, 1.0)
                 fw = KovalFractionalFlowModel.koval_fw(td, k_val)
                 r_lin = sw_ok * (fw - wc_ok)
-                r_oil = sw_ok * 0.5 * (
-                    np.log(np.maximum(1.0 - fw, 1e-3)) - np.log(np.maximum(1.0 - wc_ok, 1e-3))
-                )
+                r_oil = sw_ok * 0.5 * (np.log(np.maximum(1.0 - fw, 1e-3)) - np.log(np.maximum(1.0 - wc_ok, 1e-3)))
                 return np.concatenate([r_lin, r_oil])
 
             if is_point or init_k is None or init_vp is None:
@@ -940,8 +929,8 @@ class WaterfloodSurrogateEnsemble:
         valid_mask: np.ndarray,
         w_step: np.ndarray,
         producers: Sequence[str],
-        wc_0: Dict[str, float],
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        wc_0: dict[str, float],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Fit Gentil (2005) power-law WOR ``log(WOR) = a + beta * log(W)`` anchored at ``T_cut``."""
         n_prod = len(producers)
         alpha_out = np.zeros(n_prod, dtype=np.float64)
@@ -977,7 +966,7 @@ class WaterfloodSurrogateEnsemble:
 
             wc0_clip = float(np.clip(wc_0[p_name], 1e-4, 0.995))
             wor_0 = wc0_clip / (1.0 - wc0_clip)
-            alpha_val = float(wor_0 / (w_0 ** beta_val))
+            alpha_val = float(wor_0 / (w_0**beta_val))
             alpha_out[pj] = alpha_val
             beta_out[pj] = beta_val
 
@@ -988,24 +977,20 @@ class WaterfloodSurrogateEnsemble:
         inj_rates_matrix: np.ndarray,
         dt_steps: np.ndarray,
         include_trajectories: bool = True,
-        water_cost_ratio: Optional[float] = None,
-        fractional_flow_model: Optional[str] = None,
-    ) -> Dict[str, np.ndarray]:
+        water_cost_ratio: float | None = None,
+        fractional_flow_model: str | None = None,
+    ) -> dict[str, np.ndarray]:
         """Vectorized forward rollout across all bootstrap members and producers."""
         if not self.is_fitted:
             raise RuntimeError("WaterfloodSurrogateEnsemble must be fitted before simulate_schedule().")
         wcr = self.water_cost_ratio if water_cost_ratio is None else float(water_cost_ratio)
         ff_model = self.fractional_flow_model if fractional_flow_model is None else str(fractional_flow_model)
         if ff_model not in {"gentil_wor", "koval"}:
-            raise ValueError(
-                f"Unsupported fractional_flow_model={ff_model!r}. Expected 'gentil_wor' or 'koval'."
-            )
+            raise ValueError(f"Unsupported fractional_flow_model={ff_model!r}. Expected 'gentil_wor' or 'koval'.")
         inj_arr = np.asarray(inj_rates_matrix, dtype=np.float64)
         dt_arr = np.asarray(dt_steps, dtype=np.float64).reshape(-1)
         if inj_arr.ndim != 2 or inj_arr.shape[1] != len(self.injectors):
-            raise ValueError(
-                f"Expected inj_rates_matrix shape (S, {len(self.injectors)}), got {inj_arr.shape}."
-            )
+            raise ValueError(f"Expected inj_rates_matrix shape (S, {len(self.injectors)}), got {inj_arr.shape}.")
         if inj_arr.shape[0] != dt_arr.shape[0]:
             raise ValueError(
                 f"Step count mismatch: inj_rates_matrix has {inj_arr.shape[0]}, dt_steps has {dt_arr.shape[0]}."
@@ -1054,7 +1039,7 @@ class WaterfloodSurrogateEnsemble:
         tot_oil = np.sum(cum_oil, axis=1)
         tot_wat = np.sum(cum_wat, axis=1)
         net_val = tot_oil - wcr * tot_wat
-        out: Dict[str, np.ndarray] = {
+        out: dict[str, np.ndarray] = {
             "cum_oil_ksm3": tot_oil,
             "cum_wat_ksm3": tot_wat,
             "net_value_ksm3": net_val,
@@ -1066,9 +1051,9 @@ class WaterfloodSurrogateEnsemble:
 
     def to_connectivity_df(self) -> pd.DataFrame:
         """Summarize mean and std of CRMP connectivity weights, tau, K, and V_p across members."""
-        rows: List[Dict[str, Any]] = []
+        rows: list[dict[str, Any]] = []
         for pj, p_name in enumerate(self.producers):
-            row: Dict[str, Any] = {
+            row: dict[str, Any] = {
                 "producer": p_name,
                 "tau_days_mean": float(np.mean(self._tau[:, pj])),
                 "tau_days_std": float(np.std(self._tau[:, pj])),
@@ -1097,10 +1082,10 @@ class WaterfloodSurrogateEnsemble:
 def optimize_waterflood_allocation(
     obs_panel_df: pd.DataFrame,
     inj_panel_df: pd.DataFrame,
-    cutoff: Union[int, float, str, dt.date, pd.Timestamp],
-    config: Optional[OptimizationConfig] = None,
-    surrogate: Optional[WaterfloodSurrogateEnsemble] = None,
-    policy_name: Optional[str] = None,
+    cutoff: int | float | str | dt.date | pd.Timestamp,
+    config: OptimizationConfig | None = None,
+    surrogate: WaterfloodSurrogateEnsemble | None = None,
+    policy_name: str | None = None,
 ) -> OptimizationResult:
     """Optimize budget-neutral / staged post-cutoff water injection rates strictly from pre-cutoff history."""
     t0 = time.perf_counter()
@@ -1169,7 +1154,7 @@ def optimize_waterflood_allocation(
             b_lo = max(float(lo_vec[i]), float(frozen_proj[i]) - r_max)
             b_hi = min(float(hi_vec[i]), float(frozen_proj[i]) + r_max)
             slsqp_bounds[i] = (b_lo, max(b_lo, b_hi))
-    constraints: List[Dict[str, Any]] = []
+    constraints: list[dict[str, Any]] = []
     for k in range(k_blocks):
         s_idx = k * n_inj
         if equality:
@@ -1196,7 +1181,9 @@ def optimize_waterflood_allocation(
                 constraints.append({"type": "ineq", "fun": lambda x, a=i_cur, b=i_prev: r_max - float(x[b] - x[a])})
 
     # Multi-starts: frozen baseline, equal allocation, oil-sensitivity weighted.
-    eq_vec = _project_box_cap(np.full(n_inj, cap / max(n_inj, 1), dtype=np.float64), lo_vec, hi_vec, cap, equality=equality)
+    eq_vec = _project_box_cap(
+        np.full(n_inj, cap / max(n_inj, 1), dtype=np.float64), lo_vec, hi_vec, cap, equality=equality
+    )
     eq_mat = np.tile(eq_vec[None, :], (k_blocks, 1))
     if cfg.max_ramp_sm3d is not None:
         eq_mat = _project_schedule(
@@ -1339,7 +1326,7 @@ def optimize_waterflood_allocation(
     b_wat, o_wat = base_sim["cum_wat_ksm3"], opt_sim["cum_wat_ksm3"]
     b_net, o_net = base_sim["net_value_ksm3"], opt_sim["net_value_ksm3"]
 
-    surrogate_summary: Dict[str, float] = {
+    surrogate_summary: dict[str, float] = {
         "total_inj_cap_sm3d": float(cap),
         "baseline_oil_mean_ksm3": float(np.mean(b_oil)),
         "baseline_oil_p90_ksm3": float(np.quantile(b_oil, 0.10)),
@@ -1375,7 +1362,7 @@ def optimize_waterflood_allocation(
     step_end_days = surrogate.cutoff_days + np.cumsum(dt_steps)
     step_dates = [cut_ts + pd.Timedelta(days=float(d - surrogate.cutoff_days)) for d in step_end_days]
 
-    opt_rows: List[Dict[str, Any]] = []
+    opt_rows: list[dict[str, Any]] = []
     base_sz = n_steps // k_blocks
     rem = n_steps % k_blocks
     pos = 0
@@ -1385,7 +1372,7 @@ def optimize_waterflood_allocation(
             continue
         d_start = surrogate.cutoff_days if pos == 0 else float(step_end_days[pos - 1])
         d_end = float(step_end_days[pos + sz - 1])
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "block": int(k),
             "days_start": d_start,
             "days_end": d_end,
@@ -1399,7 +1386,7 @@ def optimize_waterflood_allocation(
         pos += sz
     optimal_schedule_df = pd.DataFrame(opt_rows)
 
-    step_data: Dict[str, Any] = {
+    step_data: dict[str, Any] = {
         "days": step_end_days,
         "date": _as_dt64_ns(step_dates),
     }
@@ -1419,9 +1406,7 @@ def optimize_waterflood_allocation(
         }
     )
 
-    p_name = policy_name or (
-        f"CRMP+Koval Opt (lambda={lam:.1f}, c_w={cfg.water_cost_ratio:.2f}, K={k_blocks})"
-    )
+    p_name = policy_name or (f"CRMP+Koval Opt (lambda={lam:.1f}, c_w={cfg.water_cost_ratio:.2f}, K={k_blocks})")
 
     return OptimizationResult(
         policy_name=p_name,
@@ -1441,9 +1426,9 @@ def optimize_waterflood_allocation(
 
 def optimize_field_dataset(
     dataset: Any,
-    cutoff_date: Optional[str] = None,
-    config: Optional[OptimizationConfig] = None,
-    output_dir: Optional[Path | str] = None,
+    cutoff_date: str | None = None,
+    config: OptimizationConfig | None = None,
+    output_dir: Path | str | None = None,
 ) -> OptimizationResult:
     """Run waterflood optimization directly from a loaded ``FieldDataset`` and optionally save artifacts."""
     if not dataset.has_injectors or dataset.inj_panel_df.empty:

@@ -38,7 +38,7 @@ Repository = "https://github.com/mrriadh9-boop/volve-forecast"
 Issues = "https://github.com/mrriadh9-boop/volve-forecast/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "ruff>=0.8"]
 foundation = ["chronos-forecasting>=3.0", "pyarrow>=15.0"]
 
 [project.scripts]
@@ -53,3 +53,15 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

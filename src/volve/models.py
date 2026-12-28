@@ -6,8 +6,9 @@ import hashlib
 import os
 import time
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import joblib
 import numpy as np
@@ -75,7 +76,7 @@ class MultiWellGRU(nn.Module):
         return self.head(h)
 
 
-def _validate_wc_residual_bound(wc_residual_bound: Optional[float]) -> Optional[float]:
+def _validate_wc_residual_bound(wc_residual_bound: float | None) -> float | None:
     if wc_residual_bound is None:
         return None
     val = float(wc_residual_bound)
@@ -96,7 +97,7 @@ class QuantileMultiWellGRU(nn.Module):
         n_q: int = 3,
         gru_dropout: float = 0.2,
         head_dropout: float = 0.15,
-        wc_residual_bound: Optional[float] = None,
+        wc_residual_bound: float | None = None,
     ) -> None:
         super().__init__()
         self.n_q = n_q
@@ -165,12 +166,12 @@ class QuantileMultiWellTCN(nn.Module):
         n_seq_feats: int,
         n_static_feats: int,
         hidden: int = 48,
-        dilations: Tuple[int, ...] = (1, 2, 4),
+        dilations: tuple[int, ...] = (1, 2, 4),
         kernel_size: int = 3,
         n_q: int = 3,
         dropout: float = 0.2,
         head_dropout: float = 0.15,
-        wc_residual_bound: Optional[float] = None,
+        wc_residual_bound: float | None = None,
     ) -> None:
         super().__init__()
         self.n_q = n_q
@@ -234,7 +235,7 @@ class SingleTargetQuantileGRU(nn.Module):
         gru_dropout: float = 0.2,
         head_dropout: float = 0.15,
         monotonic_quantiles: bool = False,
-        wc_residual_bound: Optional[float] = None,
+        wc_residual_bound: float | None = None,
     ) -> None:
         super().__init__()
         if monotonic_quantiles and n_q != 3:
@@ -286,13 +287,13 @@ class SingleTargetQuantileTCN(nn.Module):
         n_seq_feats: int,
         n_static_feats: int,
         hidden: int = 48,
-        dilations: Tuple[int, ...] = (1, 2, 4),
+        dilations: tuple[int, ...] = (1, 2, 4),
         kernel_size: int = 3,
         n_q: int = 3,
         dropout: float = 0.2,
         head_dropout: float = 0.15,
         monotonic_quantiles: bool = False,
-        wc_residual_bound: Optional[float] = None,
+        wc_residual_bound: float | None = None,
     ) -> None:
         super().__init__()
         if monotonic_quantiles and n_q != 3:
@@ -362,13 +363,13 @@ def train_torch_model(
     device: torch.device,
     is_quantile: bool = True,
     seed: int = 42,
-    max_epochs: Optional[int] = None,
-    early_stop_patience: Optional[int] = None,
-    lr_patience: Optional[int] = None,
+    max_epochs: int | None = None,
+    early_stop_patience: int | None = None,
+    lr_patience: int | None = None,
     wc_physics_reg_weight: float = 0.0,
     wc_physics_drop_tol: float = 0.05,
     target_kind: str = "joint",
-) -> Tuple[nn.Module, Dict[str, Any]]:
+) -> tuple[nn.Module, dict[str, Any]]:
     """Train a PyTorch sequence model with GPU-resident batching (or pinned DataLoader), optional AMP, and early stopping."""
     is_conv = any(isinstance(mod, nn.Conv1d) for mod in model.modules())
     seed_everything(seed, deterministic=not is_conv)
@@ -427,7 +428,7 @@ def train_torch_model(
         wc_w = cfg.point_wc_loss_weight
 
     best_val = float("inf")
-    best_state: Optional[Dict[str, torch.Tensor]] = None
+    best_state: dict[str, torch.Tensor] | None = None
     best_ep = 0
     bad_epochs = 0
 
@@ -481,10 +482,16 @@ def train_torch_model(
                 if wc_physics_reg_weight > 0.0:
                     if single_target and target_kind == "wc":
                         wc_mid = pred[:, 1].float() if is_quantile else pred.float().squeeze(-1)
-                        loss = loss + float(wc_physics_reg_weight) * F.relu(-wc_mid - float(wc_physics_drop_tol)).pow(2).mean()
+                        loss = (
+                            loss
+                            + float(wc_physics_reg_weight) * F.relu(-wc_mid - float(wc_physics_drop_tol)).pow(2).mean()
+                        )
                     elif (not single_target) and target_kind == "joint":
                         wc_mid = pred[:, 1, 1].float() if is_quantile else pred[:, 1].float()
-                        loss = loss + float(wc_physics_reg_weight) * F.relu(-wc_mid - float(wc_physics_drop_tol)).pow(2).mean()
+                        loss = (
+                            loss
+                            + float(wc_physics_reg_weight) * F.relu(-wc_mid - float(wc_physics_drop_tol)).pow(2).mean()
+                        )
 
                 if use_amp:
                     scaler.scale(loss).backward()
@@ -507,15 +514,20 @@ def train_torch_model(
                     vloss = loss_oil_fn(vp.float().squeeze(-1), va_y_t.float()).mean().item()
                 elif is_quantile:
                     vloss = (
-                        pinball_loss(vp[:, 0, :], va_y_t[:, 0], q_t)
-                        + wc_w * pinball_loss(vp[:, 1, :], va_y_t[:, 1], q_t)
-                    ).mean().item()
+                        (
+                            pinball_loss(vp[:, 0, :], va_y_t[:, 0], q_t)
+                            + wc_w * pinball_loss(vp[:, 1, :], va_y_t[:, 1], q_t)
+                        )
+                        .mean()
+                        .item()
+                    )
                 else:
                     vpf = vp.float()
                     vloss = (
-                        loss_oil_fn(vpf[:, 0], va_y_t[:, 0])
-                        + wc_w * loss_wc_fn(vpf[:, 1], va_y_t[:, 1])
-                    ).mean().item()
+                        (loss_oil_fn(vpf[:, 0], va_y_t[:, 0]) + wc_w * loss_wc_fn(vpf[:, 1], va_y_t[:, 1]))
+                        .mean()
+                        .item()
+                    )
 
             sched.step(vloss)
             if vloss < best_val:
@@ -552,7 +564,7 @@ def predict_torch_model(
     static_all: np.ndarray,
     device: torch.device,
     batch_size: int = 512,
-) -> Tuple[np.ndarray, float]:
+) -> tuple[np.ndarray, float]:
     """Run batched inference and return (predictions_np, latency_ms)."""
     model = model.to(device)
     model.eval()
@@ -595,7 +607,7 @@ def predict_torch_model(
 def save_torch_checkpoint(
     model: nn.Module,
     path: Path | str,
-    metadata: Optional[Dict[str, Any]] = None,
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     """Save PyTorch checkpoint with class name, constructor kwargs, and metadata."""
     payload = {
@@ -610,7 +622,7 @@ def save_torch_checkpoint(
 def load_torch_checkpoint(
     path: Path | str,
     device: torch.device,
-) -> Tuple[nn.Module, Dict[str, Any]]:
+) -> tuple[nn.Module, dict[str, Any]]:
     """Reload PyTorch model checkpoint saved by save_torch_checkpoint."""
     payload = torch.load(Path(path), map_location="cpu", weights_only=False)
     cls = MODEL_REGISTRY[payload["arch"]]
@@ -639,21 +651,21 @@ class PooledQuantileHistGBR:
         self.max_iter = max_iter
         self.min_samples_leaf = min_samples_leaf
         self.random_state = random_state
-        self.models_oil: List[HistGradientBoostingRegressor] = []
-        self.models_wc: List[HistGradientBoostingRegressor] = []
-        self.feature_cols: List[str] = []
-        self.oil_feature_cols: List[str] = []
-        self.wc_feature_cols: List[str] = []
+        self.models_oil: list[HistGradientBoostingRegressor] = []
+        self.models_wc: list[HistGradientBoostingRegressor] = []
+        self.feature_cols: list[str] = []
+        self.oil_feature_cols: list[str] = []
+        self.wc_feature_cols: list[str] = []
         self.train_sec: float = 0.0
 
     def fit(
         self,
         X_tab: pd.DataFrame,
         Y: np.ndarray,
-        sample_weight: Optional[np.ndarray] = None,
-        oil_feature_cols: Optional[Sequence[str]] = None,
-        wc_feature_cols: Optional[Sequence[str]] = None,
-    ) -> "PooledQuantileHistGBR":
+        sample_weight: np.ndarray | None = None,
+        oil_feature_cols: Sequence[str] | None = None,
+        wc_feature_cols: Sequence[str] | None = None,
+    ) -> PooledQuantileHistGBR:
         self.feature_cols = list(X_tab.columns)
         self.oil_feature_cols = list(oil_feature_cols) if oil_feature_cols is not None else list(X_tab.columns)
         self.wc_feature_cols = list(wc_feature_cols) if wc_feature_cols is not None else list(X_tab.columns)
@@ -703,7 +715,7 @@ class PooledQuantileHistGBR:
         preds = np.stack([oil_q, wc_q], axis=1).astype(np.float32)
         return np.sort(preds, axis=-1)
 
-    def predict_timed(self, X_tab: pd.DataFrame) -> Tuple[np.ndarray, float]:
+    def predict_timed(self, X_tab: pd.DataFrame) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         preds = self.predict(X_tab)
         return preds, (time.perf_counter() - t0) * 1000.0
@@ -712,7 +724,7 @@ class PooledQuantileHistGBR:
         joblib.dump(self, Path(path))
 
     @staticmethod
-    def load(path: Path | str) -> "PooledQuantileHistGBR":
+    def load(path: Path | str) -> PooledQuantileHistGBR:
         return joblib.load(Path(path))
 
 
@@ -720,9 +732,9 @@ class PeakAnchoredArpsBaseline:
     """Strictly causal per-well peak-anchored exponential Arps decline baseline."""
 
     def __init__(self) -> None:
-        self.params: Dict[str, Tuple[pd.Timestamp, float, float]] = {}
+        self.params: dict[str, tuple[pd.Timestamp, float, float]] = {}
 
-    def fit(self, prod_df: pd.DataFrame, cutoff_date: str) -> "PeakAnchoredArpsBaseline":
+    def fit(self, prod_df: pd.DataFrame, cutoff_date: str) -> PeakAnchoredArpsBaseline:
         cutoff_ts = pd.Timestamp(cutoff_date)
         self.params = {}
         act = prod_df[(prod_df["DATEPRD"] < cutoff_ts) & (prod_df["oil_24h"].notna()) & (prod_df["oil_24h"] > 0)].copy()
@@ -767,7 +779,7 @@ class RollingCausalDCABaseline:
         window_active_days: int = 365,
         min_fit_days: int = 10,
         mode: str = "hyperbolic",
-        b_grid: Tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0),
+        b_grid: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0),
         d_max: float = 0.015,
         anchor_mode: str = "win_end",
     ) -> None:
@@ -781,13 +793,13 @@ class RollingCausalDCABaseline:
         self.b_grid = tuple(float(b) for b in b_grid)
         self.d_max = float(d_max)
         self.anchor_mode = anchor_mode
-        self.well_history: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
-        self._prod_fingerprint: Optional[str] = None
+        self.well_history: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._prod_fingerprint: str | None = None
 
     def _prod_df_fingerprint(
         self,
         prod_df: pd.DataFrame,
-        max_date: Optional[pd.Timestamp] = None,
+        max_date: pd.Timestamp | None = None,
     ) -> str:
         """SHA-256 fingerprint over active production rows (optionally bounded by ``max_date``)."""
         h = hashlib.sha256()
@@ -803,13 +815,13 @@ class RollingCausalDCABaseline:
                 act = act.sort_values(["NPD_WELL_BORE_NAME", "DATEPRD"])
                 ad_days = (act["DATEPRD"] - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int64)
                 ao = np.round(act["oil_24h"].to_numpy(dtype=np.float64), 6)
-                h.update(f"p={len(act)}".encode("utf-8"))
+                h.update(f"p={len(act)}".encode())
                 h.update("|".join(act["NPD_WELL_BORE_NAME"].astype(str).tolist()).encode("utf-8"))
                 h.update(ad_days.tobytes())
                 h.update(ao.tobytes())
         return h.hexdigest()
 
-    def fit(self, prod_df: pd.DataFrame) -> "RollingCausalDCABaseline":
+    def fit(self, prod_df: pd.DataFrame) -> RollingCausalDCABaseline:
         """Store sorted active-day histories per well (zero fitting across future dates)."""
         mask = prod_df["oil_24h"].notna() & (prod_df["oil_24h"] > 0)
         if "is_active" in prod_df.columns:
@@ -826,7 +838,7 @@ class RollingCausalDCABaseline:
         self._prod_fingerprint = self._prod_df_fingerprint(prod_df)
         return self
 
-    def _fit_window(self, t_days: np.ndarray, log_y: np.ndarray) -> Tuple[float, float]:
+    def _fit_window(self, t_days: np.ndarray, log_y: np.ndarray) -> tuple[float, float]:
         """Return (best_b, best_Di) minimizing log-space MSE on the causal active window."""
         slope, _ = np.polyfit(t_days, log_y, 1)
         d_exp = float(np.clip(-slope, 0.0, self.d_max))
@@ -924,7 +936,9 @@ class RollingCausalDCABaseline:
         )
         h.update(params_str.encode("utf-8"))
         if len(meta_df) > 0:
-            td_days = (pd.to_datetime(meta_df["target_date"]) - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int64)
+            td_days = (pd.to_datetime(meta_df["target_date"]) - pd.Timestamp("1970-01-01")).dt.days.to_numpy(
+                dtype=np.int64
+            )
             we_col = "win_end_date" if "win_end_date" in meta_df.columns else "lag_date"
             we_ts = pd.to_datetime(meta_df[we_col])
             we_days = (we_ts - pd.Timestamp("1970-01-01")).dt.days.to_numpy(dtype=np.int64)
@@ -951,7 +965,7 @@ class RollingCausalDCABaseline:
         self,
         prod_df: pd.DataFrame,
         meta_df: pd.DataFrame,
-        cache_path: Optional[Path | str] = None,
+        cache_path: Path | str | None = None,
     ) -> np.ndarray:
         """Predict with atomic joblib caching keyed by SHA-256 fingerprint of params & inputs."""
         prod_fp = self._prod_df_fingerprint(prod_df)
@@ -1007,7 +1021,7 @@ class RollingCausalDCABaseline:
 def blend_quantile_predictions(
     preds_list: Sequence[np.ndarray],
     weights: Sequence[float],
-    wc_weights: Optional[Sequence[float]] = None,
+    wc_weights: Sequence[float] | None = None,
 ) -> np.ndarray:
     """Convex combination of (N, 2, Q) quantile predictions with non-crossing sort.
 
@@ -1018,7 +1032,7 @@ def blend_quantile_predictions(
     w_oil = w_oil / w_oil.sum()
     if wc_weights is None:
         blended = np.zeros_like(preds_list[0], dtype=np.float64)
-        for arr, wi in zip(preds_list, w_oil):
+        for arr, wi in zip(preds_list, w_oil, strict=True):
             if wi > 0:
                 blended += wi * np.asarray(arr, dtype=np.float64)
     else:
@@ -1027,7 +1041,7 @@ def blend_quantile_predictions(
         if len(w_wc) != len(preds_list):
             raise ValueError(f"wc_weights length ({len(w_wc)}) must match preds_list ({len(preds_list)}).")
         blended = np.zeros_like(preds_list[0], dtype=np.float64)
-        for arr, wo, ww in zip(preds_list, w_oil, w_wc):
+        for arr, wo, ww in zip(preds_list, w_oil, w_wc, strict=True):
             a = np.asarray(arr, dtype=np.float64)
             if wo > 0:
                 blended[:, 0, :] += wo * a[:, 0, :]

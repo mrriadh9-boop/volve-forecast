@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 import numpy as np
 import pandas as pd
 
@@ -84,10 +82,10 @@ def apply_causal_cqr_aci(
     max_hist: int = 90,
     use_aci: bool = True,
     aci_gamma: float = 0.01,
-    warmup_df: Optional[pd.DataFrame] = None,
+    warmup_df: pd.DataFrame | None = None,
     asymmetric: bool = False,
-    max_oil_cap: Optional[float] = None,
-    oil_score_mask_col: Optional[str] = None,
+    max_oil_cap: float | None = None,
+    oil_score_mask_col: str | None = None,
 ) -> pd.DataFrame:
     """Apply strictly causal CQR + ACI band calibration with full non-crossing guarantees.
 
@@ -105,7 +103,7 @@ def apply_causal_cqr_aci(
     predictions with `warmup_df['target_date'].max() < pred_df['target_date'].min()`.
     Only outcomes with `target_date <= current_target_date - horizon_days` are ever accessed.
     """
-    oil_cap_val: Optional[float] = None
+    oil_cap_val: float | None = None
     oil_log_cap = 15.0
     if max_oil_cap is not None:
         oil_cap_val = float(max_oil_cap)
@@ -128,7 +126,7 @@ def apply_causal_cqr_aci(
         df["_oil_valid"] = np.ones(len(df), dtype=bool)
 
     # Prepare optional strictly pre-test out-of-sample warmup buffer
-    warm: Optional[pd.DataFrame] = None
+    warm: pd.DataFrame | None = None
     if warmup_df is not None and len(warmup_df) > 0:
         warm = _enforce_raw_monotonicity(warmup_df)
         warm["target_date"] = pd.to_datetime(warm["target_date"])
@@ -228,7 +226,7 @@ def apply_causal_cqr_aci(
                     if use_oil_mask:
                         so_avail = all_so[:k_all][all_oval[:k_all]]
                         if len(so_avail) >= min_hist:
-                            so_hist: Optional[np.ndarray] = so_avail[-max_hist:]
+                            so_hist: np.ndarray | None = so_avail[-max_hist:]
                         else:
                             g_o_avail = g_score_o[:kg][g_oval_s[:kg]]
                             so_hist = g_o_avail[-(max_hist * 3) :] if len(g_o_avail) >= min_hist else None
@@ -357,8 +355,12 @@ def apply_causal_cqr_aci(
                         if (not use_oil_mask) or w_oval[resolved_ptr]:
                             miss_o_lo = 1.0 if o_act_w[resolved_ptr] < cal_o_lo[prev_row] else 0.0
                             miss_o_hi = 1.0 if o_act_w[resolved_ptr] > cal_o_hi[prev_row] else 0.0
-                            alpha_o_lo_t = float(np.clip(alpha_o_lo_t + aci_gamma * (alpha_half - miss_o_lo), 0.01, 0.25))
-                            alpha_o_hi_t = float(np.clip(alpha_o_hi_t + aci_gamma * (alpha_half - miss_o_hi), 0.01, 0.25))
+                            alpha_o_lo_t = float(
+                                np.clip(alpha_o_lo_t + aci_gamma * (alpha_half - miss_o_lo), 0.01, 0.25)
+                            )
+                            alpha_o_hi_t = float(
+                                np.clip(alpha_o_hi_t + aci_gamma * (alpha_half - miss_o_hi), 0.01, 0.25)
+                            )
                         miss_w_lo = 1.0 if wc_act_w[resolved_ptr] < cal_w_lo[prev_row] else 0.0
                         miss_w_hi = 1.0 if wc_act_w[resolved_ptr] > cal_w_hi[prev_row] else 0.0
                         alpha_w_lo_t = float(np.clip(alpha_w_lo_t + aci_gamma * (alpha_half - miss_w_lo), 0.01, 0.25))
@@ -374,8 +376,8 @@ def apply_causal_cqr_aci(
                         slo_avail = all_slo_o[:k_all][all_oval[:k_all]]
                         shi_avail = all_shi_o[:k_all][all_oval[:k_all]]
                         if len(slo_avail) >= min_hist:
-                            slo_o_h: Optional[np.ndarray] = slo_avail[-max_hist:]
-                            shi_o_h: Optional[np.ndarray] = shi_avail[-max_hist:]
+                            slo_o_h: np.ndarray | None = slo_avail[-max_hist:]
+                            shi_o_h: np.ndarray | None = shi_avail[-max_hist:]
                         else:
                             g_slo_avail = g_slo_o[:kg][g_oval_s[:kg]]
                             g_shi_avail = g_shi_o[:kg][g_oval_s[:kg]]
@@ -456,12 +458,7 @@ def compute_cumulative_oil(
     sm3_to_bbl: float = SM3_TO_BBL,
 ) -> pd.DataFrame:
     """Compute active-day 24h-equivalent cumulative oil accounting (kSm3 & kbbl)."""
-    order = (
-        pred_df.groupby("well")["oil_actual"]
-        .mean()
-        .sort_values(ascending=False)
-        .index.tolist()
-    )
+    order = pred_df.groupby("well")["oil_actual"].mean().sort_values(ascending=False).index.tolist()
     rows = []
     for w in order:
         g = pred_df[pred_df["well"] == w]
@@ -469,8 +466,12 @@ def compute_cumulative_oil(
         act_k = float(g["oil_actual"].sum() / 1e3)
         nai_k = float(g["anchor_oil"].sum() / 1e3)
         p50_k = float(g["oil_P50_mid"].sum() / 1e3)
-        p90_k = float(g["oil_P90_cal"].sum() / 1e3) if "oil_P90_cal" in g.columns else float(g["oil_P90_low"].sum() / 1e3)
-        p10_k = float(g["oil_P10_cal"].sum() / 1e3) if "oil_P10_cal" in g.columns else float(g["oil_P10_high"].sum() / 1e3)
+        p90_k = (
+            float(g["oil_P90_cal"].sum() / 1e3) if "oil_P90_cal" in g.columns else float(g["oil_P90_low"].sum() / 1e3)
+        )
+        p10_k = (
+            float(g["oil_P10_cal"].sum() / 1e3) if "oil_P10_cal" in g.columns else float(g["oil_P10_high"].sum() / 1e3)
+        )
 
         rows.append(
             {

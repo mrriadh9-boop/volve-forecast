@@ -432,10 +432,20 @@ def test_multi_origin_backtest_causality_and_schema(synthetic_volve_data, tmp_pa
 
     df1 = _run_on(raw, "orig1")
     expected_cols = {
-        "origin_start", "eval_end", "n_wells", "n_rows",
-        "oil_naive_pct", "oil_ens_pct", "oil_margin_pct", "oil_mase",
-        "wc_naive_pts", "wc_ens_pts", "wc_margin_pts",
-        "oil_cov_cal_pct", "wc_cov_cal_pct", "in_cv_window",
+        "origin_start",
+        "eval_end",
+        "n_wells",
+        "n_rows",
+        "oil_naive_pct",
+        "oil_ens_pct",
+        "oil_margin_pct",
+        "oil_mase",
+        "wc_naive_pts",
+        "wc_ens_pts",
+        "wc_margin_pts",
+        "oil_cov_cal_pct",
+        "wc_cov_cal_pct",
+        "in_cv_window",
     }
     assert expected_cols.issubset(df1.columns)
     assert len(df1) == 2

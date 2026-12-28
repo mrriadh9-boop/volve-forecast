@@ -6,7 +6,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Tuple
 
 import numpy as np
 import pandas as pd
@@ -21,7 +20,6 @@ from volve.adapter import (
 from volve.cli import main as cli_main
 from volve.cli import parse_args
 
-
 # ---------------------------------------------------------------------------
 # Synthetic Field Generators
 # ---------------------------------------------------------------------------
@@ -33,7 +31,7 @@ def _make_daily_field_frames(
     with_injectors: bool = True,
     with_sensors: bool = True,
     seed: int = 7,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     rng = np.random.default_rng(seed)
     dates = pd.date_range(start_date, periods=n_days, freq="D")
     t = np.arange(n_days, dtype=np.float64)
@@ -86,7 +84,7 @@ def _make_multiday_field_frames(
     start_date: str = "2020-01-01",
     with_injectors: bool = True,
     seed: int = 11,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     rng = np.random.default_rng(seed)
     dates = pd.date_range(start_date, periods=n_steps, freq=f"{step_days}D")
     t = np.arange(n_steps, dtype=np.float64) * float(step_days)
@@ -165,7 +163,12 @@ def test_load_field_csv_validation_errors(tmp_path: Path) -> None:
     # Unparseable dates
     p_date = tmp_path / "bad_date.csv"
     pd.DataFrame(
-        {"date": ["not-a-date", "2020-01-02"], "well": ["W1", "W1"], "oil_rate": [100.0, 99.0], "water_rate": [10.0, 11.0]}
+        {
+            "date": ["not-a-date", "2020-01-02"],
+            "well": ["W1", "W1"],
+            "oil_rate": [100.0, 99.0],
+            "water_rate": [10.0, 11.0],
+        }
     ).to_csv(p_date, index=False)
     with pytest.raises(ValueError, match="Unparseable date"):
         load_field_csv(p_date)
@@ -173,7 +176,12 @@ def test_load_field_csv_validation_errors(tmp_path: Path) -> None:
     # Negative oil
     p_neg = tmp_path / "neg_oil.csv"
     pd.DataFrame(
-        {"date": ["2020-01-01", "2020-01-02"], "well": ["W1", "W1"], "oil_rate": [-5.0, 99.0], "water_rate": [10.0, 11.0]}
+        {
+            "date": ["2020-01-01", "2020-01-02"],
+            "well": ["W1", "W1"],
+            "oil_rate": [-5.0, 99.0],
+            "water_rate": [10.0, 11.0],
+        }
     ).to_csv(p_neg, index=False)
     with pytest.raises(ValueError, match="Negative"):
         load_field_csv(p_neg)
@@ -189,7 +197,12 @@ def test_load_field_csv_validation_errors(tmp_path: Path) -> None:
     # Duplicate (well, date) in producers
     p_dup = tmp_path / "dup.csv"
     pd.DataFrame(
-        {"date": ["2020-01-01", "2020-01-01"], "well": ["W1", "W1"], "oil_rate": [100.0, 99.0], "water_rate": [10.0, 11.0]}
+        {
+            "date": ["2020-01-01", "2020-01-01"],
+            "well": ["W1", "W1"],
+            "oil_rate": [100.0, 99.0],
+            "water_rate": [10.0, 11.0],
+        }
     ).to_csv(p_dup, index=False)
     with pytest.raises(ValueError, match="Duplicate"):
         load_field_csv(p_dup)
@@ -197,7 +210,14 @@ def test_load_field_csv_validation_errors(tmp_path: Path) -> None:
     # Empty producer table after role split
     p_empty = tmp_path / "empty_prod.csv"
     pd.DataFrame(
-        {"date": ["2020-01-01"], "well": ["I1"], "role": ["injection"], "oil_rate": [0.0], "water_rate": [0.0], "water_inj_rate": [500.0]}
+        {
+            "date": ["2020-01-01"],
+            "well": ["I1"],
+            "role": ["injection"],
+            "oil_rate": [0.0],
+            "water_rate": [0.0],
+            "water_inj_rate": [500.0],
+        }
     ).to_csv(p_empty, index=False)
     with pytest.raises(ValueError, match="empty"):
         load_field_csv(p_empty)
@@ -438,10 +458,16 @@ def test_daily_future_perturbation_invariance(tmp_path: Path) -> None:
     sub_p = res_pert.predictions_df.loc[res_pert.predictions_df["target_date"] == first_dt].sort_values("well")
     assert len(sub_c) == len(sub_p) and len(sub_c) > 0
     pred_cols = [
-        "oil_P90_low", "oil_P50_mid", "oil_P10_high",
-        "oil_P90_cal", "oil_P10_cal",
-        "wc_P90_low", "wc_P50_mid", "wc_P10_high",
-        "wc_P90_cal", "wc_P10_cal",
+        "oil_P90_low",
+        "oil_P50_mid",
+        "oil_P10_high",
+        "oil_P90_cal",
+        "oil_P10_cal",
+        "wc_P90_low",
+        "wc_P50_mid",
+        "wc_P10_high",
+        "wc_P90_cal",
+        "wc_P10_cal",
     ]
     for col in pred_cols:
         np.testing.assert_allclose(sub_c[col].to_numpy(), sub_p[col].to_numpy(), rtol=1e-10, atol=1e-10)
@@ -487,10 +513,16 @@ def test_multiday_future_perturbation_invariance(tmp_path: Path) -> None:
     sub_p = res_pert.predictions_df.loc[res_pert.predictions_df["target_date"] == first_dt].sort_values("well")
     assert len(sub_c) == len(sub_p) and len(sub_c) > 0
     pred_cols = [
-        "oil_P90_low", "oil_P50_mid", "oil_P10_high",
-        "oil_P90_cal", "oil_P10_cal",
-        "wc_P90_low", "wc_P50_mid", "wc_P10_high",
-        "wc_P90_cal", "wc_P10_cal",
+        "oil_P90_low",
+        "oil_P50_mid",
+        "oil_P10_high",
+        "oil_P90_cal",
+        "oil_P10_cal",
+        "wc_P90_low",
+        "wc_P50_mid",
+        "wc_P10_high",
+        "wc_P90_cal",
+        "wc_P10_cal",
     ]
     for col in pred_cols:
         np.testing.assert_allclose(sub_c[col].to_numpy(), sub_p[col].to_numpy(), rtol=1e-10, atol=1e-10)
@@ -515,14 +547,21 @@ def test_cli_forecast_subcommand_end_to_end_and_help(tmp_path: Path) -> None:
     cli_main(
         [
             "forecast",
-            "--csv", str(p_csv),
-            "--injectors-csv", str(i_csv),
-            "--horizon", "15",
-            "--seq-len", "15",
-            "--model-family", "gbr",
-            "--device", "cpu",
+            "--csv",
+            str(p_csv),
+            "--injectors-csv",
+            str(i_csv),
+            "--horizon",
+            "15",
+            "--seq-len",
+            "15",
+            "--model-family",
+            "gbr",
+            "--device",
+            "cpu",
             "--smoke",
-            "--output-dir", str(out_dir),
+            "--output-dir",
+            str(out_dir),
         ]
     )
     assert (out_dir / "calibrated_predictions.csv").exists()
@@ -615,7 +654,13 @@ def test_b05_roleless_unified_csv_shutin_injector_partitioning(tmp_path: Path) -
     # Injector has 6 active injection days and 4 shut-in (0.0) days; no role column provided.
     wi_rates = [500.0] * 6 + [0.0] * 4
     inj = pd.DataFrame(
-        {"date": dates.strftime("%Y-%m-%d"), "well": "INJ-SI", "oil_rate": 0.0, "water_rate": 0.0, "water_inj_rate": wi_rates}
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "well": "INJ-SI",
+            "oil_rate": 0.0,
+            "water_rate": 0.0,
+            "water_inj_rate": wi_rates,
+        }
     )
     p = tmp_path / "unified_shutin_inj.csv"
     pd.concat([p1, p2, inj], ignore_index=True).to_csv(p, index=False)
@@ -700,4 +745,3 @@ def test_b14_seq_len_lte_lag_tolerance_retains_early_rows() -> None:
     )
     assert not ds_cal.meta.empty
     assert ds_cal.meta["target_date"].min() == expected_first
-

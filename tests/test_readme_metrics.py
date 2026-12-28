@@ -110,14 +110,10 @@ def test_readme_volve_headline_metrics_match_csvs() -> None:
 
     hboot = pd.read_csv(REPO_ROOT / "outputs/tables/horizon_bootstrap_cis.csv")
     hb90_oil = hboot[
-        (hboot["Horizon (days)"] == 90)
-        & (hboot["Scope"] == "All 5 wells")
-        & (hboot["Metric"].str.startswith("Oil"))
+        (hboot["Horizon (days)"] == 90) & (hboot["Scope"] == "All 5 wells") & (hboot["Metric"].str.startswith("Oil"))
     ].iloc[0]
     hb90_wc = hboot[
-        (hboot["Horizon (days)"] == 90)
-        & (hboot["Scope"] == "All 5 wells")
-        & (hboot["Metric"].str.startswith("WC"))
+        (hboot["Horizon (days)"] == 90) & (hboot["Scope"] == "All 5 wells") & (hboot["Metric"].str.startswith("WC"))
     ].iloc[0]
     for doc_name, doc_txt in (("README.md", readme), ("docs/RESULTS.md", results_doc)):
         for tok in (

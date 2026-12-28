@@ -7,7 +7,8 @@ utilities with zero top-level ``opm``/``resdata``/``res2df`` imports.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -59,7 +60,7 @@ def _simulate_toy_egg_summary(
     inj_mat = schedule_df[list(injectors)].to_numpy(dtype=np.float64)
     alpha = float(np.exp(-dt_step / max(tau_days, 10.0)))
 
-    data: Dict[str, Any] = {"days": days, "date": dates}
+    data: dict[str, Any] = {"days": days, "date": dates}
     fopr = np.zeros(n_steps, dtype=np.float64)
     fwpr = np.zeros(n_steps, dtype=np.float64)
     fwir = np.sum(inj_mat, axis=1)
@@ -121,7 +122,7 @@ def generate_synthetic_egg_dataset(
     step_days: int = EGG_STEP_DAYS,
     t_cut_days: int = EGG_TCUT_DAYS,
     seed: int = 2026,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Generate a complete synthetic Egg Model twin dataset for CI/smoke verification."""
     rng = np.random.default_rng(int(seed))
     schedule_oracle = generate_egg_injection_schedule(
@@ -155,8 +156,8 @@ def generate_synthetic_egg_dataset(
 
     prior_ids = tuple(range(1, int(n_prior) + 1))
     validate_twin_isolation(EGG_TRUTH_REALIZATION, prior_ids)
-    prior_frozen: Dict[int, pd.DataFrame] = {}
-    prior_oracle_inj: Dict[int, pd.DataFrame] = {}
+    prior_frozen: dict[int, pd.DataFrame] = {}
+    prior_oracle_inj: dict[int, pd.DataFrame] = {}
     for rid in prior_ids:
         p_scale = float(np.clip(rng.normal(1.0, 0.22), 0.6, 1.5))
         p_conn = _rand_conn()
@@ -195,7 +196,7 @@ def _panel_to_monthly_crmp_inputs(
     inj_df: pd.DataFrame,
     cutoff_days: float,
     period_days: float = 30.0,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp, Dict[int, pd.Timestamp], float]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp, dict[int, pd.Timestamp], float]:
     """Map Egg step panels onto complete 30-day blocks for ``MonthlyCRMPKovalModel``."""
     obs_pre = obs_df.loc[(obs_df["days"] > 0.0) & (obs_df["days"] <= cutoff_days)].copy()
     inj_pre = inj_df.loc[(inj_df["days"] > 0.0) & (inj_df["days"] <= cutoff_days)].copy()
@@ -215,21 +216,16 @@ def _panel_to_monthly_crmp_inputs(
     bin_to_ts = {b: base_ts + pd.DateOffset(months=int(b)) for b in all_bins}
     cutoff_ts = bin_to_ts[max(all_bins)] + pd.DateOffset(months=1)
 
-    obs_m = (
-        obs_pre.groupby(["well", "bin_id"], as_index=False)
-        .agg(
-            liq_rate_obs=("liq_rate_sm3d", "mean"),
-            oil_rate_obs=("oil_rate_sm3d", "mean"),
-            water_rate_obs=("wat_rate_sm3d", "mean"),
-            wc_obs=("wc_frac", "mean"),
-            days_in_period=("dt_days", "sum"),
-        )
+    obs_m = obs_pre.groupby(["well", "bin_id"], as_index=False).agg(
+        liq_rate_obs=("liq_rate_sm3d", "mean"),
+        oil_rate_obs=("oil_rate_sm3d", "mean"),
+        water_rate_obs=("wat_rate_sm3d", "mean"),
+        wc_obs=("wc_frac", "mean"),
+        days_in_period=("dt_days", "sum"),
     )
     obs_m["month_start"] = _as_dt64_ns(obs_m["bin_id"].map(bin_to_ts))
 
-    inj_piv = inj_pre.pivot_table(
-        index="bin_id", columns="well", values="winj_rate_sm3d", aggfunc="mean"
-    ).fillna(0.0)
+    inj_piv = inj_pre.pivot_table(index="bin_id", columns="well", values="winj_rate_sm3d", aggfunc="mean").fillna(0.0)
     inj_piv.columns = [f"tot_inj_rate::{c}" for c in inj_piv.columns]
     inj_m = inj_piv.reset_index()
     inj_m["month_start"] = _as_dt64_ns(inj_m["bin_id"].map(bin_to_ts))
@@ -253,18 +249,17 @@ def _fit_predict_crmp_koval_open_loop(
     if trail.empty:
         trail = inj_pre
     frozen_inj_vals = {
-        w: float(trail.loc[trail["well"] == w, "winj_rate_sm3d"].mean())
-        for w in sorted(inj_df["well"].unique())
+        w: float(trail.loc[trail["well"] == w, "winj_rate_sm3d"].mean()) for w in sorted(inj_df["well"].unique())
     }
 
     last_bin = max(bin_to_ts)
     max_fut_bin = int(np.floor((float(np.max(blind_days)) - step_d + 1e-9) / 30.0))
     fut_bins = list(range(last_bin + 1, max(max_fut_bin + 1, last_bin + 2)))
-    fut_inj_rows: List[Dict[str, Any]] = []
-    fut_obs_rows: List[Dict[str, Any]] = []
+    fut_inj_rows: list[dict[str, Any]] = []
+    fut_obs_rows: list[dict[str, Any]] = []
     for b in fut_bins:
         ts_b = bin_to_ts[last_bin] + pd.DateOffset(months=int(b - last_bin))
-        row: Dict[str, Any] = {"bin_id": b, "month_start": ts_b}
+        row: dict[str, Any] = {"bin_id": b, "month_start": ts_b}
         for w, val in frozen_inj_vals.items():
             row[f"tot_inj_rate::{w}"] = val
         fut_inj_rows.append(row)
@@ -300,10 +295,12 @@ def _fit_predict_crmp_koval_open_loop(
         .to_dict()
     )
     base_ts = pd.Timestamp(EGG_START_DATE)
-    out_rows: List[Dict[str, Any]] = []
+    out_rows: list[dict[str, Any]] = []
     for w in wells:
         fw = fc.loc[fc["well"] == w].sort_values("month_start").copy()
-        w_pre = obs_df.loc[(obs_df["well"] == w) & (obs_df["days"] > 0.0) & (obs_df["days"] <= t_cut_days)].sort_values("days")
+        w_pre = obs_df.loc[(obs_df["well"] == w) & (obs_df["days"] > 0.0) & (obs_df["days"] <= t_cut_days)].sort_values(
+            "days"
+        )
         w_trail = w_pre.loc[w_pre["days"] > t_cut_days - 30.0]
         if w_trail.empty:
             w_trail = w_pre.tail(1)
@@ -325,7 +322,7 @@ def _fit_predict_crmp_koval_open_loop(
         wc_vals = np.concatenate([[anc_wc], fw["wc_sim"].fillna(0.0).to_numpy(dtype=np.float64)])
         o_interp = np.maximum(np.interp(blind_days, fw_days, o_vals), 0.0)
         wc_interp = np.clip(np.interp(blind_days, fw_days, wc_vals), 0.0, 1.0)
-        for d, o_v, wc_v in zip(blind_days, o_interp, wc_interp):
+        for d, o_v, wc_v in zip(blind_days, o_interp, wc_interp, strict=True):
             d_ts = date_map.get(d, base_ts + pd.Timedelta(days=float(d)))
             out_rows.append(
                 {"well": w, "days": float(d), "date": pd.Timestamp(d_ts), "oil_P50": float(o_v), "wc_P50": float(wc_v)}
@@ -350,7 +347,7 @@ def _fit_predict_crmp_koval_rolling_origin(
     inj_wells = list(model.injector_wells)
     obs_pos = obs_df.loc[obs_df["days"] > 0.0].copy()
     inj_pos = inj_df.loc[inj_df["days"] > 0.0].copy()
-    pred_rows: List[Dict[str, Any]] = []
+    pred_rows: list[dict[str, Any]] = []
 
     for d_orig, grp in te_df.groupby("origin_days", sort=True):
         d_orig_f = float(d_orig)
@@ -364,9 +361,7 @@ def _fit_predict_crmp_koval_rolling_origin(
             inj_trail = inj_h
         i_frozen = np.array(
             [
-                float(inj_trail.loc[inj_trail["well"] == iw, "winj_rate_sm3d"].mean())
-                if not inj_trail.empty
-                else 0.0
+                float(inj_trail.loc[inj_trail["well"] == iw, "winj_rate_sm3d"].mean()) if not inj_trail.empty else 0.0
                 for iw in inj_wells
             ],
             dtype=np.float64,
@@ -437,11 +432,11 @@ def _fit_predict_arps_dca(
         .set_index("days")["date"]
         .to_dict()
     )
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for w in wells:
-        hist = obs_df.loc[
-            (obs_df["well"] == w) & (obs_df["days"] > 0.0) & (obs_df["days"] <= origin_days)
-        ].sort_values("days")
+        hist = obs_df.loc[(obs_df["well"] == w) & (obs_df["days"] > 0.0) & (obs_df["days"] <= origin_days)].sort_values(
+            "days"
+        )
         trail = hist.tail(min(len(hist), 36))
         pos_oil = trail.loc[trail["oil_rate_sm3d"] > 1e-3]
         t_all = trail["days"].to_numpy(dtype=np.float64)
@@ -469,7 +464,7 @@ def _fit_predict_arps_dca(
         else:
             wc_pred = np.zeros_like(target_days, dtype=np.float64)
 
-        for d, o_v, wc_v in zip(target_days, o_pred, wc_pred):
+        for d, o_v, wc_v in zip(target_days, o_pred, wc_pred, strict=True):
             d_ts = date_map.get(d, base_ts + pd.Timedelta(days=float(d)))
             rows.append(
                 {"well": w, "days": float(d), "date": pd.Timestamp(d_ts), "oil_P50": float(o_v), "wc_P50": float(wc_v)}
@@ -493,7 +488,7 @@ def _predict_last30d_median(
         .set_index("days")["date"]
         .to_dict()
     )
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for w in wells:
         hist = obs_df.loc[(obs_df["well"] == w) & (obs_df["days"] > 0.0) & (obs_df["days"] <= origin_days)]
         trail = hist.loc[hist["days"] > origin_days - 30.0]
@@ -503,9 +498,7 @@ def _predict_last30d_median(
         wc_med = float(np.clip(trail["wc_frac"].median(), 0.0, 1.0)) if not trail.empty else 0.0
         for d in target_days:
             d_ts = date_map.get(d, base_ts + pd.Timedelta(days=float(d)))
-            rows.append(
-                {"well": w, "days": float(d), "date": pd.Timestamp(d_ts), "oil_P50": o_med, "wc_P50": wc_med}
-            )
+            rows.append({"well": w, "days": float(d), "date": pd.Timestamp(d_ts), "oil_P50": o_med, "wc_P50": wc_med})
     out = pd.DataFrame(rows).sort_values(["well", "days"]).reset_index(drop=True)
     out["date"] = _as_dt64_ns(out["date"])
     return out
@@ -514,14 +507,14 @@ def _predict_last30d_median(
 def run_egg_mode1_open_loop(
     obs_df: pd.DataFrame,
     inj_df: pd.DataFrame,
-    prior_frozen_summaries: Dict[int, pd.DataFrame],
+    prior_frozen_summaries: dict[int, pd.DataFrame],
     t_cut_days: int = EGG_TCUT_DAYS,
-    oracle_geology_summary: Optional[pd.DataFrame] = None,
-    prior_oracle_inj_summaries: Optional[Dict[int, pd.DataFrame]] = None,
+    oracle_geology_summary: pd.DataFrame | None = None,
+    prior_oracle_inj_summaries: dict[int, pd.DataFrame] | None = None,
     truth_id: int = EGG_TRUTH_REALIZATION,
     temperature: float = 1.0,
     wells: Sequence[str] = EGG_PRODUCERS,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Run Egg Model Mode 1 open-loop blind comparison over ``(t_cut_days, end_days]``."""
     validate_twin_isolation(truth_id, sorted(prior_frozen_summaries))
     if prior_oracle_inj_summaries is not None:
@@ -531,13 +524,18 @@ def run_egg_mode1_open_loop(
     if obs_blind.empty:
         raise ValueError(f"No blind observations found after t_cut_days={t_cut_days}.")
     blind_days = np.array(sorted(obs_blind["days"].unique()), dtype=np.float64)
-    expected_obs_ksm3 = float(
-        np.sum(obs_blind["oil_rate_sm3d"].to_numpy(dtype=np.float64) * obs_blind["dt_days"].to_numpy(dtype=np.float64))
-    ) / 1000.0
+    expected_obs_ksm3 = (
+        float(
+            np.sum(
+                obs_blind["oil_rate_sm3d"].to_numpy(dtype=np.float64) * obs_blind["dt_days"].to_numpy(dtype=np.float64)
+            )
+        )
+        / 1000.0
+    )
 
-    scoreboard_rows: List[Dict[str, Any]] = []
-    per_well_frames: List[pd.DataFrame] = []
-    predictions: Dict[str, pd.DataFrame] = {}
+    scoreboard_rows: list[dict[str, Any]] = []
+    per_well_frames: list[pd.DataFrame] = []
+    predictions: dict[str, pd.DataFrame] = {}
 
     def _record(name: str, pred: pd.DataFrame, rt: float) -> None:
         predictions[name] = pred
@@ -557,7 +555,7 @@ def run_egg_mode1_open_loop(
     weights_df = compute_pre_tcut_posterior_weights(
         obs_df, prior_frozen_summaries, t_cut_days=t_cut_days, temperature=temperature, producers=wells
     )
-    w_map = dict(zip(weights_df["realization_id"].astype(int), weights_df["weight"].astype(float)))
+    w_map = dict(zip(weights_df["realization_id"].astype(int), weights_df["weight"].astype(float), strict=True))
     post_agg = aggregate_ensemble_forecast(prior_frozen_summaries, weights=w_map, producers=wells)
     post_agg = post_agg.loc[post_agg["days"] > float(t_cut_days)].reset_index(drop=True)
     _record(f"OPM Pre-T_cut Posterior (N={n_prior})", post_agg, time.perf_counter() - t0)

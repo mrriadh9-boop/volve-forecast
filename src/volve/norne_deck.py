@@ -9,8 +9,9 @@ from __future__ import annotations
 import collections
 import datetime as dt
 import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -51,8 +52,8 @@ from volve.opm_io import _get_well_series, _normalize_summary_index
 def parse_norne_schedule_dates_and_wells(
     deck_path: Path | str,
     t_cut: str | dt.date = NORNE_DEFAULT_TCUT,
-    summary_df: Optional[pd.DataFrame] = None,
-) -> Dict[str, Any]:
+    summary_df: pd.DataFrame | None = None,
+) -> dict[str, Any]:
     """Parse Norne Eclipse deck + schedule ``INCLUDE`` files and compute zero-leakage cohorts.
 
     Freezes dual-role wells strictly in their **last pre-``T_cut``** operational role
@@ -66,7 +67,7 @@ def parse_norne_schedule_dates_and_wells(
     deck_root = deck_file.parent
     t_cut_d = _coerce_date(t_cut)
 
-    state: Dict[str, Any] = {
+    state: dict[str, Any] = {
         "section": "PREAMBLE",
         "paths": {},
         "start_date": None,
@@ -143,9 +144,8 @@ def parse_norne_schedule_dates_and_wells(
                         continue
                     resolved = resolve_include_path(raw_inc, fpath, deck_root, state["paths"])
                     upper_name = Path(raw_inc).name.upper()
-                    should_expand = (
-                        state["section"] in _EXPAND_SECTIONS
-                        or any(h in upper_name for h in _INCLUDE_NAME_HINTS)
+                    should_expand = state["section"] in _EXPAND_SECTIONS or any(
+                        h in upper_name for h in _INCLUDE_NAME_HINTS
                     )
                     is_file = resolved is not None and resolved.is_file()
                     state["includes"].append(
@@ -378,19 +378,17 @@ def parse_norne_schedule_dates_and_wells(
     date_to_report_step = {d: idx + 1 for idx, d in enumerate(all_dates)}
 
     all_producers = sorted(
-        {e["well"] for e in state["wconhist_events"]}
-        | {e["well"] for e in state["wconprod_events"]}
+        {e["well"] for e in state["wconhist_events"]} | {e["well"] for e in state["wconprod_events"]}
     )
     all_injectors = sorted(
-        {e["well"] for e in state["wconinje_events"]}
-        | {e["well"] for e in state["wconinjh_events"]}
+        {e["well"] for e in state["wconinje_events"]} | {e["well"] for e in state["wconinjh_events"]}
     )
     dual_role_wells = sorted(set(all_producers) & set(all_injectors))
 
-    def _is_pre_tcut(ev_date: Optional[dt.date]) -> bool:
+    def _is_pre_tcut(ev_date: dt.date | None) -> bool:
         return ev_date is None or ev_date < t_cut_d
 
-    role_history: Dict[str, List[Tuple[Optional[dt.date], int, str, Dict[str, Any]]]] = collections.defaultdict(list)
+    role_history: dict[str, list[tuple[dt.date | None, int, str, dict[str, Any]]]] = collections.defaultdict(list)
     for ev in state["wconhist_events"]:
         if _is_pre_tcut(ev["date"]):
             role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "producer", ev))
@@ -407,7 +405,7 @@ def parse_norne_schedule_dates_and_wells(
         if _is_pre_tcut(ev["date"]):
             role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "status_only", ev))
 
-    well_roles_at_tcut: Dict[str, Dict[str, Any]] = {}
+    well_roles_at_tcut: dict[str, dict[str, Any]] = {}
     for well in sorted(state["welspecs"] | set(all_producers) | set(all_injectors)):
         events = sorted(
             role_history.get(well, []),
@@ -415,10 +413,10 @@ def parse_norne_schedule_dates_and_wells(
         )
         last_role = "inactive"
         last_status = "UNKNOWN"
-        last_fluid: Optional[str] = None
-        last_inj_rate: Optional[float] = None
-        last_inj_bhp: Optional[float] = None
-        last_role_date: Optional[dt.date] = None
+        last_fluid: str | None = None
+        last_inj_rate: float | None = None
+        last_inj_bhp: float | None = None
+        last_role_date: dt.date | None = None
         for ev_date, _ord, kind, payload in events:
             if kind == "producer":
                 last_role = "producer"
@@ -433,9 +431,8 @@ def parse_norne_schedule_dates_and_wells(
                 if payload.get("bhp") is not None:
                     last_inj_bhp = float(payload["bhp"])
                 last_role_date = ev_date
-            elif kind == "status_only":
-                if well == payload.get("well"):
-                    last_status = str(payload.get("status", last_status)).upper()
+            elif kind == "status_only" and well == payload.get("well"):
+                last_status = str(payload.get("status", last_status)).upper()
         well_roles_at_tcut[well] = {
             "last_role": last_role,
             "last_status": last_status,
@@ -468,19 +465,15 @@ def parse_norne_schedule_dates_and_wells(
     )
     shared_producers = sorted(set(pre_open_producers) & set(post_open_producers))
     post_only_producers = sorted(set(post_open_producers) - set(pre_open_producers))
-    zero_pre_tcut_producers: List[str] = []
+    zero_pre_tcut_producers: list[str] = []
     if summary_df is not None:
         shared_producers, zero_pre_tcut_producers = qualify_pre_tcut_active_producers(
             shared_producers, summary_df=summary_df, t_cut=t_cut_d
         )
         post_only_producers = sorted(set(post_only_producers) | set(zero_pre_tcut_producers))
 
-    frozen_producers_at_tcut = sorted(
-        w for w, info in well_roles_at_tcut.items() if info["last_role"] == "producer"
-    )
-    frozen_injectors_at_tcut = sorted(
-        w for w, info in well_roles_at_tcut.items() if info["last_role"] == "injector"
-    )
+    frozen_producers_at_tcut = sorted(w for w, info in well_roles_at_tcut.items() if info["last_role"] == "producer")
+    frozen_injectors_at_tcut = sorted(w for w, info in well_roles_at_tcut.items() if info["last_role"] == "injector")
 
     return {
         "deck_path": str(deck_file),
@@ -517,7 +510,7 @@ def extract_pre_tcut_flowing_controls(
     t_cut: str | dt.date | pd.Timestamp,
     producer_wells: Sequence[str],
     injector_wells: Sequence[str],
-    schedule_info: Optional[Dict[str, Any]] = None,
+    schedule_info: dict[str, Any] | None = None,
     oil_rate_thresh: float = FLOWING_OIL_RATE_THRESHOLD_SM3D,
     lookback_days: int = FLOWING_LOOKBACK_DAYS,
     bhp_floor_frac: float = LRAT_BHP_FLOOR_FRAC,
@@ -531,14 +524,12 @@ def extract_pre_tcut_flowing_controls(
         raise ValueError(f"No summary rows found at or before t_cut={t_cut_ts.date()}.")
 
     win_start_ts = t_cut_ts - pd.Timedelta(days=int(lookback_days))
-    roles_map: Dict[str, Dict[str, Any]] = (
-        schedule_info.get("well_roles_at_tcut", {}) if schedule_info else {}
-    )
+    roles_map: dict[str, dict[str, Any]] = schedule_info.get("well_roles_at_tcut", {}) if schedule_info else {}
     dual_set = set(schedule_info.get("dual_role_wells", [])) if schedule_info else set()
 
-    ordered_producers: List[str] = []
-    ordered_injectors: List[str] = []
-    seen_role: Dict[str, str] = {}
+    ordered_producers: list[str] = []
+    ordered_injectors: list[str] = []
+    seen_role: dict[str, str] = {}
 
     for w in producer_wells:
         w_role = roles_map.get(w, {}).get("last_role", "producer")
@@ -556,7 +547,7 @@ def extract_pre_tcut_flowing_controls(
             ordered_injectors.append(w)
             seen_role[w] = "injector"
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
 
     for well in ordered_producers:
         wopr = _get_well_series(pre_df, "WOPR", well).fillna(0.0)
@@ -597,12 +588,7 @@ def extract_pre_tcut_flowing_controls(
             )
             bhp_floor = float(max(min_floor_eff, bhp_floor_frac * frozen_wbhp))
             shutin_guard = bool(last_wopr <= oil_rate_thresh)
-            if (
-                n_flow_60d == 0
-                and source_flag == "fallback_last_flowing"
-                and shutin_guard
-                and last_wopr <= 0.0
-            ):
+            if n_flow_60d == 0 and source_flag == "fallback_last_flowing" and shutin_guard and last_wopr <= 0.0:
                 status_at_tcut = "SHUT"
         else:
             frozen_wbhp = np.nan
@@ -644,7 +630,7 @@ def extract_pre_tcut_flowing_controls(
             fluid = "GAS" if float(wgir.max()) > float(wwir.max()) else "WATER"
         inj_rate = wgir if fluid == "GAS" else wwir
 
-        flow_mask = (inj_rate > 1.0)
+        flow_mask = inj_rate > 1.0
         win_mask = flow_mask & (pre_df.index > win_start_ts) & (pre_df.index <= t_cut_ts)
         n_flow_60d = int(win_mask.sum())
         status_at_tcut = str(role_info.get("last_status", "OPEN" if float(inj_rate.iloc[-1]) > 1.0 else "SHUT")).upper()
@@ -718,9 +704,9 @@ def _format_wconinje_record(
     fluid: str,
     status: str,
     mode: str = "RATE",
-    rate: Optional[float] = None,
-    resv: Optional[float] = None,
-    bhp: Optional[float] = None,
+    rate: float | None = None,
+    resv: float | None = None,
+    bhp: float | None = None,
 ) -> str:
     rate_tok = f"{rate:.2f}" if (rate is not None and np.isfinite(rate)) else "1*"
     resv_tok = f"{resv:.2f}" if (resv is not None and np.isfinite(resv)) else "1*"
@@ -728,11 +714,11 @@ def _format_wconinje_record(
     return f"  '{well}' '{fluid}' '{status}' '{mode}' {rate_tok} {resv_tok} {bhp_tok} 1* 0 /"
 
 
-def _split_deck_sections(deck_text: str) -> List[Tuple[str, List[str]]]:
+def _split_deck_sections(deck_text: str) -> list[tuple[str, list[str]]]:
     """Split an Eclipse ``.DATA`` text into ordered ``(section_name, lines)`` tuples."""
-    sections: List[Tuple[str, List[str]]] = []
+    sections: list[tuple[str, list[str]]] = []
     cur_name = "PREAMBLE"
-    cur_lines: List[str] = []
+    cur_lines: list[str] = []
     for line in deck_text.splitlines():
         stripped = strip_eclipse_comment(line).strip()
         first = stripped.split(None, 1)[0].upper().rstrip("/") if stripped else ""
@@ -750,10 +736,10 @@ def _rewrite_include_lines_abs(
     lines: Sequence[str],
     source_dir: Path,
     deck_root: Path,
-    path_aliases: Dict[str, str],
-) -> List[str]:
+    path_aliases: dict[str, str],
+) -> list[str]:
     """Rewrite ``INCLUDE`` targets in non-``SCHEDULE`` sections to resolved absolute paths."""
-    out: List[str] = []
+    out: list[str] = []
     i = 0
     n = len(lines)
     while i < n:
@@ -779,14 +765,14 @@ def _rewrite_include_lines_abs(
     return out
 
 
-def _ensure_summary_vectors_lines(summary_lines: Sequence[str]) -> List[str]:
+def _ensure_summary_vectors_lines(summary_lines: Sequence[str]) -> list[str]:
     """Append required well/field summary vectors so history & blind runs share identical columns."""
     existing_upper = {
         strip_eclipse_comment(ln).strip().split(None, 1)[0].upper().rstrip("/")
         for ln in summary_lines
         if strip_eclipse_comment(ln).strip()
     }
-    add_block: List[str] = []
+    add_block: list[str] = []
     for vec in REQUIRED_SUMMARY_VECTORS:
         if vec not in existing_upper:
             add_block.append(vec)
@@ -800,21 +786,21 @@ def _ensure_summary_vectors_lines(summary_lines: Sequence[str]) -> List[str]:
 def _build_pre_tcut_schedule_lines(
     source_file: Path,
     deck_root: Path,
-    path_aliases: Dict[str, str],
+    path_aliases: dict[str, str],
     t_cut_d: dt.date,
-    inject_rptrst_from_date: Optional[dt.date] = None,
+    inject_rptrst_from_date: dt.date | None = None,
     truncate_at_tcut: bool = False,
-) -> Tuple[List[str], bool]:
+) -> tuple[list[str], bool]:
     """Flatten schedule ``INCLUDE``s cleanly, optionally injecting ``RPTRST`` or truncating at ``T_cut``."""
-    out_lines: List[str] = []
-    state: Dict[str, Any] = {
+    out_lines: list[str] = []
+    state: dict[str, Any] = {
         "current_date": None,
         "rptrst_injected": False,
         "stopped": False,
     }
 
     full_lines = source_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    tmp_sched_lines: List[str] = []
+    tmp_sched_lines: list[str] = []
     in_sched = False
     for ln in full_lines:
         stripped = strip_eclipse_comment(ln).strip()
@@ -859,7 +845,7 @@ def _build_pre_tcut_schedule_lines(
                 continue
             if kw == "DATES":
                 gen = iter_records(lines, i + 1)
-                date_recs: List[Tuple[str, Optional[dt.date]]] = []
+                date_recs: list[tuple[str, dt.date | None]] = []
                 try:
                     while True:
                         rec = next(gen)
@@ -867,7 +853,7 @@ def _build_pre_tcut_schedule_lines(
                 except StopIteration as stop:
                     next_i = stop.value
 
-                kept_before: List[str] = []
+                kept_before: list[str] = []
                 for rec_txt, d in date_recs:
                     if d is None:
                         continue
@@ -909,8 +895,8 @@ def _build_pre_tcut_schedule_lines(
     return out_lines, bool(state["rptrst_injected"])
 
 
-def _extract_path_aliases_from_deck(deck_file: Path) -> Dict[str, str]:
-    aliases: Dict[str, str] = {}
+def _extract_path_aliases_from_deck(deck_file: Path) -> dict[str, str]:
+    aliases: dict[str, str] = {}
     lines = deck_file.read_text(encoding="utf-8", errors="replace").splitlines()
     i = 0
     n = len(lines)
@@ -946,7 +932,7 @@ def build_norne_base_deck_with_rptrst(
     aliases = _extract_path_aliases_from_deck(base_file)
 
     sections = _split_deck_sections(base_file.read_text(encoding="utf-8", errors="replace"))
-    out_lines: List[str] = []
+    out_lines: list[str] = []
     for sec_name, sec_lines in sections:
         if sec_name == "SCHEDULE":
             sched_lines, _ = _build_pre_tcut_schedule_lines(
@@ -976,7 +962,7 @@ def build_norne_base_deck_with_rptrst(
 def _build_wconprod_block(
     producers_df: pd.DataFrame,
     case_mode: str,
-) -> List[str]:
+) -> list[str]:
     if producers_df.empty:
         return []
     lines = ["WCONPROD"]
@@ -987,9 +973,7 @@ def _build_wconprod_block(
         wlpr = float(row["frozen_wlpr_sm3d"]) if pd.notna(row["frozen_wlpr_sm3d"]) else 0.0
         safe_bhp = wbhp if (np.isfinite(wbhp) and wbhp > 0.0) else MIN_BHP_FLOOR_BARA
         min_floor_eff = (
-            max(1.0, min(MIN_BHP_FLOOR_BARA, wbhp))
-            if (np.isfinite(wbhp) and wbhp > 0.0)
-            else MIN_BHP_FLOOR_BARA
+            max(1.0, min(MIN_BHP_FLOOR_BARA, wbhp)) if (np.isfinite(wbhp) and wbhp > 0.0) else MIN_BHP_FLOOR_BARA
         )
         if pd.notna(row["lrat_bhp_floor_bara"]):
             raw_floor = float(row["lrat_bhp_floor_bara"])
@@ -1015,7 +999,7 @@ def _build_wconprod_block(
     return lines
 
 
-def _build_wconinje_block(injectors_df: pd.DataFrame) -> List[str]:
+def _build_wconinje_block(injectors_df: pd.DataFrame) -> list[str]:
     if injectors_df.empty:
         return []
     lines = ["WCONINJE"]
@@ -1043,9 +1027,9 @@ def build_norne_restart_deck(
     t_cut: str | dt.date,
     frozen_controls_df: pd.DataFrame,
     case_mode: str,
-    end_date: Optional[str | dt.date] = None,
-    schedule_info: Optional[Dict[str, Any]] = None,
-    pre_tcut_inc_name: Optional[str] = None,
+    end_date: str | dt.date | None = None,
+    schedule_info: dict[str, Any] | None = None,
+    pre_tcut_inc_name: str | None = None,
 ) -> Path:
     """Build a zero-leakage OPM Flow ``RESTART`` deck for Cases 1, 2, or 3."""
     if case_mode not in VALID_CASE_MODES:
@@ -1079,14 +1063,14 @@ def build_norne_restart_deck(
     if not post_dates:
         raise ValueError(f"No post-T_cut report dates found in ({t_cut_d}, {end_d}].")
 
-    inj_by_date: Dict[dt.date, List[Dict[str, Any]]] = collections.defaultdict(list)
+    inj_by_date: dict[dt.date, list[dict[str, Any]]] = collections.defaultdict(list)
     if case_mode == "oracle_inj_bhp":
         for ev in sched.get("wconinje_events", []):
             ev_d = ev.get("date")
             if ev_d is not None and t_cut_d <= ev_d <= end_d and ev["well"] in frozen_inj_set:
                 inj_by_date[ev_d].append(ev)
 
-    forecast_lines: List[str] = [
+    forecast_lines: list[str] = [
         POST_TCUT_FORECAST_MARKER,
         "RPTRST",
         "  BASIC=0 /",
@@ -1122,7 +1106,7 @@ def build_norne_restart_deck(
         forecast_lines.append("/")
 
     sections = _split_deck_sections(base_file.read_text(encoding="utf-8", errors="replace"))
-    out_lines: List[str] = []
+    out_lines: list[str] = []
     for sec_name, sec_lines in sections:
         if sec_name == "SOLUTION":
             out_lines.extend(
@@ -1164,8 +1148,8 @@ def build_norne_restart_deck(
 
 def _audit_pre_tcut_include(
     inc_path: Path,
-    t_cut_d: Optional[dt.date],
-    first_post_date: Optional[dt.date],
+    t_cut_d: dt.date | None,
+    first_post_date: dt.date | None,
 ) -> None:
     """Audit a pre-T_cut SCHEDULE INCLUDE file for Eclipse T_cut boundary leakage."""
     if not inc_path.is_file():
@@ -1177,7 +1161,7 @@ def _audit_pre_tcut_include(
     n = len(lines)
     reached_tcut = False
     seen_any_date = False
-    trailing_kws_after_last_date: List[str] = []
+    trailing_kws_after_last_date: list[str] = []
 
     while i < n:
         clean = strip_eclipse_comment(lines[i]).strip()
@@ -1191,9 +1175,7 @@ def _audit_pre_tcut_include(
         if kw == "END":
             continue
         if reached_tcut:
-            raise ValueError(
-                f"Post-T_cut keyword '{kw}' found after DATES T_cut ({t_cut_d}) in {inc_path}."
-            )
+            raise ValueError(f"Post-T_cut keyword '{kw}' found after DATES T_cut ({t_cut_d}) in {inc_path}.")
         if kw == "DATES":
             seen_any_date = True
             trailing_kws_after_last_date = []
@@ -1232,8 +1214,8 @@ def verify_deck_zero_leakage(
     deck_path: Path | str,
     case_mode: str,
     frozen_controls_df: pd.DataFrame,
-    t_cut: Optional[str | dt.date] = None,
-) -> Dict[str, Any]:
+    t_cut: str | dt.date | None = None,
+) -> dict[str, Any]:
     """Audit a generated restart deck AND its pre-T_cut INCLUDE files for zero leakage & role integrity."""
     deck_file = Path(deck_path).resolve()
     t_cut_d = _coerce_date(t_cut) if t_cut is not None else None
@@ -1252,11 +1234,11 @@ def verify_deck_zero_leakage(
     post_text = text.split(POST_TCUT_FORECAST_MARKER, 1)[1]
     post_lines = post_text.splitlines()
     seen_dates = False
-    first_post_date: Optional[dt.date] = None
+    first_post_date: dt.date | None = None
     wconprod_wells: set[str] = set()
     wconinje_wells: set[str] = set()
     post_dates_wconinje_count = 0
-    forbidden_hits: List[str] = []
+    forbidden_hits: list[str] = []
 
     i = 0
     n = len(post_lines)
@@ -1326,7 +1308,7 @@ def verify_deck_zero_leakage(
 
     pre_sched_text = "\n".join(sections.get("SCHEDULE", []))
     pre_sched_lines = pre_sched_text.split(POST_TCUT_FORECAST_MARKER, 1)[0].splitlines()
-    audited_includes: List[str] = []
+    audited_includes: list[str] = []
     pi = 0
     pn = len(pre_sched_lines)
     while pi < pn:

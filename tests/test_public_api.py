@@ -113,14 +113,32 @@ def test_import_volve_has_zero_optional_dependencies_loaded() -> None:
         ("volve.opm_egg", ("_as_dt64_ns", "_summary_to_producer_panel")),
         (
             "volve.egg_benchmark",
-            ("_simulate_toy_egg_summary", "_panel_to_monthly_crmp_inputs", "_train_predict_torch_quantile", "_portfolio_mc_bands"),
+            (
+                "_simulate_toy_egg_summary",
+                "_panel_to_monthly_crmp_inputs",
+                "_train_predict_torch_quantile",
+                "_portfolio_mc_bands",
+            ),
         ),
         ("volve.cv", ("_build_cv_folds", "_eval_oof_bundle", "_run_cv_model_family", "_H90_STALE_SELECTED_KEYS")),
         (
             "volve.calibration",
-            ("_dynamic_oil_log_floor", "_extract_log_scales", "_cap_mc_log_scales", "_clipped_split_lognormal_log_shift"),
+            (
+                "_dynamic_oil_log_floor",
+                "_extract_log_scales",
+                "_cap_mc_log_scales",
+                "_clipped_split_lognormal_log_shift",
+            ),
         ),
-        ("volve.cli", ("_apply_selected_config", "_train_or_resume_torch", "_export_pre_cutoff_physics", "_load_cached_artifacts")),
+        (
+            "volve.cli",
+            (
+                "_apply_selected_config",
+                "_train_or_resume_torch",
+                "_export_pre_cutoff_physics",
+                "_load_cached_artifacts",
+            ),
+        ),
         ("volve.adapter", ("_build_multiday_features", "_build_multiday_sequences")),
         (
             "volve.norne_benchmark",
@@ -201,8 +219,7 @@ def test_cli_clean_errors_without_traceback(tmp_path: Path) -> None:
 
     valid_csv = tmp_path / "valid.csv"
     valid_csv.write_text(
-        "date,well,oil_rate,water_rate,water_inj\n"
-        "2020-01-01,PROD1,100.0,20.0,0.0\n",
+        "date,well,oil_rate,water_rate,water_inj\n2020-01-01,PROD1,100.0,20.0,0.0\n",
         encoding="utf-8",
     )
     bad_horizon = subprocess.run(
