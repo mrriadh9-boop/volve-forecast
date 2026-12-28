@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Tuple
 
 import numpy as np
 import pandas as pd
@@ -73,7 +72,7 @@ def build_field_water_injection(raw: pd.DataFrame) -> pd.DataFrame:
 def audit_gauge_health(
     raw: pd.DataFrame,
     cutoff_date: str = "2015-06-01",
-    excluded_producers: Tuple[str, ...] = ("15/9-F-5",),
+    excluded_producers: tuple[str, ...] = ("15/9-F-5",),
     min_on_stream_hrs: float = 6.0,
 ) -> pd.DataFrame:
     """Audit sensor coverage, PDG failures, and shut-in regime shifts per production well."""
@@ -92,11 +91,7 @@ def audit_gauge_health(
         pdg_ok = act["AVG_DOWNHOLE_PRESSURE"] > 0
         n_pdg = int(pdg_ok.sum())
         pdg_pct = (n_pdg / n_act * 100.0) if n_act > 0 else 0.0
-        last_pdg = (
-            act.loc[pdg_ok, "DATEPRD"].max().strftime("%Y-%m-%d")
-            if n_pdg > 0
-            else "None"
-        )
+        last_pdg = act.loc[pdg_ok, "DATEPRD"].max().strftime("%Y-%m-%d") if n_pdg > 0 else "None"
 
         # Daily calendar shut-in rates (from first oil to max production row date)
         act_dates = grp.loc[grp["BORE_OIL_VOL"] > 0, "DATEPRD"]
@@ -151,7 +146,7 @@ def audit_gauge_health(
 
 def prepare_producer_daily(
     raw: pd.DataFrame,
-    excluded_producers: Tuple[str, ...] = ("15/9-F-5",),
+    excluded_producers: tuple[str, ...] = ("15/9-F-5",),
     min_on_stream_hrs: float = 6.0,
 ) -> pd.DataFrame:
     """Clean producer rows, explicitly exclude late-life converted injectors, add 24h-eq rates."""

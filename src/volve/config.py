@@ -7,7 +7,7 @@ import random
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import numpy as np
 import torch
@@ -40,7 +40,7 @@ class PathsConfig:
 
 @dataclass
 class SplitConfig:
-    cv_val_starts: Tuple[str, ...] = ("2014-09-01", "2014-12-01", "2015-03-01")
+    cv_val_starts: tuple[str, ...] = ("2014-09-01", "2014-12-01", "2015-03-01")
     val_window_months: int = 3
     val_start: str = "2015-03-01"
     test_cutoff: str = "2015-06-01"
@@ -53,12 +53,12 @@ class FeatureConfig:
     lag_tolerance_days: int = 10
     min_on_stream_hrs: float = 6.0
     min_well_samples: int = 100
-    excluded_producers: Tuple[str, ...] = ("15/9-F-5",)
+    excluded_producers: tuple[str, ...] = ("15/9-F-5",)
     regime_shutin_threshold: float = 0.15
-    feature_set: str = "v1_baseline"   # "v1_baseline" | "v2_physics" | "v3_crm_physics"
-    target_mode: str = "median_log"    # "median_log" | "median_log1p" | "last_log1p"
+    feature_set: str = "v1_baseline"  # "v1_baseline" | "v2_physics" | "v3_crm_physics"
+    target_mode: str = "median_log"  # "median_log" | "median_log1p" | "last_log1p"
     wc_target_mode: str = "anchor_delta"  # "anchor_delta" | "koval_residual" | "koval_residual_bounded"
-    wc_residual_bound: Optional[float] = None
+    wc_residual_bound: float | None = None
     crmp_refine_tau: bool = False
     koval_throughput_mode: str = "produced_liquid"  # "produced_liquid" | "allocated_injection"
     koval_k_ridge: float = 0.0
@@ -66,9 +66,9 @@ class FeatureConfig:
 
 @dataclass
 class ModelConfig:
-    ensemble_seeds: Tuple[int, ...] = (42, 43, 44, 45, 46)
-    horizon_seeds: Tuple[int, ...] = (42, 43, 44, 45, 46)
-    quantiles: Tuple[float, ...] = (0.10, 0.50, 0.90)
+    ensemble_seeds: tuple[int, ...] = (42, 43, 44, 45, 46)
+    horizon_seeds: tuple[int, ...] = (42, 43, 44, 45, 46)
+    quantiles: tuple[float, ...] = (0.10, 0.50, 0.90)
     hidden_size: int = 64
     num_layers: int = 2
     gru_dropout: float = 0.2
@@ -88,34 +88,34 @@ class ModelConfig:
     use_amp: bool = False
     use_gpu_cache: bool = True
     device: str = "auto"
-    model_family: str = "gru"          # "gru" | "gbr" | "tcn" | "blend_gru_gbr" | "blend_all"
+    model_family: str = "gru"  # "gru" | "gbr" | "tcn" | "blend_gru_gbr" | "blend_all"
     blend_gru_weight: float = 1.0
     blend_tcn_weight: float = 0.0
     blend_gbr_weight: float = 0.0
     decoupled_targets: bool = False
-    pruning_preset: str = "none"       # "none" | "prune_light" | "prune_moderate" | "prune_aggressive" | "cv_derived"
+    pruning_preset: str = "none"  # "none" | "prune_light" | "prune_moderate" | "prune_aggressive" | "cv_derived"
     monotonic_quantiles: bool = False
-    oil_pruning_preset: Optional[str] = None
-    wc_pruning_preset: Optional[str] = None
-    cv_pruning_spec: Optional[Dict[str, Any]] = None
-    oil_monotonic_quantiles: Optional[bool] = None
-    wc_monotonic_quantiles: Optional[bool] = None
+    oil_pruning_preset: str | None = None
+    wc_pruning_preset: str | None = None
+    cv_pruning_spec: dict[str, Any] | None = None
+    oil_monotonic_quantiles: bool | None = None
+    wc_monotonic_quantiles: bool | None = None
     wc_physics_reg_weight: float = 0.0
     wc_physics_drop_tol: float = 0.05
     model_label: str = ""
     # Optional horizon-routed override for H >= 90 (strictly from pre-cutoff cv_ablation_h90.csv)
-    h90_config_label: Optional[str] = None
-    h90_feature_set: Optional[str] = None
-    h90_decoupled_targets: Optional[bool] = None
-    h90_oil_pruning_preset: Optional[str] = None
-    h90_wc_pruning_preset: Optional[str] = None
-    h90_oil_monotonic_quantiles: Optional[bool] = None
-    h90_wc_monotonic_quantiles: Optional[bool] = None
-    h90_wc_physics_reg_weight: Optional[float] = None
-    h90_wc_target_mode: Optional[str] = None
-    h90_wc_residual_bound: Optional[float] = None
-    h90_wc_blend_weights: Optional[Tuple[float, float, float]] = None
-    horizons: Tuple[int, ...] = (7, 30, 90)
+    h90_config_label: str | None = None
+    h90_feature_set: str | None = None
+    h90_decoupled_targets: bool | None = None
+    h90_oil_pruning_preset: str | None = None
+    h90_wc_pruning_preset: str | None = None
+    h90_oil_monotonic_quantiles: bool | None = None
+    h90_wc_monotonic_quantiles: bool | None = None
+    h90_wc_physics_reg_weight: float | None = None
+    h90_wc_target_mode: str | None = None
+    h90_wc_residual_bound: float | None = None
+    h90_wc_blend_weights: tuple[float, float, float] | None = None
+    horizons: tuple[int, ...] = (7, 30, 90)
     n_perm_repeats: int = 5
 
     def resolved_oil_pruning(self) -> str:
@@ -142,14 +142,14 @@ class CalibrationConfig:
     asymmetric: bool = False
     mc_n_sims: int = 2000
     mc_seed: int = 42
-    mc_method: str = "gaussian_ar1"    # "gaussian_ar1" | "gaussian_ar1_bias" | "moving_block"
+    mc_method: str = "gaussian_ar1"  # "gaussian_ar1" | "gaussian_ar1_bias" | "moving_block"
     calendar_mc_method: str = "moving_block_uptime"  # "markov_turnaround" | "moving_block_uptime"
     mc_block_days: int = 14
     sm3_to_bbl: float = 6.28981077
 
 
 # Target-specific feature pruning presets based on blend permutation importance.
-PRUNING_PRESETS: Dict[str, Dict[str, Dict[str, Tuple[str, ...]]]] = {
+PRUNING_PRESETS: dict[str, dict[str, dict[str, tuple[str, ...]]]] = {
     "none": {
         "oil": {"drop_seq": (), "drop_static": (), "drop_tab": ()},
         "wc": {"drop_seq": (), "drop_static": (), "drop_tab": ()},
@@ -232,7 +232,7 @@ def _short_variant_label(label: str) -> str:
     return re.sub(r"^blend_gru\d+_tcn\d+_gbr\d+_", "", str(label)).strip()
 
 
-def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, Any]:
+def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> dict[str, Any]:
     """Resolve model/feature config for a forecast horizon strictly from pre-cutoff selection.
 
     H >= 90 routes to the pre-cutoff H=90 CV winner (`h90_*` fields) when promoted;
@@ -254,12 +254,12 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
         )
         wc_reg = float(cfg.model.h90_wc_physics_reg_weight) if cfg.model.h90_wc_physics_reg_weight is not None else 0.0
         wc_tm = str(cfg.model.h90_wc_target_mode or cfg.features.wc_target_mode)
-        wc_bound: Optional[float] = (
+        wc_bound: float | None = (
             float(cfg.model.h90_wc_residual_bound)
             if cfg.model.h90_wc_residual_bound is not None
             else (0.15 if wc_tm == "koval_residual_bounded" else None)
         )
-        wc_bw: Optional[Tuple[float, float, float]] = (
+        wc_bw: tuple[float, float, float] | None = (
             tuple(float(x) for x in cfg.model.h90_wc_blend_weights)  # type: ignore[assignment]
             if cfg.model.h90_wc_blend_weights is not None
             else None
@@ -288,7 +288,7 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
     wc_pr = cfg.model.resolved_wc_pruning() if dec else "none"
     oil_mono = cfg.model.resolved_oil_monotonic() if dec else False
     wc_mono = cfg.model.resolved_wc_monotonic() if dec else False
-    wc_bound_def: Optional[float] = (
+    wc_bound_def: float | None = (
         float(cfg.features.wc_residual_bound)
         if cfg.features.wc_residual_bound is not None
         else (0.15 if cfg.features.wc_target_mode == "koval_residual_bounded" else None)
@@ -315,7 +315,7 @@ def resolve_horizon_config(cfg: PipelineConfig, horizon_days: int) -> Dict[str, 
     }
 
 
-_GROUP_MAP_SEQ: Dict[str, str] = {
+_GROUP_MAP_SEQ: dict[str, str] = {
     "on_hrs": "Rate & On-Stream",
     "log_oil_rel": "Rate & On-Stream",
     "is_active": "Rate & On-Stream",
@@ -346,7 +346,7 @@ _GROUP_MAP_SEQ: Dict[str, str] = {
     "koval_wc_delta": "Reservoir Physics (CRMP+Koval)",
 }
 
-_GROUP_MAP_STATIC: Dict[str, str] = {
+_GROUP_MAP_STATIC: dict[str, str] = {
     "log_anchor_oil": "Rate & On-Stream",
     "anchor_oil": "Rate & On-Stream",
     "anchor_wc": "Water Cut Dynamics",
@@ -369,7 +369,7 @@ _GROUP_MAP_STATIC: Dict[str, str] = {
     "koval_wc_resid": "Reservoir Physics (CRMP+Koval)",
 }
 
-_GROUP_MAP_TAB: Dict[str, str] = {
+_GROUP_MAP_TAB: dict[str, str] = {
     "anchor_oil": "Rate & On-Stream",
     "log_anchor_oil": "Rate & On-Stream",
     "oil_trend_30d": "Rate & On-Stream",
@@ -406,7 +406,7 @@ _GROUP_MAP_TAB: Dict[str, str] = {
     "koval_wc_resid": "Reservoir Physics (CRMP+Koval)",
 }
 
-_GROUP_DISPLAY_LABELS: Dict[str, str] = {
+_GROUP_DISPLAY_LABELS: dict[str, str] = {
     "Rate & On-Stream": "Rate & On-Stream\n(oil_rel, hrs, active)",
     "Water Cut Dynamics": "Water Cut Dynamics\n(wc_rel, wc, anchor_wc)",
     "Downhole Pressure (PDG)": "Downhole Pressure\n(PDG, pdg_miss)",
@@ -419,15 +419,14 @@ _GROUP_DISPLAY_LABELS: Dict[str, str] = {
 
 
 def get_feature_groups(
-    seq_names: List[str],
-    static_names: List[str],
+    seq_names: list[str],
+    static_names: list[str],
     n_wells_oh: int,
-    tab_names: Optional[List[str]] = None,
-) -> Dict[str, Dict[str, Any]]:
+    tab_names: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Build feature-group index mapping dynamically from feature names."""
-    groups: Dict[str, Dict[str, Any]] = {
-        name: {"seq": [], "stat": [], "tab": [], "label": label}
-        for name, label in _GROUP_DISPLAY_LABELS.items()
+    groups: dict[str, dict[str, Any]] = {
+        name: {"seq": [], "stat": [], "tab": [], "label": label} for name, label in _GROUP_DISPLAY_LABELS.items()
     }
     for idx, fname in enumerate(seq_names):
         gname = _GROUP_MAP_SEQ.get(fname)

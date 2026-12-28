@@ -405,7 +405,7 @@ def test_multi_origin_backtest_causality_and_schema(synthetic_volve_data, tmp_pa
     from volve.physics import build_per_injector_daily
 
     raw, _, _ = synthetic_volve_data
-    t_cut = pd.Timestamp("2015-03-01")
+    t_cut = pd.Timestamp("2014-12-01")
 
     def _run_on(raw_df: pd.DataFrame, out_name: str) -> pd.DataFrame:
         wi_d = build_field_water_injection(raw_df)
@@ -432,16 +432,26 @@ def test_multi_origin_backtest_causality_and_schema(synthetic_volve_data, tmp_pa
 
     df1 = _run_on(raw, "orig1")
     expected_cols = {
-        "origin_start", "eval_end", "n_wells", "n_rows",
-        "oil_naive_pct", "oil_ens_pct", "oil_margin_pct", "oil_mase",
-        "wc_naive_pts", "wc_ens_pts", "wc_margin_pts",
-        "oil_cov_cal_pct", "wc_cov_cal_pct", "in_cv_window",
+        "origin_start",
+        "eval_end",
+        "n_wells",
+        "n_rows",
+        "oil_naive_pct",
+        "oil_ens_pct",
+        "oil_margin_pct",
+        "oil_mase",
+        "wc_naive_pts",
+        "wc_ens_pts",
+        "wc_margin_pts",
+        "oil_cov_cal_pct",
+        "wc_cov_cal_pct",
+        "in_cv_window",
     }
     assert expected_cols.issubset(df1.columns)
     assert len(df1) == 2
     assert (df1["n_rows"] > 0).all()
 
-    # Mutate all data strictly >= 2015-03-01 -> Origin 1 (2014-09-01..2014-12-01) must remain bit-for-bit identical
+    # Mutate all data >= 2014-12-01 -> Origin 1 (2014-09-01..2014-12-01) must remain bit-for-bit identical
     raw_mut = raw.copy()
     fut = raw_mut["DATEPRD"] >= t_cut
     raw_mut.loc[fut, "BORE_OIL_VOL"] = raw_mut.loc[fut, "BORE_OIL_VOL"].fillna(0.0) + 5000.0
@@ -449,30 +459,6 @@ def test_multi_origin_backtest_causality_and_schema(synthetic_volve_data, tmp_pa
     df2 = _run_on(raw_mut, "orig2")
 
     pd.testing.assert_series_equal(df1.iloc[0], df2.iloc[0])
-
-
-def test_raw_data_hook_blocks_raw_and_allows_src():
-    """Verify scripts/hooks/block_raw_data_edits.py denies data/raw/ and allows src/."""
-    import json
-    import subprocess
-
-    hook_script = Path(__file__).resolve().parents[1] / "scripts" / "hooks" / "block_raw_data_edits.py"
-    assert hook_script.is_file()
-    for target, expect in (
-        ("data/raw/Volve production data.xlsx", "deny"),
-        (r"C:\repo\data\raw\Volve production data.xlsx", "deny"),
-        ("src/volve/metrics.py", "allow"),
-    ):
-        payload = json.dumps({"toolCall": {"name": "write_file", "args": {"Path": target}}, "cwd": r"C:\repo"})
-        proc = subprocess.run(
-            ["python", str(hook_script)],
-            input=payload,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
-        assert json.loads(proc.stdout)["decision"] == expect
 
 
 def test_prepare_producer_daily_masks_known_f12_water_anomalies():

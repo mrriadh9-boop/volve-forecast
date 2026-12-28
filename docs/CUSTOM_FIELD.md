@@ -125,3 +125,6 @@ print(opt.optimal_schedule_df)
 - `connectivity_bootstrap.csv` — pre-cutoff bootstrap CRMP (`f_ij`, `tau_days`) and fractional-flow (`wor_beta`, `K_val`, `V_p`, `T_cut` anchors) summary per producer.
 - `member_outcomes.csv` — per-bootstrap-member baseline vs. optimized cumulative oil, produced water, and net value (`kSm³`).
 - `optimization_summary.json` — baseline vs. optimized surrogate mean, P90, CVaR10, incremental oil, water change, and runtime metadata.
+
+> **Note:** For extreme dry-oil histories (water cut near 0) or ultra-high water-cut histories (water cut above 0.99), prefer the default `gentil_wor` fractional-flow model over `koval`; Koval's water-cut response is poorly conditioned at both ends.
+

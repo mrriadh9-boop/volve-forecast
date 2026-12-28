@@ -15,57 +15,67 @@ from __future__ import annotations
 
 import argparse
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any
 
 import pandas as pd
 
+from volve.io_utils import atomic_write_csv, atomic_write_text
+from volve.norne_open_loop import BG_RES_EQUIV as BG_RES_EQUIV
+from volve.norne_open_loop import FLOWING_OIL_RATE_THRESHOLD_SM3D as FLOWING_OIL_RATE_THRESHOLD_SM3D
 from volve.norne_open_loop import (
-    BG_RES_EQUIV,
-    FLOWING_OIL_RATE_THRESHOLD_SM3D,
-    NORNE_CONTINUOUS_WELLS,
     NORNE_EXCLUDED_WELLS,
-    NORNE_INJECTOR_WELLS,
-    NORNE_INTERMITTENT_WELLS,
-    NORNE_REGIME_MAP,
-    NORNE_SCORED_WELLS,
     NORNE_TCUT,
-    OPM_RUNTIME_SEC,
-    MonthlyCRMPKovalModel,
-    MonthlyCRMPKovalParams,
-    _fit_predict_arps_open_loop,
-    _last_active_pre_tcut,
     _load_opm_runtime_sec,
-    _make_pred_row,
     _plot_mode1_figure,
-    assert_norne_obs_conservation,
-    extract_norne_injector_monthly,
     load_norne_panels,
     run_mode1_open_loop_benchmark,
 )
+from volve.norne_open_loop import NORNE_INJECTOR_WELLS as NORNE_INJECTOR_WELLS
+from volve.norne_open_loop import NORNE_INTERMITTENT_WELLS as NORNE_INTERMITTENT_WELLS
+from volve.norne_open_loop import NORNE_REGIME_MAP as NORNE_REGIME_MAP
+from volve.norne_open_loop import NORNE_SCORED_WELLS as NORNE_SCORED_WELLS
+from volve.norne_open_loop import OPM_RUNTIME_SEC as OPM_RUNTIME_SEC
+from volve.norne_open_loop import MonthlyCRMPKovalModel as MonthlyCRMPKovalModel
+from volve.norne_open_loop import MonthlyCRMPKovalParams as MonthlyCRMPKovalParams
+from volve.norne_open_loop import _fit_predict_arps_open_loop as _fit_predict_arps_open_loop
+from volve.norne_open_loop import _last_active_pre_tcut as _last_active_pre_tcut
+from volve.norne_open_loop import _make_pred_row as _make_pred_row
+from volve.norne_open_loop import assert_norne_obs_conservation as assert_norne_obs_conservation
+from volve.norne_open_loop import extract_norne_injector_monthly as extract_norne_injector_monthly
+from volve.norne_rolling import CAUSAL_CQR_HORIZON_DAYS as CAUSAL_CQR_HORIZON_DAYS
+from volve.norne_rolling import DEFAULT_CV_FOLDS as DEFAULT_CV_FOLDS
+from volve.norne_rolling import OIL_DELTA_CLIP_HI as OIL_DELTA_CLIP_HI
+from volve.norne_rolling import OIL_DELTA_CLIP_LO as OIL_DELTA_CLIP_LO
+from volve.norne_rolling import _active_to_active_oil_mask as _active_to_active_oil_mask
+from volve.norne_rolling import _baseline_rolling_preds_from_meta as _baseline_rolling_preds_from_meta
+from volve.norne_rolling import _build_ml_pred_df as _build_ml_pred_df
+from volve.norne_rolling import _build_norne_ml_split_masks as _build_norne_ml_split_masks
+from volve.norne_rolling import _causal_dca_predict_single as _causal_dca_predict_single
+from volve.norne_rolling import _classify_window_regimes as _classify_window_regimes
+from volve.norne_rolling import _deltas_to_orig_quantiles as _deltas_to_orig_quantiles
+from volve.norne_rolling import _ml_pred_df_to_scoreboard_panel as _ml_pred_df_to_scoreboard_panel
 from volve.norne_rolling import (
-    CAUSAL_CQR_HORIZON_DAYS,
-    DEFAULT_CV_FOLDS,
-    OIL_DELTA_CLIP_HI,
-    OIL_DELTA_CLIP_LO,
-    _active_to_active_oil_mask,
-    _baseline_rolling_preds_from_meta,
-    _build_ml_pred_df,
-    _build_norne_ml_split_masks,
-    _causal_dca_predict_single,
-    _classify_window_regimes,
-    _deltas_to_orig_quantiles,
-    _ml_pred_df_to_scoreboard_panel,
     _plot_mode2_figure,
-    _resolve_pre_tcut_cv_folds,
-    _safe_range,
-    _scale_seq_stat_pre_split,
-    build_norne_monthly_causal_dataset,
-    calibrate_norne_cqr_aci,
-    fit_predict_norne_ml_split,
     run_mode2_rolling_benchmark,
-    simulate_monthly_correlated_cumulative_oil,
 )
+from volve.norne_rolling import _resolve_pre_tcut_cv_folds as _resolve_pre_tcut_cv_folds
+from volve.norne_rolling import _safe_range as _safe_range
+from volve.norne_rolling import _scale_seq_stat_pre_split as _scale_seq_stat_pre_split
+from volve.norne_rolling import build_norne_monthly_causal_dataset as build_norne_monthly_causal_dataset
+from volve.norne_rolling import calibrate_norne_cqr_aci as calibrate_norne_cqr_aci
+from volve.norne_rolling import fit_predict_norne_ml_split as fit_predict_norne_ml_split
+from volve.norne_rolling import simulate_monthly_correlated_cumulative_oil as simulate_monthly_correlated_cumulative_oil
+
+__all__ = [
+    "regenerate_norne_figures_from_cache",
+    "write_norne_summary_report",
+    "run_norne_benchmark",
+    "parse_args",
+    "main",
+]
+
 
 def regenerate_norne_figures_from_cache(
     norne_dir: Path | str = "outputs/norne",
@@ -96,11 +106,12 @@ def regenerate_norne_figures_from_cache(
 
 
 def write_norne_summary_report(
-    mode1_res: Dict[str, Any],
-    mode2_res: Dict[str, Any],
+    mode1_res: dict[str, Any],
+    mode2_res: dict[str, Any],
     per_well_cmp: pd.DataFrame,
     out_path: Path,
     t_cut: str,
+    obs: pd.DataFrame | None = None,
 ) -> None:
     sb1 = mode1_res["scoreboard_df"]
     sb2 = mode2_res["scoreboard_df"]
@@ -108,38 +119,68 @@ def write_norne_summary_report(
     obs_k = mode1_res["exact_obs_ksm3"]
 
     m1_cols = [
-        "case_name", "n_scored_wells", "n_wc_scored_wells", "n_wc_periods_total", "n_excluded_wells",
-        "oil_wape_continuous_pct", "oil_wape_vol_weighted_pct",
-        "active_only_oil_wape_all10_pct", "oil_mean_error_pct",
-        "wc_mae_continuous_pts", "wc_mean_error_pts",
-        "field_cum_oil_obs_ksm3", "field_cum_oil_err_pct", "total_runtime_sec",
+        "case_name",
+        "n_scored_wells",
+        "n_wc_scored_wells",
+        "n_wc_periods_total",
+        "n_excluded_wells",
+        "oil_wape_continuous_pct",
+        "oil_wape_vol_weighted_pct",
+        "active_only_oil_wape_all10_pct",
+        "oil_mean_error_pct",
+        "wc_mae_continuous_pts",
+        "wc_mean_error_pts",
+        "field_cum_oil_obs_ksm3",
+        "field_cum_oil_err_pct",
+        "total_runtime_sec",
     ]
     m2_cols = [
-        "horizon_months", "case_name", "n_wc_scored_wells", "n_wc_periods_total",
-        "oil_wape_continuous_pct", "oil_wape_vol_weighted_pct",
-        "active_only_oil_wape_all10_pct", "wc_mae_continuous_pts", "wc_mean_error_pts",
-        "field_cum_oil_obs_ksm3", "field_cum_oil_err_pct",
-        "oil_cov_cal_pct", "oil_cov_cal_active_pct", "wc_cov_cal_pct",
-        "oil_winkler_cal", "wc_winkler_cal", "max_oil_p10_cal",
-        "mc_p90_ksm3", "mc_p10_ksm3", "mc_p50_drift_pct", "mc_width_reduction_pct",
-        "mc_actual_in_band", "total_runtime_sec",
+        "horizon_months",
+        "case_name",
+        "n_wc_scored_wells",
+        "n_wc_periods_total",
+        "oil_wape_continuous_pct",
+        "oil_wape_vol_weighted_pct",
+        "active_only_oil_wape_all10_pct",
+        "wc_mae_continuous_pts",
+        "wc_mean_error_pts",
+        "field_cum_oil_obs_ksm3",
+        "field_cum_oil_err_pct",
+        "oil_cov_cal_pct",
+        "oil_cov_cal_active_pct",
+        "wc_cov_cal_pct",
+        "oil_winkler_cal",
+        "wc_winkler_cal",
+        "max_oil_p10_cal",
+        "mc_p90_ksm3",
+        "mc_p10_ksm3",
+        "mc_p50_drift_pct",
+        "mc_width_reduction_pct",
+        "mc_actual_in_band",
+        "total_runtime_sec",
     ]
     cv_cols = [
-        "horizon_months", "case_name", "n_wc_scored_wells", "n_wc_periods_total",
-        "oil_wape_continuous_pct", "oil_wape_vol_weighted_pct",
-        "active_only_oil_wape_all10_pct", "wc_mae_continuous_pts",
-        "wc_mean_error_pts", "field_cum_oil_err_pct",
+        "horizon_months",
+        "case_name",
+        "n_wc_scored_wells",
+        "n_wc_periods_total",
+        "oil_wape_continuous_pct",
+        "oil_wape_vol_weighted_pct",
+        "active_only_oil_wape_all10_pct",
+        "wc_mae_continuous_pts",
+        "wc_mean_error_pts",
+        "field_cum_oil_err_pct",
     ]
     d1_rows = per_well_cmp.loc[per_well_cmp["well"] == "D-1CH"]
 
     audit_by_h = mode2_res.get("mask_audit_by_h", {})
-    audit_lines: List[str] = [
+    audit_lines: list[str] = [
         "## Active-Transition Training Mask",
         "- `_build_norne_ml_split_masks()` restricts Mode 2 oil training and validation masks (`tr_oil_nn`, `va_oil_nn`, `tr_oil_gbr`) to active-to-active transitions (`oil_actual > 1.0` AND `anchor_oil > 1.0` Sm3/d), keeping `y_oil` aligned with the inverse delta clip (`[-8.5, 2.0]`) and the `tr_wc_*` masks. Model architecture (`hidden=32`), seeds `(42, 43, 44)`, hyperparameters, Mode 1, CQR+ACI, Portfolio MC, and the blind evaluation cohort (`15` months x `10` wells, `3450.4446 kSm3`) are evaluated on the full unfiltered blind test split.",
     ]
     if audit_by_h:
-        audit_rows: List[Dict[str, Any]] = []
-        for h_key in sorted(audit_by_h.keys()):
+        audit_rows: list[dict[str, Any]] = []
+        for h_key in sorted(audit_by_h):
             ba = audit_by_h[h_key].get("blind", {})
             for split_lbl in ("tr_oil_nn", "va_oil_nn", "tr_oil_gbr"):
                 audit_rows.append(
@@ -172,9 +213,20 @@ def write_norne_summary_report(
         bm = sorted(pd.to_datetime(sample_panel["month_start"], format="mixed").unique())
         n_blind_m = len(bm)
         bm_range = f"{pd.Timestamp(bm[0]).strftime('%Y-%m-%d')} .. {pd.Timestamp(bm[-1]).strftime('%Y-%m-%d')}"
+    elif obs is not None and not obs.empty and "month_start" in obs.columns:
+        obs_m = pd.to_datetime(obs["month_start"], format="mixed")
+        blind_m = sorted(obs_m[obs_m >= pd.Timestamp(t_cut)].unique())
+        if blind_m:
+            n_blind_m = len(blind_m)
+            bm_range = (
+                f"{pd.Timestamp(blind_m[0]).strftime('%Y-%m-%d')} .. {pd.Timestamp(blind_m[-1]).strftime('%Y-%m-%d')}"
+            )
+        else:
+            n_blind_m = 0
+            bm_range = f"{t_cut} .. {pd.Timestamp(obs_m.max()).strftime('%Y-%m-%d')}"
     else:
-        n_blind_m = 15
-        bm_range = f"{t_cut} .. 2006-11-01"
+        n_blind_m = 0
+        bm_range = f"{t_cut} .. unknown"
     lines = [
         "# Norne Head-to-Head Benchmark Summary",
         f"- **Branch:** `main` | **T_cut:** `{t_cut}` (`{n_blind_m}` blind months `{bm_range}`)",
@@ -196,7 +248,21 @@ def write_norne_summary_report(
         *audit_lines,
         "",
         "## Highlight: `D-1CH` Water-Cut Recovery (OPM Flow vs Analytical Physics vs ML)",
-        "```text\n" + d1_rows[["mode", "case_name", "oil_wape_pct", "wc_mae_pts", "obs_mean_wc_pct", "pred_mean_wc_pct", "cum_oil_err_pct"]].round(2).to_string(index=False) + "\n```",
+        "```text\n"
+        + d1_rows[
+            [
+                "mode",
+                "case_name",
+                "oil_wape_pct",
+                "wc_mae_pts",
+                "obs_mean_wc_pct",
+                "pred_mean_wc_pct",
+                "cum_oil_err_pct",
+            ]
+        ]
+        .round(2)
+        .to_string(index=False)
+        + "\n```",
         "",
         "## Limitations",
         "- **Open-Loop Shut-In Blindness:** Mode 1 models (`OPM`, `CRMP+Koval`, `Arps DCA`, `Naive`) have zero knowledge of post-`T_cut` operational shut-ins (`B-1H` active only 2/15 mo, `E-2AH` 6/15 mo, `D-4AH` 8/15 mo), inflating unweighted macro All-10 Oil WAPE across every open-loop method.",
@@ -205,16 +271,16 @@ def write_norne_summary_report(
         "- **Deck Artifact (`E-3CH`):** `NORNE_ATW2013.DATA` enforces an atmospheric `1.01325 bara` BHP floor on `E-3CH`.",
         f"- **Compute Context:** OPM Flow runtimes reflect 4-rank CPU High-RAM Colab (`{h_t:.2f}s` history checkpoint + `{r_lo:.2f}–{r_hi:.2f}s` restarts); CRMP+Koval and Mode 2 ML runtimes reflect local Windows GTX 1650.",
     ]
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text("\n".join(lines) + "\n", out_path, encoding="utf-8")
 
 
 def run_norne_benchmark(
     norne_dir: Path | str = "outputs/norne",
-    raw_summary_csv: Optional[Path | str] = None,
+    raw_summary_csv: Path | str | None = None,
     t_cut: str = NORNE_TCUT,
     seeds: Sequence[int] = (42, 43, 44),
     max_epochs: int = 60,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Execute complete Norne Mode 1 + Mode 2 benchmark and export all deliverables."""
     out_dir = Path(norne_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -224,31 +290,38 @@ def run_norne_benchmark(
     mode2_res = run_mode2_rolling_benchmark(obs, inj, horizons=(1, 3), t_cut=t_cut, seeds=seeds, max_epochs=max_epochs)
 
     # Export clean CSVs
-    mode1_res["scoreboard_df"].to_csv(out_dir / "open_loop_scoreboard.csv", index=False)
-    mode2_res["cv_df"].to_csv(out_dir / "rolling_cv_scoreboard.csv", index=False)
-    mode2_res["scoreboard_df"].to_csv(out_dir / "rolling_scoreboard.csv", index=False)
+    atomic_write_csv(mode1_res["scoreboard_df"], out_dir / "open_loop_scoreboard.csv", index=False)
+    atomic_write_csv(mode2_res["cv_df"], out_dir / "rolling_cv_scoreboard.csv", index=False)
+    atomic_write_csv(mode2_res["scoreboard_df"], out_dir / "rolling_scoreboard.csv", index=False)
 
     pw1 = mode1_res["per_well_df"].copy()
     pw1["mode"] = "mode1_open_loop"
     pw2 = mode2_res["per_well_df"].copy()
     pw2["mode"] = pw2["horizon_months"].apply(lambda h: f"mode2_rolling_h{int(h)}m")
     per_well_cmp = pd.concat([pw1, pw2], ignore_index=True)
-    per_well_cmp.to_csv(out_dir / "per_well_comparison.csv", index=False)
+    atomic_write_csv(per_well_cmp, out_dir / "per_well_comparison.csv", index=False)
 
     # Figures
     _plot_mode1_figure(obs, mode1_res, mode2_res, out_dir / "open_loop_opm_vs_crmp.png", pd.Timestamp(t_cut))
     _plot_mode2_figure(mode1_res, mode2_res, out_dir / "rolling_cqr_and_runtime.png")
 
     # Summary report
-    write_norne_summary_report(mode1_res, mode2_res, per_well_cmp, out_dir / "summary_report.md", t_cut=t_cut)
+    write_norne_summary_report(
+        mode1_res,
+        mode2_res,
+        per_well_cmp,
+        out_dir / "summary_report.md",
+        t_cut=t_cut,
+        obs=obs,
+    )
 
     return {"mode1": mode1_res, "mode2": mode2_res, "per_well_cmp": per_well_cmp}
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None, prog: str | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the Norne Mode 1 + Mode 2 benchmark runner."""
     parser = argparse.ArgumentParser(
-        description="Run the Norne head-to-head benchmark (Mode 1 open-loop + Mode 2 rolling monthly)."
+        prog=prog, description="Run the Norne head-to-head benchmark (Mode 1 open-loop + Mode 2 rolling monthly)."
     )
     parser.add_argument(
         "--norne-dir",
@@ -281,9 +354,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> None:
+def main(argv: Sequence[str] | None = None, prog: str | None = None) -> None:
     """CLI entrypoint for `python -m volve.norne_benchmark`."""
-    args = parse_args(argv)
+    args = parse_args(argv, prog=prog)
     t_start = time.perf_counter()
     run_norne_benchmark(
         norne_dir=args.norne_dir,

@@ -35,7 +35,6 @@ def _make_synthetic_norne_monthly(
     months = pd.date_range(start=start_m, periods=n_months, freq="MS")
     days_arr = np.array([float(m.days_in_month) for m in months], dtype=np.float64)
 
-    inj_wells = ["INJ-1", "INJ-2"]
     inj_rows = []
     for t, m in enumerate(months):
         w1 = 4000.0 + 500.0 * np.sin(t / 4.0)
@@ -94,7 +93,9 @@ def test_causal_window_alignment_h1_and_h3() -> None:
     crmp = MonthlyCRMPKovalModel().fit(obs_df, inj_df, eval_wells=wells, fit_cutoff=t_cut)
 
     for H in (1, 3):
-        ds = build_norne_monthly_causal_dataset(obs_df, inj_df, wells, horizon_months=H, crmp_model=crmp, seq_len=6, regime_map=rmap)
+        ds = build_norne_monthly_causal_dataset(
+            obs_df, inj_df, wells, horizon_months=H, crmp_model=crmp, seq_len=6, regime_map=rmap
+        )
         meta = ds["meta_df"]
         assert not meta.empty
         for r in meta.itertuples(index=False):
@@ -123,11 +124,17 @@ def test_zero_leakage_pre_tcut_fit_invariance() -> None:
             inj_pert.loc[m_i, col] = 88888.0
 
     # 1. Mode 1 pre-T_cut predictions (naive, DCA, CRMP+Koval frozen_inj) MUST be bit-for-bit invariant
-    r_clean = run_mode1_open_loop_benchmark(obs_df, inj_df, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1",), t_cut=t_cut, regime_map=rmap)
-    r_pert = run_mode1_open_loop_benchmark(obs_pert, inj_pert, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1",), t_cut=t_cut, regime_map=rmap)
+    r_clean = run_mode1_open_loop_benchmark(
+        obs_df, inj_df, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1",), t_cut=t_cut, regime_map=rmap
+    )
+    r_pert = run_mode1_open_loop_benchmark(
+        obs_pert, inj_pert, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1",), t_cut=t_cut, regime_map=rmap
+    )
 
     for cname in ("naive_frozen_tcut", "arps_dca_open_loop", "crmp_koval_open_loop_frozen_inj"):
-        pd.testing.assert_frame_equal(r_clean["pred_panels"][cname], r_pert["pred_panels"][cname], atol=1e-12, rtol=1e-12)
+        pd.testing.assert_frame_equal(
+            r_clean["pred_panels"][cname], r_pert["pred_panels"][cname], atol=1e-12, rtol=1e-12
+        )
 
     # 2. MonthlyCRMPKovalModel fitted parameters MUST be identical
     for w in wells:
@@ -140,9 +147,15 @@ def test_zero_leakage_pre_tcut_fit_invariance() -> None:
             assert p1.f_weights[iw] == pytest.approx(p2.f_weights[iw], abs=1e-12)
 
     # 3. Pre-split scalers MUST be bit-for-bit invariant to post-T_cut perturbation
-    ds1 = build_norne_monthly_causal_dataset(obs_df, inj_df, wells, horizon_months=1, crmp_model=r_clean["crmp_model"], regime_map=rmap)
-    ds2 = build_norne_monthly_causal_dataset(obs_pert, inj_pert, wells, horizon_months=1, crmp_model=r_pert["crmp_model"], regime_map=rmap)
-    tr_mask = (ds1["meta_df"]["target_date"] < t_cut_ts).to_numpy(dtype=bool) & ds1["meta_df"]["has_started"].to_numpy(dtype=bool)
+    ds1 = build_norne_monthly_causal_dataset(
+        obs_df, inj_df, wells, horizon_months=1, crmp_model=r_clean["crmp_model"], regime_map=rmap
+    )
+    ds2 = build_norne_monthly_causal_dataset(
+        obs_pert, inj_pert, wells, horizon_months=1, crmp_model=r_pert["crmp_model"], regime_map=rmap
+    )
+    tr_mask = (ds1["meta_df"]["target_date"] < t_cut_ts).to_numpy(dtype=bool) & ds1["meta_df"]["has_started"].to_numpy(
+        dtype=bool
+    )
     _, _, sq1, st1 = _scale_seq_stat_pre_split(ds1["X_seq"], ds1["X_stat"], tr_mask, ds1["n_cont_stat"])
     _, _, sq2, st2 = _scale_seq_stat_pre_split(ds2["X_seq"], ds2["X_stat"], tr_mask, ds2["n_cont_stat"])
     np.testing.assert_allclose(sq1.mean_, sq2.mean_, atol=1e-12)
@@ -154,7 +167,9 @@ def test_zero_leakage_pre_tcut_fit_invariance() -> None:
 def test_exact_obs_conservation_mode1_and_guard() -> None:
     obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42)
     t_cut = "2005-09-01"
-    res = run_mode1_open_loop_benchmark(obs_df, inj_df, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1", "EX-2"), t_cut=t_cut, regime_map=rmap)
+    res = run_mode1_open_loop_benchmark(
+        obs_df, inj_df, opm_dir=None, eval_wells=wells, excluded_wells=("EX-1", "EX-2"), t_cut=t_cut, regime_map=rmap
+    )
     sb = res["scoreboard_df"]
     assert (sb["n_excluded_wells"] == 2).all()
     exact_k = assert_norne_obs_conservation(sb, obs_df, eval_wells=wells, t_cut=t_cut, tol_ksm3=1e-3)
@@ -176,11 +191,19 @@ def test_non_crossing_quantiles_and_cqr_aci_h_month_delay() -> None:
     crmp = MonthlyCRMPKovalModel().fit(obs_df, inj_df, eval_wells=wells, fit_cutoff=t_cut_ts)
 
     for H in (1, 3):
-        ds = build_norne_monthly_causal_dataset(obs_df, inj_df, wells, horizon_months=H, crmp_model=crmp, seq_len=6, regime_map=rmap)
+        ds = build_norne_monthly_causal_dataset(
+            obs_df, inj_df, wells, horizon_months=H, crmp_model=crmp, seq_len=6, regime_map=rmap
+        )
         ml = fit_predict_norne_ml_split(
-            ds, train_end_excl=t_cut_ts, val_start=val_start_ts,
-            test_start=t_cut_ts, test_end_incl=test_end_ts,
-            horizon_months=H, seeds=(42,), max_epochs=8, device=torch.device("cpu"),
+            ds,
+            train_end_excl=t_cut_ts,
+            val_start=val_start_ts,
+            test_start=t_cut_ts,
+            test_end_incl=test_end_ts,
+            horizon_months=H,
+            seeds=(42,),
+            max_epochs=8,
+            device=torch.device("cpu"),
         )
         for mn, pdf in ml["preds"].items():
             # Raw non-crossing & bounds
@@ -218,8 +241,7 @@ def test_non_crossing_quantiles_and_cqr_aci_h_month_delay() -> None:
 
 
 def test_monthly_portfolio_mc_conservation_and_no_leakage() -> None:
-    obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42)
-    t_cut_ts = pd.Timestamp("2005-09-01")
+    _obs_df, _inj_df, wells, _rmap = _make_synthetic_norne_monthly(n_months=42)
     oof_months = pd.date_range("2004-09-01", "2005-08-01", freq="MS")
     pred_months = pd.date_range("2005-09-01", "2006-08-01", freq="MS")
 
@@ -360,7 +382,7 @@ def test_monthly_portfolio_mc_adversarial_wide_band_no_p50_collapse() -> None:
     oof_rows = []
     for wi, w in enumerate(wells):
         for ti, m in enumerate(oof_months):
-            is_shutin = (wi == 2 and ti in (2, 3, 4))
+            is_shutin = wi == 2 and ti in (2, 3, 4)
             act = 0.0 if is_shutin else 1000.0 * (1.0 + 0.08 * np.sin(ti + wi))
             oof_rows.append(
                 {
@@ -434,10 +456,17 @@ def test_monthly_crmp_koval_convergence_and_zero_injection() -> None:
     from volve.physics import _crm_exp_filter
 
     tau_true = 3.0
-    a = np.exp(-1.0 / tau_true)
-    q_w1 = 4000.0 * np.exp(-np.arange(48) / tau_true) + 0.55 * _crm_exp_filter(i1, tau_true) + 0.05 * _crm_exp_filter(i2, tau_true)
+    q_w1 = (
+        4000.0 * np.exp(-np.arange(48) / tau_true)
+        + 0.55 * _crm_exp_filter(i1, tau_true)
+        + 0.05 * _crm_exp_filter(i2, tau_true)
+    )
     q_w1 = np.clip(q_w1 + rng.normal(0.0, 80.0, size=48), 50.0, None)
-    q_w2 = 2500.0 * np.exp(-np.arange(48) / tau_true) + 0.05 * _crm_exp_filter(i1, tau_true) + 0.50 * _crm_exp_filter(i2, tau_true)
+    q_w2 = (
+        2500.0 * np.exp(-np.arange(48) / tau_true)
+        + 0.05 * _crm_exp_filter(i1, tau_true)
+        + 0.50 * _crm_exp_filter(i2, tau_true)
+    )
     q_w2 = np.clip(q_w2 + rng.normal(0.0, 80.0, size=48), 50.0, None)
     obs_rows = []
     for w, q_arr in (("P-1", q_w1), ("P-2", q_w2)):
@@ -507,10 +536,10 @@ def test_mode2_wc_scored_wells_parity_baselines_vs_ml() -> None:
         sub = sb.loc[sb["horizon_months"] == H]
         assert len(sub) == 7
         assert set(sub["n_wc_scored_wells"].unique()) == {len(wells)}, (
-            f"H={H}: mismatched n_wc_scored_wells={sub[['case_name','n_wc_scored_wells']].to_dict('records')}"
+            f"H={H}: mismatched n_wc_scored_wells={sub[['case_name', 'n_wc_scored_wells']].to_dict('records')}"
         )
         assert sub["n_wc_periods_total"].nunique() == 1, (
-            f"H={H}: mismatched n_wc_periods_total={sub[['case_name','n_wc_periods_total']].to_dict('records')}"
+            f"H={H}: mismatched n_wc_periods_total={sub[['case_name', 'n_wc_periods_total']].to_dict('records')}"
         )
 
 
@@ -576,6 +605,7 @@ def test_norne_cli_help_parse_args_and_runtime_warning(tmp_path) -> None:
 def test_norne_plot_without_opm_and_report_custom_dir_and_tcut(tmp_path) -> None:
     """Verify _plot_mode1_figure works without OPM CSVs and summary_report honors --norne-dir & --t-cut."""
     from pathlib import Path
+
     from volve.norne_benchmark import (
         _plot_mode1_figure,
         load_norne_panels,
@@ -602,9 +632,17 @@ def test_norne_plot_without_opm_and_report_custom_dir_and_tcut(tmp_path) -> None
     sb2_stub = m1["scoreboard_df"].head(1).copy()
     sb2_stub["horizon_months"] = 1
     for col in (
-        "oil_cov_cal_pct", "oil_cov_cal_active_pct", "wc_cov_cal_pct",
-        "oil_winkler_cal", "wc_winkler_cal", "max_oil_p10_cal",
-        "mc_p90_ksm3", "mc_p10_ksm3", "mc_p50_drift_pct", "mc_width_reduction_pct", "mc_actual_in_band",
+        "oil_cov_cal_pct",
+        "oil_cov_cal_active_pct",
+        "wc_cov_cal_pct",
+        "oil_winkler_cal",
+        "wc_winkler_cal",
+        "max_oil_p10_cal",
+        "mc_p90_ksm3",
+        "mc_p10_ksm3",
+        "mc_p50_drift_pct",
+        "mc_width_reduction_pct",
+        "mc_actual_in_band",
     ):
         sb2_stub[col] = np.nan
     pw_cmp = m1["per_well_df"].copy()

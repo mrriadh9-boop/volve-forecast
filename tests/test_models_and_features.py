@@ -274,9 +274,17 @@ def test_single_target_train_and_checkpoint_reload_parity(tmp_path, cls):
     m = cls(X_seq.shape[2], st_all.shape[1], hidden=16, n_q=3, monotonic_quantiles=True)
     m, _ = train_torch_model(
         m,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m, 0], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m, 0],
-        cfg, device=device, is_quantile=True, seed=42,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m, 0],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m, 0],
+        cfg,
+        device=device,
+        is_quantile=True,
+        seed=42,
     )
     p1, _ = predict_torch_model(m, X_seq[va_m], st_all[va_m], device)
     assert p1.shape == (int(va_m.sum()), 3)
@@ -629,6 +637,7 @@ def test_bounded_wc_residual_head_ood_monotonic_and_checkpoint_roundtrip(tmp_pat
 def test_pre_instantiation_seeding_resume_invariance(tmp_path, family):
     """Training seeds (42, 43) cold must produce bit-for-bit identical seed 43 as resuming seed 42."""
     import shutil
+
     from volve.cli import _train_or_resume_torch
     from volve.config import PipelineConfig
 
@@ -659,33 +668,81 @@ def test_pre_instantiation_seeding_resume_invariance(tmp_path, family):
     # Cold run: train seed 42 then seed 43 in the same process
     cfg.paths.models_dir = cold_dir
     _train_or_resume_torch(
-        cold_dir / f"{family}_seed42.pt", _builder,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m],
-        cfg, device, 42, exp_meta, resume=False, sync_dir=None, is_conv=(family == "tcn"),
+        cold_dir / f"{family}_seed42.pt",
+        _builder,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device,
+        42,
+        exp_meta,
+        resume=False,
+        sync_dir=None,
+        is_conv=(family == "tcn"),
     )
     m43_cold, _, _ = _train_or_resume_torch(
-        cold_dir / f"{family}_seed43.pt", _builder,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m],
-        cfg, device, 43, exp_meta, resume=False, sync_dir=None, is_conv=(family == "tcn"),
+        cold_dir / f"{family}_seed43.pt",
+        _builder,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device,
+        43,
+        exp_meta,
+        resume=False,
+        sync_dir=None,
+        is_conv=(family == "tcn"),
     )
 
     # Resume run: copy seed 42 checkpoint, resume seed 42, train only seed 43
     shutil.copy2(cold_dir / f"{family}_seed42.pt", res_dir / f"{family}_seed42.pt")
     cfg.paths.models_dir = res_dir
     _, _, resumed42 = _train_or_resume_torch(
-        res_dir / f"{family}_seed42.pt", _builder,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m],
-        cfg, device, 42, exp_meta, resume=True, sync_dir=None, is_conv=(family == "tcn"),
+        res_dir / f"{family}_seed42.pt",
+        _builder,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device,
+        42,
+        exp_meta,
+        resume=True,
+        sync_dir=None,
+        is_conv=(family == "tcn"),
     )
     assert resumed42 is True
     m43_res, _, resumed43 = _train_or_resume_torch(
-        res_dir / f"{family}_seed43.pt", _builder,
-        X_seq[tr_m], st_all[tr_m], Y[tr_m], w_all[tr_m],
-        X_seq[va_m], st_all[va_m], Y[va_m],
-        cfg, device, 43, exp_meta, resume=True, sync_dir=None, is_conv=(family == "tcn"),
+        res_dir / f"{family}_seed43.pt",
+        _builder,
+        X_seq[tr_m],
+        st_all[tr_m],
+        Y[tr_m],
+        w_all[tr_m],
+        X_seq[va_m],
+        st_all[va_m],
+        Y[va_m],
+        cfg,
+        device,
+        43,
+        exp_meta,
+        resume=True,
+        sync_dir=None,
+        is_conv=(family == "tcn"),
     )
     assert resumed43 is False
 
@@ -694,3 +751,193 @@ def test_pre_instantiation_seeding_resume_invariance(tmp_path, family):
     p_cold, _ = predict_torch_model(m43_cold, X_seq[va_m], st_all[va_m], device)
     p_res, _ = predict_torch_model(m43_res, X_seq[va_m], st_all[va_m], device)
     np.testing.assert_array_equal(p_cold, p_res)
+
+
+def test_tcn_seq_len_1_singleton_trailing_batch_no_batchnorm_crash():
+    rng = np.random.default_rng(11)
+    cfg = ModelConfig(max_epochs=1, batch_size=8, use_amp=False)
+    n_tr = cfg.batch_size + 1  # triggers trailing batch of size 1
+    n_va = 4
+    X_tr = rng.normal(size=(n_tr, 1, 5)).astype(np.float32)
+    s_tr = rng.normal(size=(n_tr, 3)).astype(np.float32)
+    y_tr = rng.normal(size=(n_tr, 2)).astype(np.float32)
+    w_tr = np.ones(n_tr, dtype=np.float32)
+    X_va = rng.normal(size=(n_va, 1, 5)).astype(np.float32)
+    s_va = rng.normal(size=(n_va, 3)).astype(np.float32)
+    y_va = rng.normal(size=(n_va, 2)).astype(np.float32)
+
+    torch.manual_seed(0)
+    m = QuantileMultiWellTCN(n_seq_feats=5, n_static_feats=3, hidden=8)
+    _, info = train_torch_model(
+        m,
+        X_tr,
+        s_tr,
+        y_tr,
+        w_tr,
+        X_va,
+        s_va,
+        y_va,
+        cfg,
+        device=torch.device("cpu"),
+        is_quantile=True,
+        seed=42,
+    )
+    assert np.isfinite(info["best_val_loss"])
+
+
+@pytest.mark.parametrize(
+    "cls,expected_shape",
+    [
+        (QuantileMultiWellGRU, (0, 2, 3)),
+        (QuantileMultiWellTCN, (0, 2, 3)),
+        (SingleTargetQuantileGRU, (0, 3)),
+        (SingleTargetQuantileTCN, (0, 3)),
+        (MultiWellGRU, (0, 2)),
+    ],
+)
+def test_predict_torch_model_empty_inputs(cls, expected_shape):
+    m = cls(5, 3, hidden=8)
+    x_empty = np.empty((0, 4, 5), dtype=np.float32)
+    s_empty = np.empty((0, 3), dtype=np.float32)
+    preds, ms = predict_torch_model(m, x_empty, s_empty, torch.device("cpu"))
+    assert preds.shape == expected_shape
+    assert preds.dtype == np.float32
+    assert ms == 0.0
+
+
+def test_norne_open_loop_type_hints_resolve():
+    import inspect
+    import typing
+
+    import volve.norne_open_loop as norne_open_loop
+
+    checked = 0
+    for _name, obj in inspect.getmembers(norne_open_loop, inspect.isfunction):
+        if obj.__module__ != norne_open_loop.__name__:
+            continue
+        ann = getattr(obj, "__annotations__", {})
+        if any("dt.date" in str(v) for v in ann.values()):
+            hints = typing.get_type_hints(obj)
+            assert hints
+            checked += 1
+    for _cname, cls in inspect.getmembers(norne_open_loop, inspect.isclass):
+        if cls.__module__ != norne_open_loop.__name__:
+            continue
+        for _mname, meth in inspect.getmembers(cls, inspect.isfunction):
+            ann = getattr(meth, "__annotations__", {})
+            if any("dt.date" in str(v) for v in ann.values()):
+                hints = typing.get_type_hints(meth)
+                assert hints
+                checked += 1
+    assert checked >= 4
+
+
+def test_run_cv_model_family_wc_residual_bound():
+    import inspect
+
+    from volve import cv
+    from volve.config import PipelineConfig
+
+    sig = inspect.signature(cv._run_cv_model_family)
+    assert "wc_residual_bound" in sig.parameters
+    assert sig.parameters["wc_residual_bound"].default is None
+
+    ds = _synth_dataset(n=120)
+    ds.meta["koval_wc_pred"] = np.clip(0.45 + 0.02 * np.sin(np.arange(len(ds.meta))), 0.1, 0.9)
+    tr_m = np.arange(len(ds.meta)) < 90
+    va_m = ~tr_m
+    fold = {
+        "fold": 1,
+        "val_start": ds.meta.loc[va_m, "target_date"].min().strftime("%Y-%m-%d"),
+        "val_end": (ds.meta.loc[va_m, "target_date"].max() + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+        "es_start": ds.meta.loc[tr_m, "target_date"].iloc[60].strftime("%Y-%m-%d"),
+        "outer_tr": tr_m,
+        "inner_tr": tr_m,
+        "inner_es": tr_m,
+        "val_m": va_m,
+    }
+    cfg = PipelineConfig()
+    bound = 0.10
+    res = cv._run_cv_model_family(
+        ds,
+        [fold],
+        cfg,
+        torch.device("cpu"),
+        target_mode="median_log1p",
+        model_type="gbr",
+        wc_target_mode="koval_residual_bounded",
+        wc_residual_bound=bound,
+    )
+    assert len(res) == 1
+    wc_diff = np.abs(
+        res[0]["df"]["wc_P50_mid"].to_numpy(dtype=np.float64)
+        - res[0]["meta_va"]["koval_wc_pred"].to_numpy(dtype=np.float64)
+    )
+    assert np.all(wc_diff <= bound + 1e-6)
+
+
+def test_wc_residual_bound_and_wc_blend_weights_forwarding(monkeypatch, tmp_path):
+    import inspect
+
+    from volve import backtest, cv
+    from volve.config import PipelineConfig
+
+    assert "wc_residual_bound" in inspect.signature(cv.run_blend_permutation_importance).parameters
+    assert "wc_residual_bound" in inspect.signature(cv.run_permutation_importance).parameters
+
+    ds = _synth_dataset(n=120)
+    ds.meta["target_date"] = pd.date_range("2014-01-01", periods=120, freq="D")
+    ds.meta["win_end_date"] = ds.meta["target_date"] - pd.Timedelta(days=90)
+    ds.meta["lag_date"] = ds.meta["target_date"] - pd.Timedelta(days=90)
+    ds.meta["koval_wc_pred"] = 0.45
+
+    cfg = PipelineConfig()
+    cfg.paths.models_dir = tmp_path / "models"
+    cfg.paths.tables_dir = tmp_path / "tables"
+    cfg.paths.figures_dir = tmp_path / "figures"
+    cfg.features.horizon_days = 90
+    cfg.features.feature_set = "v1_baseline"
+    cfg.model.decoupled_targets = False
+    cfg.model.blend_gru_weight = 0.5
+    cfg.model.blend_tcn_weight = 0.3
+    cfg.model.blend_gbr_weight = 0.2
+    cfg.model.h90_feature_set = "v1_baseline"
+    cfg.model.h90_wc_blend_weights = (0.1, 0.2, 0.7)
+
+    captured_wc_weights = []
+    orig_blend = backtest.blend_quantile_predictions
+
+    def _spy_blend(preds_list, weights, wc_weights=None):
+        captured_wc_weights.append(None if wc_weights is None else tuple(wc_weights))
+        return orig_blend(preds_list, weights, wc_weights=wc_weights)
+
+    class _DummyGBR:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fit(self, X, Y, **kwargs):
+            return self
+
+        def predict(self, X):
+            return np.zeros((len(X), 2, 3), dtype=np.float32)
+
+    monkeypatch.setattr(backtest, "build_horizon_dataset", lambda *a, **kw: ds)
+    monkeypatch.setattr(backtest, "train_torch_model", lambda m, *a, **kw: (m, {"best_val_loss": 0.0}))
+    monkeypatch.setattr(
+        backtest,
+        "predict_torch_model",
+        lambda m, x, s, d, **kw: (np.zeros((len(x), 2, 3), dtype=np.float32), 0.0),
+    )
+    monkeypatch.setattr(backtest, "PooledQuantileHistGBR", _DummyGBR)
+    monkeypatch.setattr(backtest, "blend_quantile_predictions", _spy_blend)
+
+    backtest.run_multi_origin_backtest(
+        prod_all=pd.DataFrame(),
+        field_wi_df=pd.DataFrame(),
+        inj_df=None,
+        cfg=cfg,
+        smoke=True,
+        origins=[("2014-04-01", "2014-04-20", False)],
+    )
+    assert captured_wc_weights, "Expected blend_quantile_predictions to be called"
+    assert all(w == (0.1, 0.2, 0.7) for w in captured_wc_weights)

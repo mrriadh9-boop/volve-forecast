@@ -16,10 +16,10 @@ from volve.evaluation import (
     predict_bundle_quantiles,
 )
 from volve.features import (
-    PreCutoffScaler,
     V3_CRM_SEQ_NAMES,
     V3_CRM_STATIC_NAMES,
     V3_CRM_TAB_COLS,
+    PreCutoffScaler,
     build_horizon_dataset,
     build_target_feature_slices,
     make_targets,
@@ -61,17 +61,13 @@ def _make_synthetic_crmp_fixture(
     # Distinct uncorrelated injection schedules so f_ij and tau_j are strongly identifiable
     t = np.arange(n, dtype=np.float64)
     inj_f4 = np.clip(
-        4000.0
-        + 1800.0 * np.sin(2.0 * np.pi * t / 110.0)
-        + 1200.0 * ((t // 45) % 2 == 0).astype(np.float64),
+        4000.0 + 1800.0 * np.sin(2.0 * np.pi * t / 110.0) + 1200.0 * ((t // 45) % 2 == 0).astype(np.float64),
         0.0,
         None,
     )
     inj_f4[200:230] = 0.0
     inj_f5 = np.clip(
-        3500.0
-        + 1600.0 * np.cos(2.0 * np.pi * t / 73.0)
-        + 1400.0 * ((t // 31) % 2 == 1).astype(np.float64),
+        3500.0 + 1600.0 * np.cos(2.0 * np.pi * t / 73.0) + 1400.0 * ((t // 31) % 2 == 1).astype(np.float64),
         0.0,
         None,
     )
@@ -249,8 +245,13 @@ def test_physics_strict_zero_leakage_future_perturbation(horizon_days):
     kov_1 = KovalFractionalFlowModel().fit(prod_1, crmp_1, inj_1, fit_cutoff=cutoff_str)
     feat_1 = compute_crmp_features(prod_1, inj_1, crmp_1, kov_1, horizon_days=horizon_days)
     ds_1 = build_horizon_dataset(
-        prod_1, wi_1, horizon_days=horizon_days, feature_set="v3_crm_physics",
-        inj_df=inj_1, crmp_model=crmp_1, koval_model=kov_1,
+        prod_1,
+        wi_1,
+        horizon_days=horizon_days,
+        feature_set="v3_crm_physics",
+        inj_df=inj_1,
+        crmp_model=crmp_1,
+        koval_model=kov_1,
     )
 
     # Missing both fitted models and explicit cutoff must raise ValueError
@@ -261,8 +262,13 @@ def test_physics_strict_zero_leakage_future_perturbation(horizon_days):
     raw_mut = raw.copy()
     fut = raw_mut["DATEPRD"] > t0
     for col in (
-        "BORE_OIL_VOL", "BORE_WAT_VOL", "BORE_WI_VOL",
-        "AVG_DOWNHOLE_PRESSURE", "AVG_WHP_P", "AVG_WHT_P", "AVG_CHOKE_SIZE_P",
+        "BORE_OIL_VOL",
+        "BORE_WAT_VOL",
+        "BORE_WI_VOL",
+        "AVG_DOWNHOLE_PRESSURE",
+        "AVG_WHP_P",
+        "AVG_WHT_P",
+        "AVG_CHOKE_SIZE_P",
     ):
         raw_mut.loc[fut, col] = raw_mut.loc[fut, col].fillna(0.0) + rng.uniform(500.0, 5000.0, size=int(fut.sum()))
 
@@ -273,8 +279,13 @@ def test_physics_strict_zero_leakage_future_perturbation(horizon_days):
     kov_2 = KovalFractionalFlowModel().fit(prod_2, crmp_2, inj_2, fit_cutoff=cutoff_str)
     feat_2 = compute_crmp_features(prod_2, inj_2, crmp_2, kov_2, horizon_days=horizon_days)
     ds_2 = build_horizon_dataset(
-        prod_2, wi_2, horizon_days=horizon_days, feature_set="v3_crm_physics",
-        inj_df=inj_2, crmp_model=crmp_2, koval_model=kov_2,
+        prod_2,
+        wi_2,
+        horizon_days=horizon_days,
+        feature_set="v3_crm_physics",
+        inj_df=inj_2,
+        crmp_model=crmp_2,
+        koval_model=kov_2,
     )
 
     # Fitted parameters must be bit-for-bit identical
@@ -312,8 +323,12 @@ def test_asymmetric_decoupled_slices_forward_parity_and_wc_physreg(tmp_path):
     prod = prepare_producer_daily(raw, excluded_producers=("15/9-F-5",))
 
     ds = build_horizon_dataset(
-        prod, wi, horizon_days=30, feature_set="v3_crm_physics",
-        inj_df=inj, physics_fit_cutoff="2015-03-01",
+        prod,
+        wi,
+        horizon_days=30,
+        feature_set="v3_crm_physics",
+        inj_df=inj,
+        physics_fit_cutoff="2015-03-01",
     )
     for col in V3_CRM_SEQ_NAMES:
         assert col in ds.seq_feature_names
@@ -330,9 +345,13 @@ def test_asymmetric_decoupled_slices_forward_parity_and_wc_physreg(tmp_path):
     Y = make_targets(ds.meta, "median_log1p")
 
     slices = build_target_feature_slices(
-        ds.seq_feature_names, ds.static_feature_names, len(scaler.well_names),
-        list(ds.X_tab.columns), pruning_preset="none",
-        oil_pruning_preset="prune_moderate", wc_pruning_preset="none",
+        ds.seq_feature_names,
+        ds.static_feature_names,
+        len(scaler.well_names),
+        list(ds.X_tab.columns),
+        pruning_preset="none",
+        oil_pruning_preset="prune_moderate",
+        wc_pruning_preset="none",
     )
     assert slices["oil"].pruning_preset == "prune_moderate"
     assert slices["wc"].pruning_preset == "none"
@@ -350,22 +369,46 @@ def test_asymmetric_decoupled_slices_forward_parity_and_wc_physreg(tmp_path):
     torch.manual_seed(0)
     m_oil = SingleTargetQuantileGRU(xs_o.shape[2], st_o.shape[1], hidden=16, monotonic_quantiles=True)
     m_oil, _ = train_torch_model(
-        m_oil, xs_o[tr_m], st_o[tr_m], Y[tr_m, 0], w_all[tr_m],
-        xs_o[va_m], st_o[va_m], Y[va_m, 0], cfg, device=device, seed=42, target_kind="oil",
+        m_oil,
+        xs_o[tr_m],
+        st_o[tr_m],
+        Y[tr_m, 0],
+        w_all[tr_m],
+        xs_o[va_m],
+        st_o[va_m],
+        Y[va_m, 0],
+        cfg,
+        device=device,
+        seed=42,
+        target_kind="oil",
     )
     m_wc = SingleTargetQuantileGRU(xs_w.shape[2], st_w.shape[1], hidden=16, monotonic_quantiles=False)
     m_wc, _ = train_torch_model(
-        m_wc, xs_w[tr_m], st_w[tr_m], Y[tr_m, 1], w_all[tr_m],
-        xs_w[va_m], st_w[va_m], Y[va_m, 1], cfg, device=device, seed=1042,
-        wc_physics_reg_weight=2.0, wc_physics_drop_tol=0.05, target_kind="wc",
+        m_wc,
+        xs_w[tr_m],
+        st_w[tr_m],
+        Y[tr_m, 1],
+        w_all[tr_m],
+        xs_w[va_m],
+        st_w[va_m],
+        Y[va_m, 1],
+        cfg,
+        device=device,
+        seed=1042,
+        wc_physics_reg_weight=2.0,
+        wc_physics_drop_tol=0.05,
+        target_kind="wc",
     )
     tcn_oil = SingleTargetQuantileTCN(xs_o.shape[2], st_o.shape[1], hidden=16, monotonic_quantiles=True)
     tcn_wc = SingleTargetQuantileTCN(xs_w.shape[2], st_w.shape[1], hidden=16, monotonic_quantiles=False)
 
     gbr = PooledQuantileHistGBR(max_iter=15, min_samples_leaf=10, random_state=42)
     gbr.fit(
-        ds.X_tab.loc[tr_m], Y[tr_m], sample_weight=w_all[tr_m],
-        oil_feature_cols=slices["oil"].tab_cols, wc_feature_cols=slices["wc"].tab_cols,
+        ds.X_tab.loc[tr_m],
+        Y[tr_m],
+        sample_weight=w_all[tr_m],
+        oil_feature_cols=slices["oil"].tab_cols,
+        wc_feature_cols=slices["wc"].tab_cols,
     )
 
     bundle = {
@@ -376,10 +419,18 @@ def test_asymmetric_decoupled_slices_forward_parity_and_wc_physreg(tmp_path):
         "gbr_model": gbr,
     }
     final_raw, gru_raw, tcn_raw, gbr_raw = predict_bundle_quantiles(
-        bundle, X_seq[va_m], stat_all[va_m], ds.X_tab.loc[va_m],
-        ds.seq_feature_names, ds.static_feature_names, len(scaler.well_names),
-        (0.5, 0.25, 0.25), device, decoupled_targets=True,
-        oil_pruning_preset="prune_moderate", wc_pruning_preset="none",
+        bundle,
+        X_seq[va_m],
+        stat_all[va_m],
+        ds.X_tab.loc[va_m],
+        ds.seq_feature_names,
+        ds.static_feature_names,
+        len(scaler.well_names),
+        (0.5, 0.25, 0.25),
+        device,
+        decoupled_targets=True,
+        oil_pruning_preset="prune_moderate",
+        wc_pruning_preset="none",
     )
     n_va = int(va_m.sum())
     assert final_raw.shape == (n_va, 2, 3)
@@ -522,30 +573,59 @@ def test_horizon_routing_and_h90_pre_cutoff_promotion_gate():
     )
     new_h90 = pd.DataFrame(
         [
-            {"Horizon (days)": 90, "Scope": "Continuous", "Config": "joint_v3_crm_physics", "Feature_Set": "v3_crm_physics", "Oil Blend (%)": 21.0},
-            {"Horizon (days)": 90, "Scope": "All 5 wells", "Config": "joint_v3_crm_physics", "Feature_Set": "v3_crm_physics", "Oil Blend (%)": 25.5},
+            {
+                "Horizon (days)": 90,
+                "Scope": "Continuous",
+                "Config": "joint_v3_crm_physics",
+                "Feature_Set": "v3_crm_physics",
+                "Oil Blend (%)": 21.0,
+            },
+            {
+                "Horizon (days)": 90,
+                "Scope": "All 5 wells",
+                "Config": "joint_v3_crm_physics",
+                "Feature_Set": "v3_crm_physics",
+                "Oil Blend (%)": 25.5,
+            },
         ]
     )
     merged = merge_horizon_benchmark_df(existing, new_h90, cfg)
     assert list(merged["Horizon (days)"]) == [7, 7, 30, 30, 90, 90]
     assert list(merged["Scope"]) == ["Continuous", "All 5 wells"] * 3
     assert list(merged["Config"]) == [
-        "asym_decoupled_v1", "asym_decoupled_v1",
-        "asym_decoupled_v1", "asym_decoupled_v1",
-        "joint_v3_crm_physics", "joint_v3_crm_physics",
+        "asym_decoupled_v1",
+        "asym_decoupled_v1",
+        "asym_decoupled_v1",
+        "asym_decoupled_v1",
+        "joint_v3_crm_physics",
+        "joint_v3_crm_physics",
     ]
     assert list(merged["Feature_Set"]) == [
-        "v1_baseline", "v1_baseline",
-        "v1_baseline", "v1_baseline",
-        "v3_crm_physics", "v3_crm_physics",
+        "v1_baseline",
+        "v1_baseline",
+        "v1_baseline",
+        "v1_baseline",
+        "v3_crm_physics",
+        "v3_crm_physics",
     ]
-    assert float(merged.loc[(merged["Horizon (days)"] == 90) & (merged["Scope"] == "All 5 wells"), "Oil Blend (%)"].iloc[0]) == 25.5
-    assert float(merged.loc[(merged["Horizon (days)"] == 30) & (merged["Scope"] == "All 5 wells"), "Oil Blend (%)"].iloc[0]) == 18.0
+    assert (
+        float(
+            merged.loc[(merged["Horizon (days)"] == 90) & (merged["Scope"] == "All 5 wells"), "Oil Blend (%)"].iloc[0]
+        )
+        == 25.5
+    )
+    assert (
+        float(
+            merged.loc[(merged["Horizon (days)"] == 30) & (merged["Scope"] == "All 5 wells"), "Oil Blend (%)"].iloc[0]
+        )
+        == 18.0
+    )
 
 
 def test_crmp_degenerate_zero_injection_and_optimizer_convergence_metadata(monkeypatch):
     """Zero-injection CRMP warns, zeros f_weights (never 0.15), and records converged/opt_status."""
     from scipy.optimize import OptimizeResult
+
     import volve.physics as phys_mod
 
     raw, _ = _make_synthetic_crmp_fixture(seed=21)
@@ -918,11 +998,18 @@ def test_cv_derived_pruning_slices_and_physics_config_persistence():
             list(V1_SEQ_NAMES), list(V1_STATIC_NAMES), 3, tab_cols, oil_pruning_preset="cv_derived"
         )
 
-    bad_spec = {"oil": {"drop_seq": [0, 1], "drop_static": [], "drop_tab": []}, "wc": {"drop_seq": [], "drop_static": [], "drop_tab": []}}
+    bad_spec = {
+        "oil": {"drop_seq": [0, 1], "drop_static": [], "drop_tab": []},
+        "wc": {"drop_seq": [], "drop_static": [], "drop_tab": []},
+    }
     with pytest.raises(TypeError, match="str feature names"):
         build_target_feature_slices(
-            list(V1_SEQ_NAMES), list(V1_STATIC_NAMES), 3, tab_cols,
-            oil_pruning_preset="cv_derived", custom_pruning_spec=bad_spec,
+            list(V1_SEQ_NAMES),
+            list(V1_STATIC_NAMES),
+            3,
+            tab_cols,
+            oil_pruning_preset="cv_derived",
+            custom_pruning_spec=bad_spec,
         )
 
     good_spec = {
@@ -931,8 +1018,13 @@ def test_cv_derived_pruning_slices_and_physics_config_persistence():
         "wc": {"drop_seq": [], "drop_static": [], "drop_tab": []},
     }
     slices = build_target_feature_slices(
-        list(V1_SEQ_NAMES), list(V1_STATIC_NAMES), 3, tab_cols,
-        oil_pruning_preset="cv_derived", wc_pruning_preset="none", custom_pruning_spec=good_spec,
+        list(V1_SEQ_NAMES),
+        list(V1_STATIC_NAMES),
+        3,
+        tab_cols,
+        oil_pruning_preset="cv_derived",
+        wc_pruning_preset="none",
+        custom_pruning_spec=good_spec,
     )
     assert "wc_ff" not in slices["oil"].seq_names
     assert "wc_ff" in slices["wc"].seq_names
@@ -958,6 +1050,7 @@ def test_cv_derived_pruning_slices_and_physics_config_persistence():
 def test_generate_summary_report_dynamic_version_and_cv_importance(tmp_path, monkeypatch):
     """Summary report uses dynamic volve.__version__ and inserts pre_cutoff_cv_importance before cv_ablation_h30."""
     import subprocess
+
     import volve
     from volve.evaluation import generate_summary_report
 
@@ -1008,6 +1101,7 @@ def test_generate_summary_report_dynamic_version_and_cv_importance(tmp_path, mon
 def test_crmp_refine_tau_non_convergence_warns_and_records_status(monkeypatch):
     """Non-convergence in CRMPModel Stage-2 tau refinement must emit UserWarning and set converged=False."""
     from scipy.optimize import OptimizeResult
+
     import volve.physics as phys_mod
 
     raw, _ = _make_synthetic_crmp_fixture(seed=71)
@@ -1035,12 +1129,13 @@ def test_cli_physics_step_loads_selected_config_and_honors_cli_overrides(tmp_pat
     """cli --steps physics must load selected_config.json before fitting and still honor explicit CLI flags."""
     import json
     from pathlib import Path
+
     import volve.cli as cli_mod
 
     # 1. Verify tracked outputs/tables/selected_config.json parity with _apply_selected_config
     repo_root = Path(__file__).resolve().parents[1]
     sel_real_path = repo_root / "outputs" / "tables" / "selected_config.json"
-    with open(sel_real_path, "r", encoding="utf-8") as fh:
+    with open(sel_real_path, encoding="utf-8") as fh:
         sel_real = json.load(fh)
     cfg_real = PipelineConfig()
     _apply_selected_config(cfg_real, sel_real)
@@ -1116,6 +1211,7 @@ def test_evaluation_zero_oil_empty_df_and_report_git_warning(tmp_path, monkeypat
     """Guard zero-oil denominators, empty-DataFrame means, and git-failure warning in summary report."""
     import subprocess
     import warnings
+
     from volve.evaluation import (
         block_bootstrap_ci,
         build_calibration_scoreboard,
@@ -1179,6 +1275,7 @@ def test_evaluation_zero_oil_empty_df_and_report_git_warning(tmp_path, monkeypat
 def test_cli_cv_baseline_ignores_stale_selected_config_and_cqr_oof_preserves_overrides(tmp_path, monkeypatch):
     """cv_baseline starts from clean defaults; cqr_oof preserves CLI physics overrides and receives inj_df."""
     import json
+
     import volve.cli as cli_mod
 
     raw, _ = _make_synthetic_crmp_fixture(seed=93)
@@ -1255,12 +1352,18 @@ def test_cli_cv_baseline_ignores_stale_selected_config_and_cqr_oof_preserves_ove
 
     cli_mod.main(
         [
-            "--steps", "cqr_oof", "report",
-            "--output-dir", str(out_dir),
-            "--models-dir", str(models_dir),
+            "--steps",
+            "cqr_oof",
+            "report",
+            "--output-dir",
+            str(out_dir),
+            "--models-dir",
+            str(models_dir),
             "--no-crmp-refine-tau",
-            "--koval-throughput-mode", "produced_liquid",
-            "--koval-k-ridge", "0.0",
+            "--koval-throughput-mode",
+            "produced_liquid",
+            "--koval-k-ridge",
+            "0.0",
         ]
     )
     assert seen_cqr["inj_df_passed"] is True
@@ -1271,6 +1374,7 @@ def test_cli_cv_baseline_ignores_stale_selected_config_and_cqr_oof_preserves_ove
 def test_eval_oof_zero_oil_winkler_empty_constant_crmp_r2_and_zero_on_hrs(tmp_path):
     """Guard zero-oil _eval_oof_bundle, empty winkler, dynamic report cutoff, constant CRMP R2, and on_hrs==0."""
     import warnings
+
     from volve.evaluation import _eval_oof_bundle, generate_summary_report, winkler_interval_score
 
     # 1. Zero-oil F-1 C / F-15 D in _eval_oof_bundle must stay finite
@@ -1305,7 +1409,9 @@ def test_eval_oof_zero_oil_winkler_empty_constant_crmp_r2_and_zero_on_hrs(tmp_pa
     cfg.paths.root = tmp_path
     cfg.paths.tables_dir = tmp_path / "outputs" / "tables"
     cfg.paths.tables_dir.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame([{"producer": "P1", "tau_days": 30.0}]).to_csv(cfg.paths.tables_dir / "crmp_parameters.csv", index=False)
+    pd.DataFrame([{"producer": "P1", "tau_days": 30.0}]).to_csv(
+        cfg.paths.tables_dir / "crmp_parameters.csv", index=False
+    )
     rep_p = tmp_path / "rep_custom_cut.md"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -1361,37 +1467,73 @@ def test_h90_promotion_gate_bounded_vs_incumbent_matrix():
     """6-candidate H=90 gate promotes bounded WC only when clearing WC + Oil tolerances vs unbounded incumbent."""
     base_rows = [
         {
-            "variant": "joint_v1_baseline_h90", "feature_set": "v1_baseline",
-            "decoupled_targets": False, "wc_target_mode": "anchor_delta",
-            "oil_all_pct": 36.6, "wc_all_pts": 10.9, "oil_winkler": 2.94, "wc_winkler": 0.83,
+            "variant": "joint_v1_baseline_h90",
+            "feature_set": "v1_baseline",
+            "decoupled_targets": False,
+            "wc_target_mode": "anchor_delta",
+            "oil_all_pct": 36.6,
+            "wc_all_pts": 10.9,
+            "oil_winkler": 2.94,
+            "wc_winkler": 0.83,
         },
         {
-            "variant": "joint_v3_crm_koval_resid_h90", "feature_set": "v3_crm_physics",
-            "decoupled_targets": False, "wc_target_mode": "koval_residual",
-            "oil_all_pct": 33.2, "wc_all_pts": 7.9, "oil_winkler": 2.86, "wc_winkler": 0.63,
+            "variant": "joint_v3_crm_koval_resid_h90",
+            "feature_set": "v3_crm_physics",
+            "decoupled_targets": False,
+            "wc_target_mode": "koval_residual",
+            "oil_all_pct": 33.2,
+            "wc_all_pts": 7.9,
+            "oil_winkler": 2.86,
+            "wc_winkler": 0.63,
         },
         {
-            "variant": "joint_v3_bounded_d10_h90", "feature_set": "v3_crm_physics",
-            "decoupled_targets": False, "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.10,
-            "oil_all_pct": 33.4, "wc_all_pts": 8.1, "oil_winkler": 2.88, "wc_winkler": 0.64,
+            "variant": "joint_v3_bounded_d10_h90",
+            "feature_set": "v3_crm_physics",
+            "decoupled_targets": False,
+            "wc_target_mode": "koval_residual_bounded",
+            "wc_residual_bound": 0.10,
+            "oil_all_pct": 33.4,
+            "wc_all_pts": 8.1,
+            "oil_winkler": 2.88,
+            "wc_winkler": 0.64,
         },
         {
-            "variant": "joint_v3_bounded_d15_h90", "feature_set": "v3_crm_physics",
-            "decoupled_targets": False, "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.15,
-            "oil_all_pct": 33.3, "wc_all_pts": 7.7, "oil_winkler": 2.87, "wc_winkler": 0.61,
+            "variant": "joint_v3_bounded_d15_h90",
+            "feature_set": "v3_crm_physics",
+            "decoupled_targets": False,
+            "wc_target_mode": "koval_residual_bounded",
+            "wc_residual_bound": 0.15,
+            "oil_all_pct": 33.3,
+            "wc_all_pts": 7.7,
+            "oil_winkler": 2.87,
+            "wc_winkler": 0.61,
         },
         {
-            "variant": "joint_v3_bounded_d20_h90", "feature_set": "v3_crm_physics",
-            "decoupled_targets": False, "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.20,
-            "oil_all_pct": 33.35, "wc_all_pts": 7.8, "oil_winkler": 2.88, "wc_winkler": 0.62,
+            "variant": "joint_v3_bounded_d20_h90",
+            "feature_set": "v3_crm_physics",
+            "decoupled_targets": False,
+            "wc_target_mode": "koval_residual_bounded",
+            "wc_residual_bound": 0.20,
+            "oil_all_pct": 33.35,
+            "wc_all_pts": 7.8,
+            "oil_winkler": 2.88,
+            "wc_winkler": 0.62,
         },
         {
-            "variant": "decoupled_v3_bounded_gbr50_h90", "feature_set": "v3_crm_physics",
-            "decoupled_targets": True, "oil_pruning_preset": "cv_derived", "wc_pruning_preset": "none",
-            "oil_monotonic_quantiles": True, "wc_monotonic_quantiles": True,
-            "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.15,
+            "variant": "decoupled_v3_bounded_gbr50_h90",
+            "feature_set": "v3_crm_physics",
+            "decoupled_targets": True,
+            "oil_pruning_preset": "cv_derived",
+            "wc_pruning_preset": "none",
+            "oil_monotonic_quantiles": True,
+            "wc_monotonic_quantiles": True,
+            "wc_target_mode": "koval_residual_bounded",
+            "wc_residual_bound": 0.15,
             "wc_blend_weights": "[0.25, 0.25, 0.5]",
-            "oil_all_pct": 33.35, "wc_all_pts": 7.4, "oil_winkler": 2.89, "wc_winkler": 0.58,
+            "oil_all_pct": 33.35,
+            "wc_all_pts": 7.4,
+            "oil_winkler": 2.89,
+            "wc_winkler": 0.58,
         },
     ]
     df_pass = pd.DataFrame(base_rows)
@@ -1432,10 +1574,15 @@ def test_h90_promotion_gate_bounded_vs_incumbent_matrix():
             base_rows[0],  # baseline
             base_rows[1],  # incumbent: oil=33.2, wc=7.9, oil_wk=2.86, wc_wk=0.63 -> _wk=6.01
             {
-                "variant": "joint_v3_bounded_d15_h90", "feature_set": "v3_crm_physics",
-                "decoupled_targets": False, "wc_target_mode": "koval_residual_bounded", "wc_residual_bound": 0.15,
-                "oil_all_pct": 33.1, "wc_all_pts": 7.8,
-                "oil_winkler": 2.75, "wc_winkler": 0.639,  # +0.009 raw wc_wk, _wk=5.945 < 6.01
+                "variant": "joint_v3_bounded_d15_h90",
+                "feature_set": "v3_crm_physics",
+                "decoupled_targets": False,
+                "wc_target_mode": "koval_residual_bounded",
+                "wc_residual_bound": 0.15,
+                "oil_all_pct": 33.1,
+                "wc_all_pts": 7.8,
+                "oil_winkler": 2.75,
+                "wc_winkler": 0.639,  # +0.009 raw wc_wk, _wk=5.945 < 6.01
             },
         ]
     )
@@ -1460,6 +1607,7 @@ def test_h90_promotion_gate_bounded_vs_incumbent_matrix():
 
 def test_compute_well_mase_exact_and_zero_denominator():
     import warnings
+
     from volve.metrics import compute_well_mase
 
     # In-sample diffs: |12-10|=2, |16-12|=4 -> mean=3.0

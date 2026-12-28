@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -23,6 +24,7 @@ from volve.features import (
     make_targets,
     slice_features_for_target,
 )
+from volve.io_utils import atomic_write_text
 from volve.metrics import (
     _hash_pruning_spec,
     _preds_to_df,
@@ -48,6 +50,7 @@ from volve.physics import (
     predict_crmp_koval_baseline,
 )
 
+
 def merge_horizon_benchmark_df(
     existing_df: pd.DataFrame,
     new_df: pd.DataFrame,
@@ -55,9 +58,7 @@ def merge_horizon_benchmark_df(
 ) -> pd.DataFrame:
     """Replace only horizons present in `new_df` inside `existing_df` and annotate routing columns."""
     new_h = set(pd.to_numeric(new_df["Horizon (days)"], errors="coerce").dropna().astype(int).tolist())
-    kept = existing_df[
-        ~pd.to_numeric(existing_df["Horizon (days)"], errors="coerce").isin(new_h)
-    ].copy()
+    kept = existing_df[~pd.to_numeric(existing_df["Horizon (days)"], errors="coerce").isin(new_h)].copy()
     if len(kept) > 0:
         if "Config" not in kept.columns:
             kept.insert(
@@ -68,7 +69,7 @@ def merge_horizon_benchmark_df(
         else:
             kept["Config"] = [
                 resolve_horizon_config(cfg, int(h))["config_label"] if pd.isna(c) else str(c)
-                for h, c in zip(kept["Horizon (days)"], kept["Config"])
+                for h, c in zip(kept["Horizon (days)"], kept["Config"], strict=True)
             ]
         if "Feature_Set" not in kept.columns:
             kept.insert(
@@ -79,7 +80,7 @@ def merge_horizon_benchmark_df(
         else:
             kept["Feature_Set"] = [
                 resolve_horizon_config(cfg, int(h))["feature_set"] if pd.isna(f) else str(f)
-                for h, f in zip(kept["Horizon (days)"], kept["Feature_Set"])
+                for h, f in zip(kept["Horizon (days)"], kept["Feature_Set"], strict=True)
             ]
 
     merged = pd.concat([kept, new_df.copy()], ignore_index=True)
@@ -89,17 +90,18 @@ def merge_horizon_benchmark_df(
     merged = merged.sort_values(["_h_sort", "_s_sort"]).drop(columns=["_h_sort", "_s_sort"]).reset_index(drop=True)
     return merged
 
+
 def run_horizon_benchmark(
     prod_all: pd.DataFrame,
     field_wi_df: pd.DataFrame,
     cfg: PipelineConfig,
-    well_regime_ref: Dict[str, str],
+    well_regime_ref: dict[str, str],
     resume: bool = False,
-    sync_dir: Optional[Path] = None,
-    inj_df: Optional[pd.DataFrame] = None,
-    horizons_override: Optional[Sequence[int]] = None,
+    sync_dir: Path | None = None,
+    inj_df: pd.DataFrame | None = None,
+    horizons_override: Sequence[int] | None = None,
     smoke: bool = False,
-    n_boot: Optional[int] = None,
+    n_boot: int | None = None,
     merge_existing_ci: bool = False,
 ) -> pd.DataFrame:
     """Multi-horizon forecast decay benchmark with pre-cutoff horizon routing, MASE, and paired CIs."""
@@ -130,8 +132,8 @@ def run_horizon_benchmark(
                 k_ridge=k_ridge_h,
             ).fit(prod_all, crmp_tr, inj_df, fit_cutoff=cfg.splits.val_start)
 
-    rows: List[Dict[str, Any]] = []
-    ci_rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    ci_rows: list[dict[str, Any]] = []
     for H in horizons_to_run:
         h_cfg = resolve_horizon_config(cfg, H)
         h_label = str(h_cfg["config_label"])
@@ -144,8 +146,8 @@ def run_horizon_benchmark(
         wc_reg = float(h_cfg["wc_physics_reg_weight"])
         wc_drop_tol = float(h_cfg["wc_physics_drop_tol"])
         wc_tm = str(h_cfg["wc_target_mode"])
-        wc_bound: Optional[float] = h_cfg.get("wc_residual_bound")
-        wc_bw: Optional[Tuple[float, float, float]] = h_cfg.get("wc_blend_weights")
+        wc_bound: float | None = h_cfg.get("wc_residual_bound")
+        wc_bw: tuple[float, float, float] | None = h_cfg.get("wc_blend_weights")
         mono_map = {"oil": oil_mono, "wc": wc_mono}
 
         sig_base_h = (
@@ -155,7 +157,7 @@ def run_horizon_benchmark(
             f"seeds={cfg.model.horizon_seeds}|ep={cfg.model.horizon_max_epochs}|"
             f"w=({cfg.model.blend_gru_weight},{cfg.model.blend_tcn_weight},{cfg.model.blend_gbr_weight})"
         )
-        sig_h = hashlib.sha256(f"{sig_base_h}|H={H}".encode("utf-8")).hexdigest()[:12]
+        sig_h = hashlib.sha256(f"{sig_base_h}|H={H}".encode()).hexdigest()[:12]
         ckpt_path = cfg.paths.models_dir / f"horizon_ckpt_H{H}_{sig_h}.csv"
         ci_ckpt_path = cfg.paths.models_dir / f"horizon_ci_ckpt_H{H}_{sig_h}.csv"
         print(
@@ -170,7 +172,9 @@ def run_horizon_benchmark(
                 cached_df = pd.read_csv(ckpt_path)
                 if "Config" not in cached_df.columns:
                     cached_df.insert(
-                        list(cached_df.columns).index("Scope") + 1 if "Scope" in cached_df.columns else len(cached_df.columns),
+                        list(cached_df.columns).index("Scope") + 1
+                        if "Scope" in cached_df.columns
+                        else len(cached_df.columns),
                         "Config",
                         h_label,
                     )
@@ -210,7 +214,7 @@ def run_horizon_benchmark(
         tr_g = tr_m | va_m
 
         # Pre-cutoff per-well oil series for scale-free MASE denominator
-        in_sample_oil_by_well: Dict[str, np.ndarray] = {}
+        in_sample_oil_by_well: dict[str, np.ndarray] = {}
         for w_name, g_pre in ds_h.meta.loc[tr_g].groupby("well"):
             g_s = g_pre.sort_values("target_date")
             in_sample_oil_by_well[str(w_name)] = g_s["oil_actual"].to_numpy(dtype=np.float64)
@@ -275,9 +279,16 @@ def run_horizon_benchmark(
                     )
                     mh, _ = train_torch_model(
                         mh,
-                        xs_t[tr_m], st_t[tr_m], Y_h[tr_m, t_col], wt_h[tr_m],
-                        xs_t[va_m], st_t[va_m], Y_h[va_m, t_col],
-                        cfg.model, device=device, is_quantile=True,
+                        xs_t[tr_m],
+                        st_t[tr_m],
+                        Y_h[tr_m, t_col],
+                        wt_h[tr_m],
+                        xs_t[va_m],
+                        st_t[va_m],
+                        Y_h[va_m, t_col],
+                        cfg.model,
+                        device=device,
+                        is_quantile=True,
                         seed=sd_eff,
                         max_epochs=cfg.model.horizon_max_epochs,
                         early_stop_patience=cfg.model.horizon_early_stop_patience,
@@ -307,9 +318,17 @@ def run_horizon_benchmark(
                 )
                 mh, _ = train_torch_model(
                     mh,
-                    xs_h[tr_m], st_h[tr_m], Y_h[tr_m], wt_h[tr_m],
-                    xs_h[va_m], st_h[va_m], Y_h[va_m],
-                    cfg.model, device=device, is_quantile=True, seed=sd,
+                    xs_h[tr_m],
+                    st_h[tr_m],
+                    Y_h[tr_m],
+                    wt_h[tr_m],
+                    xs_h[va_m],
+                    st_h[va_m],
+                    Y_h[va_m],
+                    cfg.model,
+                    device=device,
+                    is_quantile=True,
+                    seed=sd,
                     max_epochs=cfg.model.horizon_max_epochs,
                     early_stop_patience=cfg.model.horizon_early_stop_patience,
                     lr_patience=cfg.model.horizon_lr_patience,
@@ -357,15 +376,28 @@ def run_horizon_benchmark(
                         sd_eff = sd + (1000 if t_name == "wc" else 0)
                         seed_everything(sd_eff, deterministic=False)
                         mt: nn.Module = SingleTargetQuantileTCN(
-                            xs_t.shape[2], st_t.shape[1], hidden=48, dilations=(1, 2, 4),
-                            n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
-                            monotonic_quantiles=t_mono, wc_residual_bound=t_bound,
+                            xs_t.shape[2],
+                            st_t.shape[1],
+                            hidden=48,
+                            dilations=(1, 2, 4),
+                            n_q=len(cfg.model.quantiles),
+                            dropout=0.2,
+                            head_dropout=0.15,
+                            monotonic_quantiles=t_mono,
+                            wc_residual_bound=t_bound,
                         )
                         mt, _ = train_torch_model(
                             mt,
-                            xs_t[tr_m], st_t[tr_m], Y_h[tr_m, t_col], wt_h[tr_m],
-                            xs_t[va_m], st_t[va_m], Y_h[va_m, t_col],
-                            cfg.model, device=device, is_quantile=True,
+                            xs_t[tr_m],
+                            st_t[tr_m],
+                            Y_h[tr_m, t_col],
+                            wt_h[tr_m],
+                            xs_t[va_m],
+                            st_t[va_m],
+                            Y_h[va_m, t_col],
+                            cfg.model,
+                            device=device,
+                            is_quantile=True,
                             seed=sd_eff,
                             max_epochs=cfg.model.horizon_max_epochs,
                             early_stop_patience=cfg.model.horizon_early_stop_patience,
@@ -384,15 +416,28 @@ def run_horizon_benchmark(
                 for sd in cfg.model.horizon_seeds:
                     seed_everything(sd, deterministic=False)
                     mt = QuantileMultiWellTCN(
-                        xs_h.shape[2], st_h.shape[1], hidden=48, dilations=(1, 2, 4),
-                        n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
+                        xs_h.shape[2],
+                        st_h.shape[1],
+                        hidden=48,
+                        dilations=(1, 2, 4),
+                        n_q=len(cfg.model.quantiles),
+                        dropout=0.2,
+                        head_dropout=0.15,
                         wc_residual_bound=wc_bound,
                     )
                     mt, _ = train_torch_model(
                         mt,
-                        xs_h[tr_m], st_h[tr_m], Y_h[tr_m], wt_h[tr_m],
-                        xs_h[va_m], st_h[va_m], Y_h[va_m],
-                        cfg.model, device=device, is_quantile=True, seed=sd,
+                        xs_h[tr_m],
+                        st_h[tr_m],
+                        Y_h[tr_m],
+                        wt_h[tr_m],
+                        xs_h[va_m],
+                        st_h[va_m],
+                        Y_h[va_m],
+                        cfg.model,
+                        device=device,
+                        is_quantile=True,
+                        seed=sd,
                         max_epochs=cfg.model.horizon_max_epochs,
                         early_stop_patience=cfg.model.horizon_early_stop_patience,
                         lr_patience=cfg.model.horizon_lr_patience,
@@ -469,7 +514,7 @@ def run_horizon_benchmark(
             on_m, og_m, or_m = float(np.mean(o_nai)), float(np.mean(o_gbr)), float(np.mean(o_gru))
             mase_arr = np.asarray(o_mase, dtype=np.float64)
             mase_val = float(np.nanmean(mase_arr)) if np.isfinite(mase_arr).any() else float("nan")
-            row: Dict[str, Any] = {
+            row: dict[str, Any] = {
                 "Horizon (days)": H,
                 "Scope": scope_name,
                 "Config": h_label,
@@ -557,10 +602,10 @@ def run_horizon_benchmark(
     return pd.DataFrame(rows)
 
 
-DEFAULT_MULTI_ORIGINS: Tuple[Tuple[str, str, bool], ...] = (
+DEFAULT_MULTI_ORIGINS: tuple[tuple[str, str, bool], ...] = (
     ("2014-03-01", "2014-06-01", False),  # pre-CV
-    ("2014-09-01", "2014-12-01", True),   # CV Fold 1
-    ("2015-03-01", "2015-06-01", True),   # CV Fold 3
+    ("2014-09-01", "2014-12-01", True),  # CV Fold 1
+    ("2015-03-01", "2015-06-01", True),  # CV Fold 3
     ("2015-06-01", "2015-12-01", False),  # blind early
     ("2015-12-01", "2016-09-17", False),  # blind late (inclusive)
 )
@@ -569,11 +614,11 @@ DEFAULT_MULTI_ORIGINS: Tuple[Tuple[str, str, bool], ...] = (
 def run_multi_origin_backtest(
     prod_all: pd.DataFrame,
     field_wi_df: pd.DataFrame,
-    inj_df: Optional[pd.DataFrame],
+    inj_df: pd.DataFrame | None,
     cfg: PipelineConfig,
     smoke: bool = False,
-    origins: Optional[Sequence[Tuple[str, str, bool]]] = None,
-    sync_dir: Optional[Path] = None,
+    origins: Sequence[tuple[str, str, bool]] | None = None,
+    sync_dir: Path | None = None,
 ) -> pd.DataFrame:
     """Run expanding multi-origin backtest refitting scalers, physics, and models strictly < origin_date."""
     device = resolve_device(cfg.model.device)
@@ -589,11 +634,17 @@ def run_multi_origin_backtest(
     wb = float(cfg.model.blend_gbr_weight)
     if wg + wt + wb <= 0.0:
         wg, wt, wb = 1.0, 0.0, 0.0
+    wc_bw_raw = getattr(cfg.model, "wc_blend_weights", None)
+    if wc_bw_raw is None:
+        wc_bw_raw = resolve_horizon_config(cfg, cfg.features.horizon_days).get("wc_blend_weights")
+    wc_bw: tuple[float, float, float] | None = (
+        (float(wc_bw_raw[0]), float(wc_bw_raw[1]), float(wc_bw_raw[2])) if wc_bw_raw is not None else None
+    )
 
     fs = str(cfg.features.feature_set)
     tm = str(cfg.features.target_mode)
     wc_tm = str(cfg.features.wc_target_mode)
-    wc_bound: Optional[float] = (
+    wc_bound: float | None = (
         float(cfg.features.wc_residual_bound)
         if cfg.features.wc_residual_bound is not None
         else (0.15 if wc_tm == "koval_residual_bounded" else None)
@@ -607,21 +658,19 @@ def run_multi_origin_backtest(
     wc_phys_reg = float(cfg.model.wc_physics_reg_weight)
     wc_drop_tol = float(cfg.model.wc_physics_drop_tol)
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     n_origins = len(origin_list)
     for oi, (orig_str, end_str, in_cv_window) in enumerate(origin_list):
         orig_ts = pd.Timestamp(orig_str)
         end_ts = pd.Timestamp(end_str)
         is_last = oi == (n_origins - 1)
 
-        crmp_o: Optional[CRMPModel] = None
-        koval_o: Optional[KovalFractionalFlowModel] = None
+        crmp_o: CRMPModel | None = None
+        koval_o: KovalFractionalFlowModel | None = None
         if fs == "v3_crm_physics":
             if inj_df is None:
                 raise ValueError("feature_set='v3_crm_physics' requires inj_df for multi-origin backtest.")
-            crmp_o = CRMPModel(refine_tau=cfg.features.crmp_refine_tau).fit(
-                prod_all, inj_df, fit_cutoff=orig_str
-            )
+            crmp_o = CRMPModel(refine_tau=cfg.features.crmp_refine_tau).fit(prod_all, inj_df, fit_cutoff=orig_str)
             koval_o = KovalFractionalFlowModel(
                 throughput_mode=cfg.features.koval_throughput_mode,
                 k_ridge=cfg.features.koval_k_ridge,
@@ -699,15 +748,30 @@ def run_multi_origin_backtest(
         )
 
         # In-sample per-well oil series strictly < origin_start for MASE
-        in_sample_oil: Dict[str, np.ndarray] = {}
+        in_sample_oil: dict[str, np.ndarray] = {}
         for w_name, g_pre in ds_o.meta.loc[outer_tr].groupby("well"):
             in_sample_oil[str(w_name)] = g_pre.sort_values("target_date")["oil_actual"].to_numpy(dtype=np.float64)
 
-        def _fit_pred_family(family: str) -> Tuple[np.ndarray, np.ndarray]:
+        def _fit_pred_family(
+            family: str,
+            *,
+            ds_o: Any = ds_o,
+            inner_tr: np.ndarray = inner_tr,
+            Y_o: np.ndarray = Y_o,
+            wt_o: np.ndarray = wt_o,
+            slices_o: dict[str, Any] = slices_o,
+            inner_es: np.ndarray = inner_es,
+            outer_tr: np.ndarray = outer_tr,
+            eval_m: np.ndarray = eval_m,
+            xs_o: np.ndarray = xs_o,
+            st_o: np.ndarray = st_o,
+        ) -> tuple[np.ndarray, np.ndarray]:
             if family == "gbr":
                 gbr_es = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=42)
                 gbr_es.fit(
-                    ds_o.X_tab.loc[inner_tr], Y_o[inner_tr], sample_weight=wt_o[inner_tr],
+                    ds_o.X_tab.loc[inner_tr],
+                    Y_o[inner_tr],
+                    sample_weight=wt_o[inner_tr],
                     oil_feature_cols=slices_o["oil"].tab_cols if decoupled else None,
                     wc_feature_cols=slices_o["wc"].tab_cols if decoupled else None,
                 )
@@ -715,7 +779,9 @@ def run_multi_origin_backtest(
 
                 gbr_full = PooledQuantileHistGBR(quantiles=cfg.model.quantiles, random_state=42)
                 gbr_full.fit(
-                    ds_o.X_tab.loc[outer_tr], Y_o[outer_tr], sample_weight=wt_o[outer_tr],
+                    ds_o.X_tab.loc[outer_tr],
+                    Y_o[outer_tr],
+                    sample_weight=wt_o[outer_tr],
                     oil_feature_cols=slices_o["oil"].tab_cols if decoupled else None,
                     wc_feature_cols=slices_o["wc"].tab_cols if decoupled else None,
                 )
@@ -735,26 +801,47 @@ def run_multi_origin_backtest(
                         seed_everything(sd_eff, deterministic=not is_conv)
                         if family == "gru":
                             mdl: nn.Module = SingleTargetQuantileGRU(
-                                xs_t.shape[2], st_t.shape[1],
-                                hidden=cfg.model.hidden_size, num_layers=cfg.model.num_layers,
-                                n_q=len(cfg.model.quantiles), gru_dropout=cfg.model.gru_dropout,
-                                head_dropout=cfg.model.head_dropout, monotonic_quantiles=t_mono,
+                                xs_t.shape[2],
+                                st_t.shape[1],
+                                hidden=cfg.model.hidden_size,
+                                num_layers=cfg.model.num_layers,
+                                n_q=len(cfg.model.quantiles),
+                                gru_dropout=cfg.model.gru_dropout,
+                                head_dropout=cfg.model.head_dropout,
+                                monotonic_quantiles=t_mono,
                                 wc_residual_bound=t_bound,
                             )
                         else:
                             mdl = SingleTargetQuantileTCN(
-                                xs_t.shape[2], st_t.shape[1], hidden=48, dilations=(1, 2, 4),
-                                n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
-                                monotonic_quantiles=t_mono, wc_residual_bound=t_bound,
+                                xs_t.shape[2],
+                                st_t.shape[1],
+                                hidden=48,
+                                dilations=(1, 2, 4),
+                                n_q=len(cfg.model.quantiles),
+                                dropout=0.2,
+                                head_dropout=0.15,
+                                monotonic_quantiles=t_mono,
+                                wc_residual_bound=t_bound,
                             )
                         mdl, _ = train_torch_model(
                             mdl,
-                            xs_t[inner_tr], st_t[inner_tr], Y_o[inner_tr, t_col], wt_o[inner_tr],
-                            xs_t[inner_es], st_t[inner_es], Y_o[inner_es, t_col],
-                            cfg.model, device=device, is_quantile=True, seed=sd_eff,
-                            max_epochs=max_ep, early_stop_patience=es_pat, lr_patience=lr_pat,
+                            xs_t[inner_tr],
+                            st_t[inner_tr],
+                            Y_o[inner_tr, t_col],
+                            wt_o[inner_tr],
+                            xs_t[inner_es],
+                            st_t[inner_es],
+                            Y_o[inner_es, t_col],
+                            cfg.model,
+                            device=device,
+                            is_quantile=True,
+                            seed=sd_eff,
+                            max_epochs=max_ep,
+                            early_stop_patience=es_pat,
+                            lr_patience=lr_pat,
                             wc_physics_reg_weight=wc_phys_reg if t_name == "wc" else 0.0,
-                            wc_physics_drop_tol=wc_drop_tol, target_kind=t_name,
+                            wc_physics_drop_tol=wc_drop_tol,
+                            target_kind=t_name,
                         )
                         pe, _ = predict_torch_model(mdl, xs_t[inner_es], st_t[inner_es], device)
                         pv, _ = predict_torch_model(mdl, xs_t[eval_m], st_t[eval_m], device)
@@ -771,24 +858,44 @@ def run_multi_origin_backtest(
                 seed_everything(sd, deterministic=not is_conv)
                 if family == "gru":
                     mdl = QuantileMultiWellGRU(
-                        xs_o.shape[2], st_o.shape[1],
-                        hidden=cfg.model.hidden_size, num_layers=cfg.model.num_layers,
-                        n_q=len(cfg.model.quantiles), gru_dropout=cfg.model.gru_dropout,
-                        head_dropout=cfg.model.head_dropout, wc_residual_bound=wc_bound,
+                        xs_o.shape[2],
+                        st_o.shape[1],
+                        hidden=cfg.model.hidden_size,
+                        num_layers=cfg.model.num_layers,
+                        n_q=len(cfg.model.quantiles),
+                        gru_dropout=cfg.model.gru_dropout,
+                        head_dropout=cfg.model.head_dropout,
+                        wc_residual_bound=wc_bound,
                     )
                 else:
                     mdl = QuantileMultiWellTCN(
-                        xs_o.shape[2], st_o.shape[1], hidden=48, dilations=(1, 2, 4),
-                        n_q=len(cfg.model.quantiles), dropout=0.2, head_dropout=0.15,
+                        xs_o.shape[2],
+                        st_o.shape[1],
+                        hidden=48,
+                        dilations=(1, 2, 4),
+                        n_q=len(cfg.model.quantiles),
+                        dropout=0.2,
+                        head_dropout=0.15,
                         wc_residual_bound=wc_bound,
                     )
                 mdl, _ = train_torch_model(
                     mdl,
-                    xs_o[inner_tr], st_o[inner_tr], Y_o[inner_tr], wt_o[inner_tr],
-                    xs_o[inner_es], st_o[inner_es], Y_o[inner_es],
-                    cfg.model, device=device, is_quantile=True, seed=sd,
-                    max_epochs=max_ep, early_stop_patience=es_pat, lr_patience=lr_pat,
-                    wc_physics_reg_weight=wc_phys_reg, wc_physics_drop_tol=wc_drop_tol,
+                    xs_o[inner_tr],
+                    st_o[inner_tr],
+                    Y_o[inner_tr],
+                    wt_o[inner_tr],
+                    xs_o[inner_es],
+                    st_o[inner_es],
+                    Y_o[inner_es],
+                    cfg.model,
+                    device=device,
+                    is_quantile=True,
+                    seed=sd,
+                    max_epochs=max_ep,
+                    early_stop_patience=es_pat,
+                    lr_patience=lr_pat,
+                    wc_physics_reg_weight=wc_phys_reg,
+                    wc_physics_drop_tol=wc_drop_tol,
                     target_kind="joint",
                 )
                 pe, _ = predict_torch_model(mdl, xs_o[inner_es], st_o[inner_es], device)
@@ -797,35 +904,44 @@ def run_multi_origin_backtest(
                 ev_s.append(pv)
             return np.sort(np.mean(es_s, axis=0), axis=-1), np.sort(np.mean(ev_s, axis=0), axis=-1)
 
-        es_parts: List[np.ndarray] = []
-        ev_parts: List[np.ndarray] = []
-        w_parts: List[float] = []
-        if wg > 0.0:
+        es_parts: list[np.ndarray] = []
+        ev_parts: list[np.ndarray] = []
+        w_parts: list[float] = []
+        wc_w_parts: list[float] = []
+        wg_w, wt_w, wb_w = wc_bw if wc_bw is not None else (0.0, 0.0, 0.0)
+        if wg > 0.0 or wg_w > 0.0:
             pe, pv = _fit_pred_family("gru")
             es_parts.append(pe)
             ev_parts.append(pv)
             w_parts.append(wg)
-        if wt > 0.0:
+            wc_w_parts.append(wg_w)
+        if wt > 0.0 or wt_w > 0.0:
             pe, pv = _fit_pred_family("tcn")
             es_parts.append(pe)
             ev_parts.append(pv)
             w_parts.append(wt)
-        if wb > 0.0:
+            wc_w_parts.append(wt_w)
+        if wb > 0.0 or wb_w > 0.0:
             pe, pv = _fit_pred_family("gbr")
             es_parts.append(pe)
             ev_parts.append(pv)
             w_parts.append(wb)
+            wc_w_parts.append(wb_w)
 
-        es_raw = blend_quantile_predictions(es_parts, w_parts)
-        ev_raw = blend_quantile_predictions(ev_parts, w_parts)
+        es_raw = blend_quantile_predictions(es_parts, w_parts, wc_weights=wc_w_parts if wc_bw is not None else None)
+        ev_raw = blend_quantile_predictions(ev_parts, w_parts, wc_weights=wc_w_parts if wc_bw is not None else None)
 
         meta_es = ds_o.meta.loc[inner_es].reset_index(drop=True)
         reg_es = reg_o.loc[inner_es].reset_index(drop=True)
-        val_oof_o = _preds_to_df(meta_es, reg_es, es_raw, target_mode=tm, wc_target_mode=wc_tm, wc_residual_bound=wc_bound)
+        val_oof_o = _preds_to_df(
+            meta_es, reg_es, es_raw, target_mode=tm, wc_target_mode=wc_tm, wc_residual_bound=wc_bound
+        )
 
         meta_ev = ds_o.meta.loc[eval_m].reset_index(drop=True)
         reg_ev = reg_o.loc[eval_m].reset_index(drop=True)
-        pred_ev = _preds_to_df(meta_ev, reg_ev, ev_raw, target_mode=tm, wc_target_mode=wc_tm, wc_residual_bound=wc_bound)
+        pred_ev = _preds_to_df(
+            meta_ev, reg_ev, ev_raw, target_mode=tm, wc_target_mode=wc_tm, wc_residual_bound=wc_bound
+        )
 
         warmup_use = val_oof_o if (cfg.calibration.causal_val_warmup and len(val_oof_o) > 0) else None
         cal_ev = apply_causal_cqr_aci(
@@ -855,7 +971,9 @@ def run_multi_origin_backtest(
             )
             w_nai.append(mean_absolute_error(gw["wc_actual"], gw["anchor_wc"]) * 100.0)
             w_ens.append(mean_absolute_error(gw["wc_actual"], gw["wc_P50_mid"]) * 100.0)
-            o_cov.append(((gw["oil_actual"] >= gw["oil_P90_cal"]) & (gw["oil_actual"] <= gw["oil_P10_cal"])).mean() * 100.0)
+            o_cov.append(
+                ((gw["oil_actual"] >= gw["oil_P90_cal"]) & (gw["oil_actual"] <= gw["oil_P10_cal"])).mean() * 100.0
+            )
             w_cov.append(((gw["wc_actual"] >= gw["wc_P90_cal"]) & (gw["wc_actual"] <= gw["wc_P10_cal"])).mean() * 100.0)
 
         mase_arr = np.asarray(o_mase, dtype=np.float64)
@@ -895,6 +1013,7 @@ def run_multi_origin_backtest(
         sync_artifact(out_path, cfg.paths.tables_dir, sync_dir)
     return out_df
 
+
 def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
     """Generate a concise summary report markdown from cached tables."""
     import subprocess
@@ -924,7 +1043,7 @@ def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
         tables_display = tables.resolve().relative_to(cfg.paths.root.resolve()).as_posix()
     except ValueError:
         tables_display = str(tables)
-    lines: List[str] = [
+    lines: list[str] = [
         f"# Summary Report — volve-forecast {ver_label}",
         "",
         f"**Test Cutoff:** `{cfg.splits.test_cutoff}` | **Tables Dir:** `{tables_display}`",
@@ -932,16 +1051,18 @@ def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
     ]
     sel_path = tables / "selected_config.json"
     if sel_path.exists():
-        with open(sel_path, "r", encoding="utf-8") as fh:
+        with open(sel_path, encoding="utf-8") as fh:
             sel = json.load(fh)
-        lines.extend([
-            "## 1. Selected Configuration (Strictly Pre-Cutoff CV)",
-            "",
-            "```json",
-            json.dumps(sel, indent=2),
-            "```",
-            "",
-        ])
+        lines.extend(
+            [
+                "## 1. Selected Configuration (Strictly Pre-Cutoff CV)",
+                "",
+                "```json",
+                json.dumps(sel, indent=2),
+                "```",
+                "",
+            ]
+        )
 
     sec_num = 2
 
@@ -951,7 +1072,9 @@ def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
         if not p.exists():
             return
         df = pd.read_csv(p).head(max_rows)
-        lines.extend([f"## {sec_num}. {title}", "", f"Source: `{fname}`", "", "```text", df.to_string(index=False), "```", ""])
+        lines.extend(
+            [f"## {sec_num}. {title}", "", f"Source: `{fname}`", "", "```text", df.to_string(index=False), "```", ""]
+        )
         sec_num += 1
 
     _append_csv(f"CRMP Connectivity Parameters (< {cfg.splits.test_cutoff})", "crmp_parameters.csv")
@@ -975,5 +1098,5 @@ def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
     _append_csv("Coupled Calendar-Day Portfolio MC (Test Split)", "calendar_portfolio_mc.csv")
     _append_csv("Multi-Origin Expanding Backtest", "multi_origin_backtest.csv")
 
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text("\n".join(lines) + "\n", out_path, encoding="utf-8")
     return out_path

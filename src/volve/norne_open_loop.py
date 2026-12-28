@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import re
 import time
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -32,7 +34,7 @@ from volve.physics import (
 # ---------------------------------------------------------------------------
 
 NORNE_TCUT: str = NORNE_DEFAULT_TCUT.isoformat()
-NORNE_SCORED_WELLS: Tuple[str, ...] = (
+NORNE_SCORED_WELLS: tuple[str, ...] = (
     "B-1H",
     "B-2H",
     "B-3H",
@@ -44,7 +46,7 @@ NORNE_SCORED_WELLS: Tuple[str, ...] = (
     "E-2AH",
     "E-3CH",
 )
-NORNE_CONTINUOUS_WELLS: Tuple[str, ...] = (
+NORNE_CONTINUOUS_WELLS: tuple[str, ...] = (
     "B-2H",
     "B-4DH",
     "D-1CH",
@@ -52,19 +54,19 @@ NORNE_CONTINUOUS_WELLS: Tuple[str, ...] = (
     "E-1H",
     "E-3CH",
 )
-NORNE_INTERMITTENT_WELLS: Tuple[str, ...] = (
+NORNE_INTERMITTENT_WELLS: tuple[str, ...] = (
     "B-1H",
     "B-3H",
     "D-4AH",
     "E-2AH",
 )
-NORNE_EXCLUDED_WELLS: Tuple[str, ...] = (
+NORNE_EXCLUDED_WELLS: tuple[str, ...] = (
     "B-1AH",
     "B-1BH",
     "D-3BH",
     "K-3H",
 )
-NORNE_INJECTOR_WELLS: Tuple[str, ...] = (
+NORNE_INJECTOR_WELLS: tuple[str, ...] = (
     "C-1H",
     "C-2H",
     "C-3H",
@@ -75,16 +77,15 @@ NORNE_INJECTOR_WELLS: Tuple[str, ...] = (
     "F-3H",
     "F-4H",
 )
-NORNE_REGIME_MAP: Dict[str, str] = {
-    w: ("continuous" if w in NORNE_CONTINUOUS_WELLS else "intermittent")
-    for w in NORNE_SCORED_WELLS
+NORNE_REGIME_MAP: dict[str, str] = {
+    w: ("continuous" if w in NORNE_CONTINUOUS_WELLS else "intermittent") for w in NORNE_SCORED_WELLS
 }
 
 # Approximate reservoir gas formation volume factor (rm3/Sm3) at ~250 bar for WAG voidage equivalence
 BG_RES_EQUIV: float = 0.004
 
 # Reference Colab CPU High-RAM wall-clock seconds: (history_ckpt_sec, restart_sec, total_sec)
-OPM_RUNTIME_SEC: Dict[str, Tuple[float, float, float]] = {
+OPM_RUNTIME_SEC: dict[str, tuple[float, float, float]] = {
     "wconhist_oracle": (215.42, 0.0, 215.42),
     "opm_blind_bhp_frozen_inj": (215.42, 24.83, 240.25),
     "opm_blind_lrat_frozen_inj": (215.42, 34.21, 249.63),
@@ -92,7 +93,7 @@ OPM_RUNTIME_SEC: Dict[str, Tuple[float, float, float]] = {
 }
 
 
-def _load_opm_runtime_sec(opm_dir: Optional[Path | str]) -> Dict[str, Tuple[float, float, float]]:
+def _load_opm_runtime_sec(opm_dir: Path | str | None) -> dict[str, tuple[float, float, float]]:
     """Parse OPM case timings from opm_report.md when available."""
     timings = dict(OPM_RUNTIME_SEC)
     if opm_dir is None:
@@ -121,6 +122,7 @@ def _load_opm_runtime_sec(opm_dir: Optional[Path | str]) -> Dict[str, Tuple[floa
         )
     return timings
 
+
 # ---------------------------------------------------------------------------
 # Data Loading, Injector Extraction & Ground-Truth Conservation
 # ---------------------------------------------------------------------------
@@ -128,7 +130,7 @@ def _load_opm_runtime_sec(opm_dir: Optional[Path | str]) -> Dict[str, Tuple[floa
 
 def extract_norne_injector_monthly(
     raw_summary_csv: Path | str,
-    out_csv: Optional[Path | str] = None,
+    out_csv: Path | str | None = None,
     injector_wells: Sequence[str] = NORNE_INJECTOR_WELLS,
     bg_res_equiv: float = BG_RES_EQUIV,
 ) -> pd.DataFrame:
@@ -177,8 +179,8 @@ def extract_norne_injector_monthly(
 
 def load_norne_panels(
     norne_dir: Path | str = "outputs/norne",
-    raw_summary_csv: Optional[Path | str] = None,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    raw_summary_csv: Path | str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load verified monthly observed producer panel and lightweight injector monthly table."""
     d = Path(norne_dir)
     obs = pd.read_csv(d / "observed_monthly.csv")
@@ -227,7 +229,7 @@ def assert_norne_obs_conservation(
 def _last_active_pre_tcut(
     obs_well: pd.DataFrame,
     t_cut_ts: pd.Timestamp,
-) -> Dict[str, float]:
+) -> dict[str, float]:
     """Return strictly pre-cutoff last active oil/water/liq rates and WC for a single well."""
     pre = obs_well.loc[obs_well["month_start"] < t_cut_ts].sort_values("month_start")
     act = pre.loc[pre["oil_rate_obs"] > FLOWING_OIL_RATE_THRESHOLD_SM3D]
@@ -255,12 +257,12 @@ def _make_pred_row(
     liq_rate: float,
     wc: float,
     allow_zero_liq_wc: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Construct a standardized prediction row compatible with ``compute_norne_opm_scoreboard``."""
     o = max(0.0, float(oil_rate)) if np.isfinite(oil_rate) else 0.0
-    l = max(o, float(liq_rate)) if np.isfinite(liq_rate) else o
-    w = max(0.0, l - o)
-    has_wc = (l > 1e-9 or allow_zero_liq_wc) and np.isfinite(wc)
+    liq = max(o, float(liq_rate)) if np.isfinite(liq_rate) else o
+    w = max(0.0, liq - o)
+    has_wc = (liq > 1e-9 or allow_zero_liq_wc) and np.isfinite(wc)
     wc_out = float(np.clip(wc, 0.0, 1.0)) if has_wc else np.nan
     return {
         "month_start": month_start,
@@ -268,7 +270,7 @@ def _make_pred_row(
         "well": well,
         "oil_rate_sim": o,
         "water_rate_sim": w,
-        "liq_rate_sim": l,
+        "liq_rate_sim": liq,
         "wc_sim": wc_out,
         "oil_vol_sim": o * float(days_in_period),
     }
@@ -284,7 +286,7 @@ class MonthlyCRMPKovalParams:
     producer: str
     tau_months: float
     q0: float
-    f_weights: Dict[str, float]
+    f_weights: dict[str, float]
     crm_fallback: bool
     r2_liq_train: float
     n_active_fit: int
@@ -302,16 +304,16 @@ class MonthlyCRMPKovalParams:
 class MonthlyCRMPKovalModel:
     """Strictly causal monthly CRMP + Koval model reusing ``volve.physics`` primitives."""
 
-    tau_grid: Tuple[float, ...] = (0.5, 1.0, 2.0, 3.0, 6.0, 12.0, 18.0, 24.0)
+    tau_grid: tuple[float, ...] = (0.5, 1.0, 2.0, 3.0, 6.0, 12.0, 18.0, 24.0)
     min_crm_active_months: int = 6
     min_koval_active_months: int = 4
-    k_bounds: Tuple[float, float] = (1.05, 25.0)
+    k_bounds: tuple[float, float] = (1.05, 25.0)
     fit_cutoff: str = ""
-    injector_wells: List[str] = field(default_factory=list)
-    params: Dict[str, MonthlyCRMPKovalParams] = field(default_factory=dict)
+    injector_wells: list[str] = field(default_factory=list)
+    params: dict[str, MonthlyCRMPKovalParams] = field(default_factory=dict)
 
     @staticmethod
-    def _inj_cols(inj_df: pd.DataFrame) -> List[str]:
+    def _inj_cols(inj_df: pd.DataFrame) -> list[str]:
         cols = sorted(c for c in inj_df.columns if str(c).startswith("tot_inj_rate::"))
         if not cols:
             cols = sorted(c for c in inj_df.columns if str(c).startswith("winj_rate::"))
@@ -323,7 +325,7 @@ class MonthlyCRMPKovalModel:
         inj_monthly: pd.DataFrame,
         eval_wells: Sequence[str],
         fit_cutoff: str | dt.date | pd.Timestamp,
-    ) -> "MonthlyCRMPKovalModel":
+    ) -> MonthlyCRMPKovalModel:
         cutoff_ts = pd.Timestamp(fit_cutoff)
         self.fit_cutoff = cutoff_ts.strftime("%Y-%m-%d")
 
@@ -344,8 +346,7 @@ class MonthlyCRMPKovalModel:
         I_mat = inj_aligned.to_numpy(dtype=np.float64)
 
         global_inj_active = [
-            bool(np.max(np.abs(I_mat[:, j])) > 1e-12 and np.std(I_mat[:, j]) > 1e-12)
-            for j in range(n_inj)
+            bool(np.max(np.abs(I_mat[:, j])) > 1e-12 and np.std(I_mat[:, j]) > 1e-12) for j in range(n_inj)
         ]
         if n_inj > 0 and not all(global_inj_active):
             zero_injs = [self.injector_wells[j] for j, ok in enumerate(global_inj_active) if not ok]
@@ -357,7 +358,7 @@ class MonthlyCRMPKovalModel:
             )
 
         raw_f_matrix = np.zeros((len(eval_wells), n_inj), dtype=np.float64)
-        temp_info: Dict[str, Dict[str, Any]] = {}
+        temp_info: dict[str, dict[str, Any]] = {}
 
         for wi, w in enumerate(eval_wells):
             gw = obs_pre.loc[obs_pre["well"] == w].set_index("month_start").reindex(months_pre)
@@ -537,7 +538,9 @@ class MonthlyCRMPKovalModel:
                 best_res = None
                 for k0, vp0 in init_list:
                     r_ls = least_squares(
-                        lambda theta, W=W_fit, y=wc_fit: KovalFractionalFlowModel.koval_fw(W / np.exp(theta[1]), theta[0]) - y,
+                        lambda theta, W=W_fit, y=wc_fit: (
+                            KovalFractionalFlowModel.koval_fw(W / np.exp(theta[1]), theta[0]) - y
+                        ),
                         x0=np.array([np.clip(k0, k_lo, k_hi), np.log(vp0)], dtype=np.float64),
                         bounds=([k_lo, np.log(vp_lo)], [k_hi, np.log(vp_hi)]),
                         max_nfev=200,
@@ -590,7 +593,11 @@ class MonthlyCRMPKovalModel:
                 y_fit = q_sub[act_sub]
                 d_fit = dec[act_sub]
                 denom_d = float(np.dot(d_fit, d_fit))
-                q0_hat = float(max(0.0, np.dot(d_fit, y_fit - inj_term[act_sub]) / denom_d)) if denom_d > 1e-9 else float(ti["q0"])
+                q0_hat = (
+                    float(max(0.0, np.dot(d_fit, y_fit - inj_term[act_sub]) / denom_d))
+                    if denom_d > 1e-9
+                    else float(ti["q0"])
+                )
                 pred_fit = q0_hat * d_fit + inj_term[act_sub]
                 ss_res = float(np.sum((pred_fit - y_fit) ** 2))
                 ss_tot = float(np.sum((y_fit - float(np.mean(y_fit))) ** 2))
@@ -653,7 +660,7 @@ class MonthlyCRMPKovalModel:
         days_map = obs.groupby("month_start")["days_in_period"].first().to_dict()
         frozen_vec = self._frozen_inj_rates(inj, t_cut_ts)
 
-        rows: List[Dict[str, Any]] = []
+        rows: list[dict[str, Any]] = []
         for w in eval_wells:
             p = self.params[w]
             gw = obs.loc[obs["well"] == w]
@@ -670,7 +677,10 @@ class MonthlyCRMPKovalModel:
                     if frozen_inj:
                         i_vec = frozen_vec
                     else:
-                        i_vec = np.array([float(inj_by_m.loc[m, c]) if (m in inj_by_m.index) else 0.0 for c in inj_cols], dtype=np.float64)
+                        i_vec = np.array(
+                            [float(inj_by_m.loc[m, c]) if (m in inj_by_m.index) else 0.0 for c in inj_cols],
+                            dtype=np.float64,
+                        )
                     q_liq = max(0.0, q_liq * a + (1.0 - a) * float(np.dot(f_vec, i_vec)))
 
                 td_cur = td_cur + (q_liq * days) / max(p.V_p, 1.0)
@@ -704,7 +714,7 @@ class MonthlyCRMPKovalModel:
         days_map = obs.groupby("month_start")["days_in_period"].first().to_dict()
         inj_mat = inj.set_index("month_start").reindex(all_months)[inj_cols].fillna(0.0).to_numpy(dtype=np.float64)
 
-        rows: List[Dict[str, Any]] = []
+        rows: list[dict[str, Any]] = []
         target_set = sorted(pd.Timestamp(m) for m in target_months)
         for w in eval_wells:
             p = self.params[w]
@@ -744,7 +754,11 @@ class MonthlyCRMPKovalModel:
                         q_liq = max(0.0, q_liq * a + (1.0 - a) * float(np.dot(f_vec, i_frozen)))
                     td_cur = td_cur + (q_liq * d_step) / max(p.V_p, 1.0)
 
-                wc_step = wc_cur if p.koval_fallback else float(np.clip(KovalFractionalFlowModel.koval_fw(td_cur, p.K_val), 0.0, 1.0))
+                wc_step = (
+                    wc_cur
+                    if p.koval_fallback
+                    else float(np.clip(KovalFractionalFlowModel.koval_fw(td_cur, p.K_val), 0.0, 1.0))
+                )
                 oil_step = q_liq * (1.0 - wc_step)
                 rows.append(_make_pred_row(tm, days_t, w, oil_step, q_liq, wc_step, allow_zero_liq_wc=True))
 
@@ -767,7 +781,7 @@ def _fit_predict_arps_open_loop(
     dca_helper = RollingCausalDCABaseline(mode="hyperbolic", b_grid=(0.0, 0.25, 0.5, 0.75, 1.0), d_max=0.008)
     dca_exp = RollingCausalDCABaseline(mode="exponential", d_max=0.008)
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for w in eval_wells:
         gw = obs_monthly.loc[obs_monthly["well"] == w].sort_values("month_start")
         pre_act = gw.loc[(gw["month_start"] < t_cut_ts) & (gw["oil_rate_obs"] > FLOWING_OIL_RATE_THRESHOLD_SM3D)].copy()
@@ -814,12 +828,12 @@ def _fit_predict_arps_open_loop(
 def run_mode1_open_loop_benchmark(
     obs_monthly: pd.DataFrame,
     inj_monthly: pd.DataFrame,
-    opm_dir: Optional[Path | str] = "outputs/norne",
+    opm_dir: Path | str | None = "outputs/norne",
     eval_wells: Sequence[str] = NORNE_SCORED_WELLS,
     excluded_wells: Sequence[str] = NORNE_EXCLUDED_WELLS,
     t_cut: str | dt.date | pd.Timestamp = NORNE_TCUT,
-    regime_map: Optional[Dict[str, str]] = None,
-) -> Dict[str, Any]:
+    regime_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Run Mode 1 pure 15-month open-loop benchmark (OPM Flow vs Naive, Arps DCA, CRMP+Koval)."""
     t_cut_ts = pd.Timestamp(t_cut)
     eff_regimes = regime_map or NORNE_REGIME_MAP
@@ -828,9 +842,9 @@ def run_mode1_open_loop_benchmark(
     blind_months = sorted(obs.loc[obs["month_start"] >= t_cut_ts, "month_start"].unique())
     days_map = obs.groupby("month_start")["days_in_period"].first().to_dict()
 
-    sb_rows: List[Dict[str, Any]] = []
-    pw_parts: List[pd.DataFrame] = []
-    pred_panels: Dict[str, pd.DataFrame] = {}
+    sb_rows: list[dict[str, Any]] = []
+    pw_parts: list[pd.DataFrame] = []
+    pred_panels: dict[str, pd.DataFrame] = {}
 
     # Load OPM Flow monthly rows when available
     opm_timings = _load_opm_runtime_sec(opm_dir)
@@ -911,7 +925,9 @@ def run_mode1_open_loop_benchmark(
 
     scoreboard_df = pd.DataFrame(sb_rows)
     per_well_df = pd.concat(pw_parts, ignore_index=True) if pw_parts else pd.DataFrame()
-    exact_obs_ksm3 = assert_norne_obs_conservation(scoreboard_df, obs, eval_wells=eval_wells, t_cut=t_cut_ts, tol_ksm3=1e-3)
+    exact_obs_ksm3 = assert_norne_obs_conservation(
+        scoreboard_df, obs, eval_wells=eval_wells, t_cut=t_cut_ts, tol_ksm3=1e-3
+    )
 
     return {
         "scoreboard_df": scoreboard_df,
@@ -921,14 +937,16 @@ def run_mode1_open_loop_benchmark(
         "exact_obs_ksm3": exact_obs_ksm3,
     }
 
+
 def _plot_mode1_figure(
     obs_monthly: pd.DataFrame,
-    mode1_res: Dict[str, Any],
-    mode2_res: Optional[Dict[str, Any]],
+    mode1_res: dict[str, Any],
+    mode2_res: dict[str, Any] | None,
     out_path: Path,
     t_cut_ts: pd.Timestamp,
 ) -> None:
     import matplotlib
+
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
@@ -963,7 +981,9 @@ def _plot_mode1_figure(
         r = sb1.loc[sb1["case_name"] == cn]
         if not r.empty:
             val = float(r["field_cum_oil_pred_ksm3"].iloc[0])
-            ax.scatter([obs_cum.index[-1]], [val], color=col, marker=mk, s=78, zorder=5, label=f"{lbl_base}, {val:,.1f})")
+            ax.scatter(
+                [obs_cum.index[-1]], [val], color=col, marker=mk, s=78, zorder=5, label=f"{lbl_base}, {val:,.1f})"
+            )
     ax.set_title("(a) 15-Month Field Cumulative Oil (kSm³)", fontweight="bold", fontsize=10.5)
     ax.set_ylabel("Cumulative oil (kSm³)")
     ax.legend(fontsize=7.6, loc="upper left")
@@ -971,7 +991,7 @@ def _plot_mode1_figure(
 
     # (b) Mode 1 Cont (6) & Vol-Weighted (10) Oil WAPE (%)
     ax = axes[0, 1]
-    m1_elig = sb1.loc[sb1["blind_oil_eligible"] == True].copy()
+    m1_elig = sb1.loc[sb1["blind_oil_eligible"].eq(True)].copy()
     labels_short = {
         "opm_blind_bhp_frozen_inj": "OPM\n(frozen inj)",
         "opm_blind_lrat_frozen_inj": "OPM LRAT\n(frozen inj)",
@@ -984,7 +1004,9 @@ def _plot_mode1_figure(
     x = np.arange(len(m1_elig))
     w_bar = 0.36
     ax.bar(x - w_bar / 2, m1_elig["oil_wape_continuous_pct"], w_bar, label="Continuous (6 wells)", color="#1f77b4")
-    ax.bar(x + w_bar / 2, m1_elig["oil_wape_vol_weighted_pct"], w_bar, label="Volume-weighted (10 wells)", color="#ff7f0e")
+    ax.bar(
+        x + w_bar / 2, m1_elig["oil_wape_vol_weighted_pct"], w_bar, label="Volume-weighted (10 wells)", color="#ff7f0e"
+    )
     ax.set_xticks(x)
     ax.set_xticklabels([labels_short.get(c, c) for c in m1_elig["case_name"]], fontsize=7.6)
     ax.set_ylabel("Oil WAPE (%)")
@@ -1017,7 +1039,13 @@ def _plot_mode1_figure(
         d1_bl = mode2_res["blind_preds_by_h"].get(1, {}).get("Blend (50/25/25)")
         if d1_bl is not None:
             d1_b = d1_bl.loc[d1_bl["well"] == "D-1CH"].sort_values("target_date")
-            ax.plot(d1_b["target_date"], d1_b["wc_P50_mid"] * 100.0, color="#9b59b6", lw=2.0, label="Final ensemble (1-month)")
+            ax.plot(
+                d1_b["target_date"],
+                d1_b["wc_P50_mid"] * 100.0,
+                color="#9b59b6",
+                lw=2.0,
+                label="Final ensemble (1-month)",
+            )
     ax.axvline(t_cut_ts, ymin=0.0, ymax=0.80, color="red", ls=":", lw=1.4, label="Forecast cutoff", zorder=2)
     ax.set_title("(c) D-1CH Water Cut Recovery (%)", fontweight="bold", fontsize=10.5)
     ax.set_ylabel("Water cut (%)")

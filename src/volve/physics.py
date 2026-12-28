@@ -7,7 +7,6 @@ import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
 import joblib
 import numpy as np
@@ -25,7 +24,7 @@ def injector_short_tag(well: str) -> str:
     return s or "INJ"
 
 
-def get_injector_wells(inj_df: pd.DataFrame) -> List[str]:
+def get_injector_wells(inj_df: pd.DataFrame) -> list[str]:
     """Extract sorted injector well names from `wi::<well>` columns."""
     wells = [str(c).split("wi::", 1)[1] for c in inj_df.columns if str(c).startswith("wi::")]
     return sorted(wells)
@@ -47,7 +46,7 @@ def build_per_injector_daily(raw_df: pd.DataFrame) -> pd.DataFrame:
     inj_raw["BORE_WI_VOL"] = pd.to_numeric(inj_raw["BORE_WI_VOL"], errors="coerce").fillna(0.0).clip(lower=0.0)
 
     inj_wells = sorted(inj_raw["NPD_WELL_BORE_NAME"].unique().tolist())
-    data: Dict[str, np.ndarray] = {}
+    data: dict[str, np.ndarray] = {}
     for w in inj_wells:
         s = (
             inj_raw.loc[inj_raw["NPD_WELL_BORE_NAME"] == w]
@@ -105,7 +104,7 @@ class CRMPProducerParams:
     producer: str
     tau_days: float
     q0: float
-    f_weights: Dict[str, float]
+    f_weights: dict[str, float]
     J_bhp: float
     use_bhp: bool
     r2_liq_train: float
@@ -127,21 +126,21 @@ class CRMPModel:
     when downhole gauge coverage fails, e.g. 15/9-F-12 post-2010-10-11).
     """
 
-    tau_bounds: Tuple[float, float] = (5.0, 365.0)
+    tau_bounds: tuple[float, float] = (5.0, 365.0)
     j_max: float = 50.0
     pdg_min_uptime: float = 0.70
     pdg_recent_min_uptime: float = 0.50
     refine_tau: bool = False
     fit_cutoff: str = ""
-    injector_wells: List[str] = field(default_factory=list)
-    producer_params: Dict[str, CRMPProducerParams] = field(default_factory=dict)
+    injector_wells: list[str] = field(default_factory=list)
+    producer_params: dict[str, CRMPProducerParams] = field(default_factory=dict)
 
     def fit(
         self,
         prod_df: pd.DataFrame,
         inj_df: pd.DataFrame,
         fit_cutoff: str | pd.Timestamp,
-    ) -> "CRMPModel":
+    ) -> CRMPModel:
         cutoff = pd.Timestamp(fit_cutoff)
         self.fit_cutoff = cutoff.strftime("%Y-%m-%d")
 
@@ -189,22 +188,20 @@ class CRMPModel:
         tau_starts = tuple(float(np.clip(t0, tau_lo, tau_hi)) for t0 in (15.0, 45.0, 120.0, 250.0))
 
         wells = sorted(prod_pre["NPD_WELL_BORE_NAME"].astype(str).unique().tolist())
-        fitted_stage1: Dict[str, Tuple[float, float, np.ndarray, float, bool, bool, int, List[bool]]] = {}
-        well_linear: Dict[str, Tuple[np.ndarray, np.ndarray, bool, float, int]] = {}
-        fallback_params: Dict[str, CRMPProducerParams] = {}
+        fitted_stage1: dict[str, tuple[float, float, np.ndarray, float, bool, bool, int, list[bool]]] = {}
+        well_linear: dict[str, tuple[np.ndarray, np.ndarray, bool, float, int]] = {}
+        fallback_params: dict[str, CRMPProducerParams] = {}
 
         for w in wells:
             grp = prod_pre.loc[prod_pre["NPD_WELL_BORE_NAME"].astype(str) == w]
-            act_mask_raw = (
-                (grp["is_active"] == 1.0)
-                & grp["oil_24h"].notna()
-                & grp["wat_24h"].notna()
-            )
+            act_mask_raw = (grp["is_active"] == 1.0) & grp["oil_24h"].notna() & grp["wat_24h"].notna()
             act_dates = grp.loc[act_mask_raw, "DATEPRD"]
             if len(act_dates) < 15:
-                med_liq = float(
-                    (grp.loc[act_mask_raw, "oil_24h"] + grp.loc[act_mask_raw, "wat_24h"]).median()
-                ) if len(act_dates) > 0 else 0.0
+                med_liq = (
+                    float((grp.loc[act_mask_raw, "oil_24h"] + grp.loc[act_mask_raw, "wat_24h"]).median())
+                    if len(act_dates) > 0
+                    else 0.0
+                )
                 fallback_params[w] = CRMPProducerParams(
                     producer=w,
                     tau_days=float(np.clip(90.0, tau_lo, tau_hi)),
@@ -223,11 +220,9 @@ class CRMPModel:
             pos1 = int(cal_pre.get_loc(cal_end)) + 1
 
             g = grp.drop_duplicates("DATEPRD").set_index("DATEPRD").reindex(idx)
-            is_act = (
-                (g["is_active"] == 1.0)
-                & g["oil_24h"].notna()
-                & g["wat_24h"].notna()
-            ).to_numpy(dtype=bool, copy=True)
+            is_act = ((g["is_active"] == 1.0) & g["oil_24h"].notna() & g["wat_24h"].notna()).to_numpy(
+                dtype=bool, copy=True
+            )
             q_liq = (g["oil_24h"].fillna(0.0) + g["wat_24h"].fillna(0.0)).to_numpy(dtype=np.float64, copy=True)
             y_obs = q_liq[is_act]
             n_act = int(is_act.sum())
@@ -237,7 +232,7 @@ class CRMPModel:
             pdg = g["AVG_DOWNHOLE_PRESSURE"].where(g["AVG_DOWNHOLE_PRESSURE"] > 0)
             pdg_act_ok = pdg.to_numpy(dtype=np.float64, copy=True)[is_act]
             overall_ok = float(np.isfinite(pdg_act_ok).mean()) if n_act > 0 else 0.0
-            recent_ok = float(np.isfinite(pdg_act_ok[-min(90, n_act):]).mean()) if n_act > 0 else 0.0
+            recent_ok = float(np.isfinite(pdg_act_ok[-min(90, n_act) :]).mean()) if n_act > 0 else 0.0
             use_bhp = (overall_ok >= self.pdg_min_uptime) and (recent_ok >= self.pdg_recent_min_uptime)
 
             if use_bhp:
@@ -250,7 +245,18 @@ class CRMPModel:
             t_arr = np.arange(len(idx), dtype=np.float64)
             well_inj_active = [bool(np.max(np.abs(I_full[:pos1, ii])) > 1e-12) for ii in range(n_inj)]
 
-            def _resid(params: np.ndarray) -> np.ndarray:
+            def _resid(
+                params: np.ndarray,
+                *,
+                use_bhp: bool = use_bhp,
+                t_arr: np.ndarray = t_arr,
+                well_inj_active: list[bool] = well_inj_active,
+                pos0: int = pos0,
+                pos1: int = pos1,
+                dp_dt: np.ndarray = dp_dt,
+                is_act: np.ndarray = is_act,
+                y_obs: np.ndarray = y_obs,
+            ) -> np.ndarray:
                 tau = float(params[0])
                 q0 = float(params[1])
                 fs = params[2 : 2 + n_inj]
@@ -312,12 +318,12 @@ class CRMPModel:
             stride = 2 + n_inj
 
             def _solve_stage2_slsqp(
-                wl_map: Dict[str, Tuple[np.ndarray, np.ndarray, bool, float, int]],
-                init_theta: Dict[str, Tuple[float, np.ndarray, float]],
-            ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
-                x0_u: List[float] = []
-                bounds_u: List[Tuple[float, float]] = []
-                scaled_data: List[Tuple[np.ndarray, np.ndarray, float, np.ndarray]] = []
+                wl_map: dict[str, tuple[np.ndarray, np.ndarray, bool, float, int]],
+                init_theta: dict[str, tuple[float, np.ndarray, float]],
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
+                x0_u: list[float] = []
+                bounds_u: list[tuple[float, float]] = []
+                scaled_data: list[tuple[np.ndarray, np.ndarray, float, np.ndarray]] = []
 
                 for w in opt_wells:
                     A, y_obs, use_bhp, q_max, n_act = wl_map[w]
@@ -357,7 +363,8 @@ class CRMPModel:
                         bounds_u.append((0.0, 0.0))
 
                 if n_inj > 0:
-                    def _obj_and_grad(u: np.ndarray) -> Tuple[float, np.ndarray]:
+
+                    def _obj_and_grad(u: np.ndarray) -> tuple[float, np.ndarray]:
                         loss = 0.0
                         grad = np.zeros_like(u)
                         for wi_idx in range(n_w):
@@ -372,6 +379,7 @@ class CRMPModel:
                     well_active_mat = [fitted_stage1[w][7] for w in opt_wells]
                     cons = []
                     for ii in range(n_inj):
+
                         def _con(u: np.ndarray, ii: int = ii) -> float:
                             total = 0.0
                             for wi_idx in range(n_w):
@@ -433,25 +441,21 @@ class CRMPModel:
                                 f_m[wi_idx, ii] = float(
                                     np.clip(float(uw[1 + ii]) / max(float(s_rel[1 + ii]), 1e-12), 0.0, 1.0)
                                 )
-                    J_v[wi_idx] = (
-                        max(0.0, float(uw[-1]) / max(float(s_rel[-1]), 1e-12)) if use_bhp else 0.0
-                    )
+                    J_v[wi_idx] = max(0.0, float(uw[-1]) / max(float(s_rel[-1]), 1e-12)) if use_bhp else 0.0
 
                 for ii in range(n_inj):
                     if float(f_m[:, ii].sum()) > 1.0:
                         f_m[:, ii] = _project_capped_simplex(f_m[:, ii], cap=1.0)
                 return q0_v, f_m, J_v, s2_ok, s2_status
 
-            init_th_1 = {
-                w: (fitted_stage1[w][1], fitted_stage1[w][2], fitted_stage1[w][3]) for w in opt_wells
-            }
+            init_th_1 = {w: (fitted_stage1[w][1], fitted_stage1[w][2], fitted_stage1[w][3]) for w in opt_wells}
             q0_vec, f_mat, J_vec, stage2_ok, stage2_status = _solve_stage2_slsqp(well_linear, init_th_1)
-            tau_final: Dict[str, float] = {w: float(fitted_stage1[w][0]) for w in opt_wells}
-            tau_ref_status_map: Dict[str, Tuple[bool, int]] = {w: (True, 0) for w in opt_wells}
+            tau_final: dict[str, float] = {w: float(fitted_stage1[w][0]) for w in opt_wells}
+            tau_ref_status_map: dict[str, tuple[bool, int]] = {w: (True, 0) for w in opt_wells}
 
             if self.refine_tau:
-                well_linear_ref: Dict[str, Tuple[np.ndarray, np.ndarray, bool, float, int]] = {}
-                init_th_2: Dict[str, Tuple[float, np.ndarray, float]] = {}
+                well_linear_ref: dict[str, tuple[np.ndarray, np.ndarray, bool, float, int]] = {}
+                init_th_2: dict[str, tuple[float, np.ndarray, float]] = {}
                 for wi_idx, w in enumerate(opt_wells):
                     tau_cur = tau_final[w]
                     _, _, _, _, use_bhp, _, _, well_inj_active = fitted_stage1[w]
@@ -468,9 +472,9 @@ class CRMPModel:
                     pos0 = int(cal_pre.get_loc(t_start))
                     pos1 = int(cal_pre.get_loc(cal_end)) + 1
                     g = grp.drop_duplicates("DATEPRD").set_index("DATEPRD").reindex(idx)
-                    is_act = (
-                        (g["is_active"] == 1.0) & g["oil_24h"].notna() & g["wat_24h"].notna()
-                    ).to_numpy(dtype=bool, copy=True)
+                    is_act = ((g["is_active"] == 1.0) & g["oil_24h"].notna() & g["wat_24h"].notna()).to_numpy(
+                        dtype=bool, copy=True
+                    )
                     if use_bhp:
                         pdg = g["AVG_DOWNHOLE_PRESSURE"].where(g["AVG_DOWNHOLE_PRESSURE"] > 0)
                         pdg_sm = pdg.ffill(limit=7).rolling(7, min_periods=1).mean()
@@ -481,7 +485,18 @@ class CRMPModel:
                     t_arr = np.arange(len(idx), dtype=np.float64)
                     eff_inj_w = I_full @ f_fixed
 
-                    def _resid_tau(par: np.ndarray) -> np.ndarray:
+                    def _resid_tau(
+                        par: np.ndarray,
+                        *,
+                        use_bhp: bool = use_bhp,
+                        t_arr: np.ndarray = t_arr,
+                        eff_inj_w: np.ndarray = eff_inj_w,
+                        pos0: int = pos0,
+                        pos1: int = pos1,
+                        dp_dt: np.ndarray = dp_dt,
+                        is_act: np.ndarray = is_act,
+                        y_obs: np.ndarray = y_obs,
+                    ) -> np.ndarray:
                         tau_p = float(par[0])
                         q0_p = float(par[1])
                         J_p = float(par[-1]) if use_bhp else 0.0
@@ -574,7 +589,7 @@ class CRMPModel:
         rows = []
         for w in sorted(self.producer_params.keys()):
             p = self.producer_params[w]
-            row: Dict[str, object] = {
+            row: dict[str, object] = {
                 "producer": p.producer,
                 "tau_days": float(p.tau_days),
             }
@@ -598,7 +613,7 @@ class CRMPModel:
         os.replace(tmp, p)
 
     @staticmethod
-    def load(path: Path | str) -> "CRMPModel":
+    def load(path: Path | str) -> CRMPModel:
         return joblib.load(Path(path))
 
 
@@ -624,11 +639,11 @@ class KovalFractionalFlowModel:
     with Koval heterogeneity factor `K_val >= 1.0` and breakthrough pore-volume scale `V_p > 0`.
     """
 
-    k_bounds: Tuple[float, float] = (1.05, 25.0)
+    k_bounds: tuple[float, float] = (1.05, 25.0)
     throughput_mode: str = "produced_liquid"  # "produced_liquid" | "allocated_injection"
     k_ridge: float = 0.0
     fit_cutoff: str = ""
-    producer_params: Dict[str, KovalProducerParams] = field(default_factory=dict)
+    producer_params: dict[str, KovalProducerParams] = field(default_factory=dict)
 
     @staticmethod
     def koval_fw(t_d: np.ndarray | float, K_val: float) -> np.ndarray:
@@ -654,10 +669,10 @@ class KovalFractionalFlowModel:
     def fit(
         self,
         prod_df: pd.DataFrame,
-        crmp_model: Optional[CRMPModel],
-        inj_df: Optional[pd.DataFrame],
+        crmp_model: CRMPModel | None,
+        inj_df: pd.DataFrame | None,
         fit_cutoff: str | pd.Timestamp,
-    ) -> "KovalFractionalFlowModel":
+    ) -> KovalFractionalFlowModel:
         cutoff = pd.Timestamp(fit_cutoff)
         self.fit_cutoff = cutoff.strftime("%Y-%m-%d")
 
@@ -673,7 +688,7 @@ class KovalFractionalFlowModel:
                 "expected 'produced_liquid' or 'allocated_injection'."
             )
 
-        inj_pre: Optional[pd.DataFrame] = None
+        inj_pre: pd.DataFrame | None = None
         if self.throughput_mode == "allocated_injection" and inj_df is not None:
             inj_idx = pd.to_datetime(inj_df.index)
             inj_pre = inj_df.loc[inj_idx < cutoff].copy()
@@ -687,10 +702,7 @@ class KovalFractionalFlowModel:
         for w, grp in prod_pre.groupby("NPD_WELL_BORE_NAME", sort=True):
             ws = str(w)
             g = grp.drop_duplicates("DATEPRD").sort_values("DATEPRD")
-            liq_vol = (
-                g["BORE_OIL_VOL"].fillna(0.0).clip(lower=0.0)
-                + g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
-            )
+            liq_vol = g["BORE_OIL_VOL"].fillna(0.0).clip(lower=0.0) + g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
             cum_liq = liq_vol.cumsum().to_numpy(dtype=np.float64, copy=True)
             act = ((g["is_active"] == 1.0) & g["water_cut"].notna()).to_numpy(dtype=bool, copy=True)
             n_act = int(act.sum())
@@ -737,7 +749,12 @@ class KovalFractionalFlowModel:
                 for vp_mult in (0.3, 1.0, 3.0):
                     vp_init = float(np.clip(W_max * vp_mult, vp_lo, vp_hi))
 
-                    def _r_kov(par: np.ndarray) -> np.ndarray:
+                    def _r_kov(
+                        par: np.ndarray,
+                        *,
+                        W: np.ndarray = W,
+                        wc: np.ndarray = wc,
+                    ) -> np.ndarray:
                         res_vec = self.koval_fw(W / max(float(par[1]), 1e-6), float(par[0])) - wc
                         if k_ridge_sqrt > 0.0:
                             pen = k_ridge_sqrt * np.log(max(float(par[0]), 1e-6) / 2.0)
@@ -803,13 +820,13 @@ class KovalFractionalFlowModel:
         os.replace(tmp, p)
 
     @staticmethod
-    def load(path: Path | str) -> "KovalFractionalFlowModel":
+    def load(path: Path | str) -> KovalFractionalFlowModel:
         return joblib.load(Path(path))
 
 
 def _well_eff_inj_series(
     inj_df: pd.DataFrame,
-    crmp_p: Optional[CRMPProducerParams],
+    crmp_p: CRMPProducerParams | None,
     idx: pd.DatetimeIndex,
     smooth_prefix: str = "wi_30d::",
 ) -> np.ndarray:
@@ -826,7 +843,7 @@ def _well_eff_inj_series(
     return eff
 
 
-def _well_first_oil_date(grp: pd.DataFrame) -> Optional[pd.Timestamp]:
+def _well_first_oil_date(grp: pd.DataFrame) -> pd.Timestamp | None:
     """Return earliest date with `BORE_OIL_VOL > 0`, falling back to `DATEPRD.min()`."""
     if len(grp) == 0:
         return None
@@ -840,8 +857,8 @@ def _well_first_oil_date(grp: pd.DataFrame) -> Optional[pd.Timestamp]:
 
 def _compute_well_allocated_injection_cum(
     grp: pd.DataFrame,
-    inj_df: Optional[pd.DataFrame],
-    crmp_p: Optional[CRMPProducerParams],
+    inj_df: pd.DataFrame | None,
+    crmp_p: CRMPProducerParams | None,
     end_date: pd.Timestamp,
 ) -> pd.Series:
     """Compute cumulative daily allocated injection on a contiguous daily grid from `first_oil`."""
@@ -874,7 +891,7 @@ def compute_crmp_features(
     koval_model: KovalFractionalFlowModel,
     horizon_days: int = 30,
     min_on_stream_hrs: float = 6.0,
-) -> Dict[str, pd.DataFrame]:
+) -> dict[str, pd.DataFrame]:
     """Compute strictly causal daily CRMP + Koval feature tables per producer well.
 
     Every entry at calendar date `t` depends ONLY on `prod_df[DATEPRD <= t]`,
@@ -884,7 +901,7 @@ def compute_crmp_features(
     inj_idx_df.index = pd.to_datetime(inj_idx_df.index)
     H = float(max(horizon_days, 1))
 
-    out: Dict[str, pd.DataFrame] = {}
+    out: dict[str, pd.DataFrame] = {}
     prod_work = prod_df.copy()
     prod_work["DATEPRD"] = pd.to_datetime(prod_work["DATEPRD"])
 
@@ -918,9 +935,10 @@ def compute_crmp_features(
         liq_30d = liq_raw.dropna().rolling(30, min_periods=1).mean().reindex(idx).ffill().fillna(liq_7d).clip(lower=1.0)
 
         cum_liq = (
-            g["BORE_OIL_VOL"].fillna(0.0).clip(lower=0.0)
-            + g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
-        ).cumsum().to_numpy(dtype=np.float64, copy=True)
+            (g["BORE_OIL_VOL"].fillna(0.0).clip(lower=0.0) + g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0))
+            .cumsum()
+            .to_numpy(dtype=np.float64, copy=True)
+        )
 
         cp = crmp_model.producer_params.get(ws)
         kp = koval_model.producer_params.get(ws)
@@ -1013,21 +1031,16 @@ def predict_crmp_koval_baseline(
     throughput_mode = getattr(koval_model, "throughput_mode", "produced_liquid")
     prod_work = prod_df.copy()
     prod_work["DATEPRD"] = pd.to_datetime(prod_work["DATEPRD"])
-    cum_liq_map: Dict[str, pd.Series] = {}
-    q_liq_30_map: Dict[str, pd.Series] = {}
+    cum_liq_map: dict[str, pd.Series] = {}
+    q_liq_30_map: dict[str, pd.Series] = {}
     for w, grp in prod_work.groupby("NPD_WELL_BORE_NAME", sort=True):
         ws = str(w)
         g = grp.drop_duplicates("DATEPRD").set_index("DATEPRD").reindex(full_cal)
-        cl = (
-            g["BORE_OIL_VOL"].fillna(0.0).clip(lower=0.0)
-            + g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)
-        ).cumsum()
+        cl = (g["BORE_OIL_VOL"].fillna(0.0).clip(lower=0.0) + g["BORE_WAT_VOL"].fillna(0.0).clip(lower=0.0)).cumsum()
         if throughput_mode == "allocated_injection":
             cp_w = crmp_model.producer_params.get(ws)
             if cp_w is not None:
-                cum_inj_s = _compute_well_allocated_injection_cum(
-                    grp, inj_work, cp_w, end_date=full_cal.max()
-                )
+                cum_inj_s = _compute_well_allocated_injection_cum(grp, inj_work, cp_w, end_date=full_cal.max())
                 if _has_causal_allocated_injection(cum_inj_s, getattr(koval_model, "fit_cutoff", "")):
                     cl = cum_inj_s.reindex(full_cal, fill_value=0.0)
         liq_act = (g["oil_24h"] + g["wat_24h"]).where(g["is_active"] == 1.0)

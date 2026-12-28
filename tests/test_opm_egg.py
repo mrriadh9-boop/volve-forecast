@@ -363,3 +363,95 @@ def test_scoreboard_raw_panel_and_duplicate_guard_and_posterior_missing_step():
     bad_priors[1] = bad_priors[1].loc[bad_priors[1]["days"] != 100.0].copy()
     with pytest.raises(ValueError, match="missing pre-T_cut steps"):
         compute_pre_tcut_posterior_weights(ds["obs_df"], bad_priors, t_cut_days=180)
+
+
+# ---------------------------------------------------------------------------
+# Sprint 3A Targeted Regression Tests (B-09, B-10)
+# ---------------------------------------------------------------------------
+
+
+def test_b09_partial_post_tcut_wconinje_caught_by_verifier(tmp_path):
+    from volve.opm_egg import verify_counterfactual_deck_causality
+
+    base = _write_minimal_base_deck(tmp_path / "BASE_CF.DATA")
+    inj_sub = ("INJECT1", "INJECT2")
+    sched = generate_egg_injection_schedule(
+        total_days=240, step_days=10, change_interval_days=60, seed=5, injectors=inj_sub
+    )
+    t_cut = 120
+    # Fix pre-T_cut trailing window so frozen rates are exact 80.0 each (total 160.0).
+    sched.loc[(sched["days"] > t_cut - 30) & (sched["days"] <= t_cut), list(inj_sub)] = 80.0
+
+    ref_deck = tmp_path / "ref_frozen.DATA"
+    build_egg_realization_deck(
+        base_deck_path=base,
+        perm_include_path="PERM1_ECL.INC",
+        output_deck_path=ref_deck,
+        schedule_df=sched,
+        t_cut_days=t_cut,
+        frozen_post_tcut=True,
+        injectors=inj_sub,
+    )
+
+    # Partial post-T_cut block updates only INJECT1 to 100.0 while INJECT2 stays at pre-T_cut 80.0 -> total 180.0.
+    ref_text = ref_deck.read_text(encoding="utf-8")
+    partial_block = f"{POST_TCUT_FORECAST_MARKER}\nWCONINJE\n  'INJECT1' 'WATER' 'OPEN' 'RATE' 100.000 1* 500.0 /\n/"
+    cf_partial = tmp_path / "cf_partial.DATA"
+    cf_partial.write_text(ref_text.replace(POST_TCUT_FORECAST_MARKER, partial_block), encoding="utf-8")
+
+    with pytest.raises(AssertionError, match="exceeds capacity"):
+        verify_counterfactual_deck_causality(cf_partial, ref_deck, total_inj_cap_sm3d=170.0, injectors=inj_sub)
+    with pytest.raises(AssertionError, match="equality cap"):
+        verify_counterfactual_deck_causality(
+            cf_partial, ref_deck, total_inj_cap_sm3d=200.0, injectors=inj_sub, equality_total_inj=True
+        )
+    # If expected injector set contains an injector absent from pre-T_cut WCONINJE, equality check must fail.
+    with pytest.raises(AssertionError, match="incomplete"):
+        verify_counterfactual_deck_causality(
+            cf_partial,
+            ref_deck,
+            total_inj_cap_sm3d=200.0,
+            injectors=("INJECT1", "INJECT2", "INJECT3"),
+            equality_total_inj=True,
+        )
+
+
+def test_b10_posterior_weights_nonfinite_handling():
+    from volve.opm_egg import _summary_to_producer_panel
+
+    ds = generate_synthetic_egg_dataset(n_prior=3, total_days=200, step_days=10, t_cut_days=120, seed=17)
+    obs = ds["obs_df"].copy()
+    priors = {k: _summary_to_producer_panel(v) for k, v in ds["prior_frozen"].items()}
+
+    # Non-finite observed oil or wc raises ValueError.
+    obs_nan_oil = obs.copy()
+    obs_nan_oil.loc[obs_nan_oil["days"] == 50.0, "oil_rate_sm3d"] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_pre_tcut_posterior_weights(obs_nan_oil, priors, t_cut_days=120)
+
+    obs_inf_wc = obs.copy()
+    obs_inf_wc.loc[obs_inf_wc["days"] == 50.0, "wc_frac"] = np.inf
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_pre_tcut_posterior_weights(obs_inf_wc, priors, t_cut_days=120)
+
+    # Single realization with NaN/Inf gets zero weight; remaining finite weights sum to 1.0.
+    priors_one_bad = {k: v.copy() for k, v in priors.items()}
+    bad_rid = sorted(priors_one_bad.keys())[-1]
+    priors_one_bad[bad_rid].loc[priors_one_bad[bad_rid]["days"] == 50.0, "oil_rate_sm3d"] = np.nan
+    w_df = compute_pre_tcut_posterior_weights(obs, priors_one_bad, t_cut_days=120)
+    bad_w = float(w_df.loc[w_df["realization_id"] == bad_rid, "weight"].iloc[0])
+    good_w = w_df.loc[w_df["realization_id"] != bad_rid, "weight"].to_numpy(dtype=np.float64)
+    assert bad_w == 0.0
+    assert np.isclose(np.sum(good_w), 1.0)
+    ess = float(w_df["effective_sample_size"].iloc[0])
+    assert np.isfinite(ess)
+    assert 1.0 <= ess <= len(good_w) + 1e-9
+
+    # Also test Inf value gets zero weight and all realizations non-finite raises ValueError.
+    priors_all_bad = {}
+    for k, df in priors.items():
+        d2 = df.copy()
+        d2.loc[d2["days"] == 50.0, "wc_frac"] = np.inf
+        priors_all_bad[k] = d2
+    with pytest.raises(ValueError, match="Zero finite"):
+        compute_pre_tcut_posterior_weights(obs, priors_all_bad, t_cut_days=120)

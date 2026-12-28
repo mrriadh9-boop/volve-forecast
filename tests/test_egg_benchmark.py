@@ -9,18 +9,16 @@ from volve.egg_benchmark import (
     _panel_to_monthly_crmp_inputs,
     _train_predict_torch_quantile,
     generate_synthetic_egg_dataset,
-    main as egg_cli_main,
     run_egg_mode1_open_loop,
     run_egg_mode2_rolling,
 )
+from volve.egg_benchmark import main as egg_cli_main
 from volve.models import SingleTargetQuantileTCN
 from volve.opm_egg import EGG_PRODUCERS, verify_egg_obs_conservation
 
 
 def test_egg_mode1_and_mode2_smoke_end_to_end():
-    ds = generate_synthetic_egg_dataset(
-        n_prior=5, total_days=900, step_days=10, t_cut_days=600, seed=123
-    )
+    ds = generate_synthetic_egg_dataset(n_prior=5, total_days=900, step_days=10, t_cut_days=600, seed=123)
 
     m1 = run_egg_mode1_open_loop(
         obs_df=ds["obs_df"],
@@ -73,7 +71,6 @@ def test_egg_mode1_and_mode2_smoke_end_to_end():
         assert np.isfinite(mc_info["mean_phi_ar1"])
         assert mc_info["width_reduction_pct"] > 0.0
 
-
     # Verify H=90d WC blend weight metadata is recorded.
     h90_ens_row = sb2.loc[(sb2["horizon_days"] == 90) & (sb2["model"] == "Ensemble (50/25/25) CQR+ACI")]
     assert not h90_ens_row.empty
@@ -99,9 +96,7 @@ def test_egg_cli_from_summaries_round_trip(tmp_path):
     sdir = tmp_path / "summaries"
     odir = tmp_path / "out"
     sdir.mkdir(parents=True, exist_ok=True)
-    ds = generate_synthetic_egg_dataset(
-        n_prior=4, total_days=900, step_days=10, t_cut_days=600, seed=99
-    )
+    ds = generate_synthetic_egg_dataset(n_prior=4, total_days=900, step_days=10, t_cut_days=600, seed=99)
     ds["obs_df"].to_csv(sdir / "egg_observed_panel.csv", index=False)
     ds["inj_df"].to_csv(sdir / "egg_injector_panel.csv", index=False)
     ds["oracle_geo_frozen"].to_csv(sdir / "oracle_geology_frozen.csv", index=False)
