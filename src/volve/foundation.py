@@ -41,6 +41,18 @@ def _as_dt64_ns(values: Any) -> pd.Series | pd.DatetimeIndex:
     return pd.to_datetime(values).astype("datetime64[ns]")
 
 
+def _infer_freq_str(index: pd.DatetimeIndex) -> Optional[str]:
+    """Infer frequency string without Pandas4Warning across pandas 2.2+, 3.x, and 4.x."""
+    try:
+        with pd.option_context("future.infer_freq_returns_offset", True):
+            res = pd.infer_freq(index)
+    except (KeyError, ValueError, AttributeError):
+        res = pd.infer_freq(index)
+    if res is None:
+        return None
+    return str(res.freqstr) if hasattr(res, "freqstr") else str(res)
+
+
 def load_chronos3_pipeline(
     model_id: str = DEFAULT_CHRONOS3_MODEL_ID,
     device: str = "auto",
@@ -141,7 +153,7 @@ def build_causal_chronos_context(
         if len(gw) < int(min_context_steps):
             continue
         if freq is not None:
-            inferred = pd.infer_freq(pd.DatetimeIndex(gw[date_col]))
+            inferred = _infer_freq_str(pd.DatetimeIndex(gw[date_col]))
             if inferred is None:
                 raise ValueError(
                     f"Regular frequency {freq!r} could not be inferred for well {well_id!r} "
@@ -244,7 +256,7 @@ def prepare_volve_chronos_panels(
         )
         part["date"] = _as_dt64_ns(part["date"])
         if len(part) >= 3:
-            assert pd.infer_freq(pd.DatetimeIndex(part["date"])) == "D"
+            assert _infer_freq_str(pd.DatetimeIndex(part["date"])) == "D"
         assert not part[["oil_rate_sm3d", "wc_frac", "liq_rate_sm3d", "on_stream_hrs", "is_active", "field_wi_30d"]].isna().any().any()
         ctx_parts.append(part)
 

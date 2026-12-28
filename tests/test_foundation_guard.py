@@ -13,6 +13,7 @@ import pytest
 
 import volve.foundation as foundation
 from volve.foundation import (
+    _infer_freq_str,
     build_causal_chronos_context,
     load_chronos3_pipeline,
     predict_chronos3_rolling,
@@ -305,7 +306,7 @@ def test_prepare_volve_chronos_panels_past_only_and_f5_rule():
     assert set(ctx["well"].unique()) == {"15/9-F-11"}
     assert "15/9-F-5" not in set(ctx["well"].unique())
     assert (ctx["field_wi_30d"] > 0.0).all()
-    assert pd.infer_freq(pd.DatetimeIndex(ctx["date"])) == "D"
+    assert _infer_freq_str(pd.DatetimeIndex(ctx["date"])) == "D"
     # Shut-in gap on 2015-05-25 inherits strictly from 2015-05-24 (104.0), never 2015-05-27 (107.0).
     gap_row = ctx.loc[ctx["date"] == pd.Timestamp("2015-05-25")].iloc[0]
     assert np.isclose(gap_row["oil_rate_sm3d"], 104.0)
