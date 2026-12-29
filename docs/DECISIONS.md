@@ -1,6 +1,19 @@
 # Decisions and Trade-offs
 
+[Docs Index](README.md) · [Results](RESULTS.md) · [Custom Field](CUSTOM_FIELD.md) · [Architecture](ARCHITECTURE.md)
+
 A candid log of what was chosen, what was rejected, and what the evidence does and does not support. Numbers come from the saved CSVs summarized in [RESULTS.md](RESULTS.md).
+
+## Decision Summary
+
+| Area | Selected | Rejected / Caveat | Key Evidence |
+| :--- | :--- | :--- | :--- |
+| Model blend | Fixed 50/25/25 GRU / TCN / HistGBR | Per-field retuning (leakage risk) | +2.21 pts on Volve 30d; loses to simpler models on Egg & Norne 1m |
+| Reservoir physics | CRMP + Koval features; Gentil WOR in optimizer | Standalone oil forecast; unverified 0D gains | Koval WC beats baseline; 0D overstates `VRR=1` gain (`+1.84` vs. `+0.43 kSm³` in 3D) |
+| Uncertainty | Symmetric CQR + ACI; AR(1) / moving-block MC | Asymmetric Bonferroni CQR; Markov turnaround | 76.6% / 79.0% coverage (1.96x / 1.70x wider); -68.1% MC width |
+| Stage-1 uptime | Trailing 60-day average uptime | Hurdle classifier, GBR regressor, 30d average | Lowest OOF RMSE (`32.30` vs. `38.46` / `40.13 pts`); cannot foresee shut-ins |
+| 90-day revision (`v0.8.0`) | Bounded `±0.15` Koval-residual + `[0.25, 0.25, 0.50]` WC | Unbounded `v0.7.0` head (`9.27 pts` WC) | Cuts WC to `7.33 pts` (+0.54 pts oil WAPE); exploratory, CIs straddle zero |
+| Workflow & QA | Human-reviewed domain choices + automated drift tests | Unverified manual transcription | `tests/test_readme_metrics.py` locks docs to saved CSVs |
 
 ## 1. Model choices: GRU + TCN + HistGBR
 

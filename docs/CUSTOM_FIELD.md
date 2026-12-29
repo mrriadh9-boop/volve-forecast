@@ -1,6 +1,19 @@
 # Bring Your Own Field Guide (`v1.0.0`)
 
+[Docs Index](README.md) · [Results](RESULTS.md) · [Architecture](ARCHITECTURE.md) · [Decisions](DECISIONS.md)
+
 `volve-forecast` supports arbitrary multi-well waterflood production and injection CSVs through `volve forecast` (probabilistic forecasting with online CQR + ACI calibration and correlated Portfolio Monte Carlo) and `volve optimize` (state-anchored, risk-adjusted waterflood injection allocation). No Volve-specific well names, gauge rules, or anomaly filters are applied unless explicitly configured via `FieldSchema`.
+
+> **CLI vs. benchmark notebooks:** Use `volve forecast` and `volve optimize` locally for your own field CSVs—no GPU or OPM Flow installation is required. The 6 Colab notebooks in `notebooks/` (indexed in [docs/README.md](README.md)) exist solely to reproduce the frozen Volve, Norne, and Egg benchmark artifacts.
+
+```mermaid
+flowchart LR
+    A["producers.csv (+ injectors.csv)"] --> B["load_field_csv (Alias Match & Cadence)"]
+    B --> C["volve forecast (ML + CQR+ACI + MC)"]
+    B --> D["volve optimize (CRMP + Gentil WOR + CVaR)"]
+    C --> E["calibrated_predictions, scoreboards, portfolio_mc"]
+    D --> F["optimal_schedule, connectivity_bootstrap, summary"]
+```
 
 ## Expected CSV Schemas
 
@@ -28,18 +41,36 @@ Column matching is case-insensitive and can be overridden explicitly via CLI fla
 | Wellhead temperature (WHT) | Optional | `wht`, `avg_wht_p`, `wellhead_temperature`, `tht` |
 | Choke size / dP | Optional | `choke`, `avg_choke_size_p`, `choke_size`, `choke_pct`; `dp_choke`, `dp_choke_size`, `choke_dp` |
 
-*\*At least one of `water` or `water_cut` is recommended; if `water` is absent and `water_cut` is provided, water rate is derived automatically. Volume-style columns (`*_vol`) are automatically normalized to daily rates when `on_stream_hrs` is present.*
+*\*At least one of `water` or `water_cut` is recommended; if `water` is absent and `water_cut` is provided, water rate is derived from oil rate and water cut. Volume-style columns (`*_vol`) are normalized to daily rates when `on_stream_hrs` is present.*
 
-### Optional Sensors, Cadence Auto-Detection & Zero-Leakage Guarantees
+### Optional Sensors, Cadence Detection & Pre-Cutoff Causality
 
-- **Missing optional sensors:** Missing `bhp`, `whp`, `wht`, `choke`, or `dp_choke` columns are filled with `NaN` without warnings; missing `on_stream_hrs` defaults to `24.0` on active (`oil > 0`) rows and `0.0` otherwise. Sensorless fields fall back gracefully without dropping rows.
-- **Cadence auto-detection:** Median positive per-well date spacing is detected automatically (`step_days <= 1.5` routes to `"daily"`; larger intervals such as 10-day or monthly reports route to `"multi_day"`).
+- **Missing optional sensors:** Missing `bhp`, `whp`, `wht`, `choke`, or `dp_choke` columns are filled with `NaN` without warnings; missing `on_stream_hrs` defaults to `24.0` on active (`oil > 0`) rows and `0.0` otherwise. Sensorless fields run without dropping rows.
+- **Cadence detection:** Median positive per-well date spacing is inferred from timestamps (`step_days <= 1.5` routes to `"daily"`; larger intervals such as 10-day or monthly reports route to `"multi_day"`).
 - **Fail-fast validation:** Unparseable dates, empty producer tables, duplicate `(well, date)` keys, negative rates/volumes, or out-of-range `water_cut` (`< 0` or `> 1`) raise a clear `ValueError`.
-- **Zero-leakage causality:** All scalers, CRMP/Koval/Gentil-WOR physics fits, feature-set selection, model training, and CQR + ACI warmup residuals are computed strictly before `cutoff_date`. Multi-day injector alignment uses backward-only forward-fill (`.ffill().fillna(0.0)`), never look-ahead backfill.
+- **Pre-cutoff causality:** All scalers, CRMP/Koval/Gentil-WOR physics fits, feature-set selection, model training, and CQR + ACI warmup residuals are computed strictly before `cutoff_date`. Multi-day injector alignment uses backward-only forward-fill (`.ffill().fillna(0.0)`), never look-ahead backfill.
 
 ## CLI Quick Start
 
 ### Forecast & calibrate a custom field (`volve forecast`)
+
+Bash (Linux / macOS):
+
+```bash
+# Daily or multi-day producers + separate injectors CSV
+volve forecast \
+  --csv path/to/producers.csv \
+  --injectors-csv path/to/injectors.csv \
+  --cutoff 2024-01-01 \
+  --horizon 30 \
+  --model-family blend_all \
+  --output-dir outputs_custom/forecast
+
+# Fast smoke sanity run on a single unified CSV (without injectors or surface sensors)
+volve forecast --csv path/to/field.csv --smoke --output-dir outputs_custom/smoke
+```
+
+PowerShell (Windows):
 
 ```powershell
 # Daily or multi-day producers + separate injectors CSV
@@ -56,6 +87,34 @@ volve forecast --csv path/to/field.csv --smoke --output-dir outputs_custom/smoke
 ```
 
 ### Optimize post-cutoff water injection (`volve optimize`)
+
+Bash (Linux / macOS):
+
+```bash
+# Voidage-preserving (VRR=1) P90-aware CVaR reallocation across 4 staged control blocks
+volve optimize \
+  --csv path/to/producers.csv \
+  --injectors-csv path/to/injectors.csv \
+  --cutoff 2024-01-01 \
+  --horizon 1440 \
+  --blocks 4 \
+  --inj-min 40 --inj-max 120 \
+  --risk-aversion 0.5 \
+  --fractional-flow gentil_wor \
+  --equality-total-inj \
+  --output-dir outputs_custom/opt
+
+# Economic water-throttling mode (disable VRR=1 equality and penalize produced water)
+volve optimize \
+  --csv path/to/producers.csv \
+  --injectors-csv path/to/injectors.csv \
+  --cutoff 2024-01-01 \
+  --water-cost-ratio 0.05 \
+  --no-equality-total-inj \
+  --output-dir outputs_custom/opt_npv
+```
+
+PowerShell (Windows):
 
 ```powershell
 # Voidage-preserving (VRR=1) P90-aware CVaR reallocation across 4 staged control blocks
@@ -116,8 +175,8 @@ print(opt.optimal_schedule_df)
 - `test_scoreboard.csv` — per-well and field-mean oil WAPE and water-cut MAE against the trailing anchor baseline.
 - `calibration_scoreboard.csv` — raw vs. calibrated 80% interval coverage, width, and Winkler score.
 - `portfolio_mc.csv` — AR(1) correlated cumulative oil Monte Carlo P90–P10 intervals vs. naive daily-bound sums.
-- `run_metadata.json` — detected cadence, `step_days`, `val_start`, `cutoff_date`, auto-selected `feature_set`, and configuration metadata.
-- `crmp_parameters.csv` and `koval_parameters.csv` — exported automatically on daily waterfloods when positive pre-cutoff injection is present.
+- `run_metadata.json` — detected cadence, `step_days`, `val_start`, `cutoff_date`, selected `feature_set`, and configuration metadata.
+- `crmp_parameters.csv` and `koval_parameters.csv` — exported on daily waterfloods when positive pre-cutoff injection is present.
 
 ### `volve optimize` (`--output-dir`)
 
@@ -127,4 +186,3 @@ print(opt.optimal_schedule_df)
 - `optimization_summary.json` — baseline vs. optimized surrogate mean, P90, CVaR10, incremental oil, water change, and runtime metadata.
 
 > **Note:** For extreme dry-oil histories (water cut near 0) or ultra-high water-cut histories (water cut above 0.99), prefer the default `gentil_wor` fractional-flow model over `koval`; Koval's water-cut response is poorly conditioned at both ends.
-

@@ -1,6 +1,31 @@
 # Detailed Results and Benchmark Reference
 
-This document contains the per-well tables, cross-validation logs, metric definitions, and diagnostics behind [README.md](../README.md). Frozen Volve outputs (`outputs/tables/`, `outputs/figures/`) come from the `v0.8.0` run (standard well features at 7 and 30 days, bounded `±0.15` Koval-residual physics-assisted features with `[0.25, 0.25, 0.50]` water-cut blend weights at 90 days). Egg Model and Chronos-3 outputs come from `v0.9.0`, counterfactual optimization outputs from `v1.0.0`, and Norne results reflect the CSV scoreboards in `outputs/norne/`.
+[Docs Index](README.md) · [Custom Field](CUSTOM_FIELD.md) · [Architecture](ARCHITECTURE.md) · [Decisions](DECISIONS.md) · [Project README](../README.md)
+
+This document contains the per-well tables, cross-validation logs, metric definitions, and diagnostics behind [README.md](../README.md).
+
+## Contents
+
+1. [Metric Definitions and Accounting Conventions](#1-metric-definitions-and-accounting-conventions)
+2. [Volve Headline Summary (`v0.8.0`)](#2-volve-headline-summary-v080)
+3. [Volve Pre-Cutoff Cross-Validation (`< 2015-06-01`, 3 Expanding Folds)](#3-volve-pre-cutoff-cross-validation--2015-06-01-3-expanding-folds)
+4. [Volve Reservoir Physics and Gauge Diagnostics](#4-volve-reservoir-physics-and-gauge-diagnostics)
+5. [Volve Per-Well Test Results (`>= 2015-06-01`)](#5-volve-per-well-test-results--2015-06-01)
+6. [Norne and OPM Flow Cross-Field Benchmark](#6-norne-and-opm-flow-cross-field-benchmark)
+7. [Egg Model Twin Experiment and Chronos-3 Scaling (`v0.9.0`)](#7-egg-model-twin-experiment-and-chronos-3-scaling-v090)
+8. [Counterfactual Waterflood Optimization Verified in 3D OPM Flow (`v1.0.0`)](#8-counterfactual-waterflood-optimization-verified-in-3d-opm-flow-v100)
+9. [Assumptions and Known Limitations](#9-assumptions-and-known-limitations)
+
+## Benchmark Scope Matrix
+
+| Benchmark | Provenance | Cadence & Split | Scope | Primary Artifacts |
+| :--- | :---: | :--- | :--- | :--- |
+| Volve | `v0.8.0` | Daily, blind `>= 2015-06-01` (5 producers) | 7/30/90d ML + physics, CQR+ACI, active & calendar MC, 5-origin backtest | `outputs/tables/`, `outputs/figures/` |
+| Norne | `v0.8.0` | Monthly, blind `>= 2005-09-01` (10 producers) | 15m open-loop OPM Flow vs. CRMP+Koval; 1m/3m rolling ML & DCA | `outputs/norne/` |
+| Egg + Chronos-3 | `v0.9.0` | 10-day, `T_cut = 2160d` (4 producers) | Uncontaminated 3D twin experiment (Mode 1 & 2) + zero-shot Chronos-3 | `outputs/egg/`, [foundation_challenger.csv](../outputs/tables/foundation_challenger.csv) |
+| Egg Opt | `v1.0.0` | 10-day, `T_cut = 1440d / 2160d` (8 injectors) | Bootstrap CRMP + Gentil WOR optimization graded in 3D OPM Flow (12 runs) | [egg_opt_scoreboard.csv](../outputs/egg/egg_opt_scoreboard.csv) |
+
+Frozen Volve outputs (`outputs/tables/`, `outputs/figures/`) come from the `v0.8.0` run (standard well features at 7 and 30 days, bounded `±0.15` Koval-residual physics-assisted features with `[0.25, 0.25, 0.50]` water-cut blend weights at 90 days). Egg Model and Chronos-3 outputs come from `v0.9.0`, counterfactual optimization outputs from `v1.0.0`, and Norne results reflect the CSV scoreboards in `outputs/norne/`.
 
 **Reconciliation notes**
 
@@ -327,11 +352,11 @@ Oil models train strictly on active-to-active monthly transitions (`oil_actual >
 
 ## 7. Egg Model Twin Experiment and Chronos-3 Scaling (`v0.9.0`)
 
-To eliminate the Norne history-match caveat, `v0.9.0` introduces an uncontaminated 3D OPM Flow twin experiment on the TU Delft Egg Model (`Egg_Model_Data_Files_v2`, Jansen et al., 2014, `doi:10.4121/uuid:916c86cd-3558-4672-829a-105c62985ab2`). Realization `0` (`mDARCY.INC`) acts as hidden truth under an excited 8-injector schedule (`360` completed report steps `10..3600` at `10`-day cadence, `T_cut = 2160` days, blind window `2170..3600`). Realizations `1..20` form the prior ensemble. Observed field cumulative oil across the blind window is **33.118 kSm³** (`33.1 kSm³`), conserved across every Mode 1 and Mode 2 scoreboard row (`span = 0.00e+00`).
+To eliminate the Norne history-match caveat, `v0.9.0` introduces an uncontaminated 3D OPM Flow twin experiment on the TU Delft Egg Model (`Egg_Model_Data_Files_v2`, Jansen et al., 2014, [doi:10.4121/uuid:916c86cd-3558-4672-829a-105c62985ab2](https://doi.org/10.4121/uuid:916c86cd-3558-4672-829a-105c62985ab2)). Realization `0` (`mDARCY.INC`) acts as hidden truth under an excited 8-injector schedule (`360` completed report steps `10..3600` at `10`-day cadence, `T_cut = 2160` days, blind window `2170..3600`). Realizations `1..20` form the prior ensemble. Observed field cumulative oil across the blind window is **33.118 kSm³** (`33.1 kSm³`), conserved across every Mode 1 and Mode 2 scoreboard row (`span = 0.00e+00`).
 
-Source CSVs live under `outputs/egg/` and `outputs/tables/foundation_challenger.csv`.
+Source CSVs live under `outputs/egg/` and [foundation_challenger.csv](../outputs/tables/foundation_challenger.csv).
 
-### Mode 1 — Open-Loop from `T_cut = 2160` (`outputs/egg/egg_mode1_scoreboard.csv`)
+### Mode 1 — Open-Loop from `T_cut = 2160` ([egg_mode1_scoreboard.csv](../outputs/egg/egg_mode1_scoreboard.csv))
 
 | Case | Oil WAPE (%) | Vol-Wtd Oil WAPE (%) | WC MAE (pts) | Field Cum. Oil Err (%) | Cov 80% (Oil / WC) | Runtime (s) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -344,12 +369,12 @@ Source CSVs live under `outputs/egg/` and `outputs/tables/foundation_challenger.
 | Last-30d Median | 46.2% | 49.3% | 2.31 | +47.9% | — | 0.02 s |
 
 - **Runtime accounting:** Mode 1 OPM table runtimes (`1.32–2.52 s`) measure ensemble aggregation and scoring over cached OPM summaries; upstream single-rank OPM Flow simulations on Colab CPU High-RAM took `149.3 s` (Oracle-Geology) and `208.1–229.2 s` per 3,600-day realization (~20 min parallelized across 4 workers for `N = 20`).
-- **Posterior ESS degeneracy (`outputs/egg/egg_posterior_weights.csv`):** Pre-`T_cut` likelihood weighting lowers macro oil WAPE from **55.3%** (prior) to **35.3%** (posterior), versus **7.1%** with oracle geology. However, weight concentrates sharply (`ESS = 1.85`): `r05` (`0.696`), `r02` (`0.234`), `r13` (`0.049`), and `r17` (`0.017`) absorb `99.6%` of total mass, collapsing ensemble spread and driving raw posterior coverage down to `8.3% / 10.4%`.
-- **High water-cut Koval leverage:** Because the mature Egg waterflood operates near high water cut, small errors in predicted `wc_frac` are amplified into large relative oil-rate errors in `CRMP + Koval` (`83.3%` Mode 1, `48.1%` / `74.9%` Mode 2), whereas observed-only decline/ML models directly anchor oil rate.
+- **Posterior ESS degeneracy ([egg_posterior_weights.csv](../outputs/egg/egg_posterior_weights.csv)):** Pre-`T_cut` likelihood weighting lowers macro oil WAPE from **55.3%** (prior) to **35.3%** (posterior), versus **7.1%** with oracle geology. However, weight concentrates sharply (`ESS = 1.85`): `r05` (`0.696`), `r02` (`0.234`), `r13` (`0.049`), and `r17` (`0.017`) absorb `99.6%` of total mass, collapsing ensemble spread and driving raw posterior coverage down to `8.3% / 10.4%`.
+- **High water-cut error amplification (Koval):** Because the mature Egg waterflood operates near high water cut, small errors in predicted `wc_frac` are amplified into large relative oil-rate errors in `CRMP + Koval` (`83.3%` Mode 1, `48.1%` / `74.9%` Mode 2), whereas observed-only decline/ML models directly anchor oil rate.
 
 ![Egg Model Mode 1 open-loop diagnostics](../outputs/egg/egg_open_loop_diagnostics.png)
 
-### Mode 2 — Full Blind Rolling Scoreboard (`outputs/egg/egg_mode2_scoreboard.csv`)
+### Mode 2 — Full Blind Rolling Scoreboard ([egg_mode2_scoreboard.csv](../outputs/egg/egg_mode2_scoreboard.csv))
 
 | Horizon | Model | Oil WAPE (%) | Vol-Wtd Oil (%) | WC MAE (pts) | Field Cum. Oil Err | Oil Cov 80% | WC Cov 80% | Oil Winkler | WC Winkler |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -369,7 +394,7 @@ Source CSVs live under `outputs/egg/` and `outputs/tables/foundation_challenger.
 | H=90d | Ensemble (50/25/25) CQR+ACI | 13.4% | 13.3% | 1.07 | -7.8% | 86.5% | 80.6% | 4.32 | 0.047 |
 | H=90d | OPM Quarterly Open-Loop (10-90d avg) | 38.7% | 40.8% | 1.36 | -9.5% | 17.0% | 9.9% | 16.87 | 0.111 |
 
-### Exact `H=90d` Matched Parity (`n = 64` rows, `3.608 kSm³`, `outputs/egg/egg_mode2_h90_exact_parity.csv`)
+### Exact `H=90d` Matched Parity (`n = 64` rows, `3.608 kSm³`, [egg_mode2_h90_exact_parity.csv](../outputs/egg/egg_mode2_h90_exact_parity.csv))
 
 | Model | Oil WAPE (%) | Vol-Wtd Oil (%) | WC MAE (pts) | Field Cum. Oil Err | Oil Cov 80% | WC Cov 80% |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -382,7 +407,7 @@ Source CSVs live under `outputs/egg/` and `outputs/tables/foundation_challenger.
 | Ensemble (50/25/25) CQR+ACI | 13.6% | 13.9% | 1.04 | -7.3% | 85.9% | 81.2% |
 | OPM Rolling 90d Posterior (exact H=90d) | 38.5% | 40.6% | 1.18 | -9.6% | 17.2% | 9.4% |
 
-### Pre-Cutoff 3-Fold Expanding CV Summary (`outputs/egg/egg_mode2_cv.csv`)
+### Pre-Cutoff 3-Fold Expanding CV Summary ([egg_mode2_cv.csv](../outputs/egg/egg_mode2_cv.csv))
 
 | Horizon | Model | Mean Oil WAPE (%) | Mean WC MAE (pts) |
 | :--- | :--- | :---: | :---: |
@@ -397,7 +422,7 @@ Source CSVs live under `outputs/egg/` and `outputs/tables/foundation_challenger.
 | H=90d | Q-TCN | 20.6% | 1.76 |
 | H=90d | Q-GRU | 23.8% | 1.38 |
 
-### Correlated AR(1) Portfolio MC (`outputs/egg/egg_portfolio_mc.csv`)
+### Correlated AR(1) Portfolio MC ([egg_portfolio_mc.csv](../outputs/egg/egg_portfolio_mc.csv))
 
 | Horizon | MC P90–P10 (`kSm³`) | MC P50 (`kSm³`) | Naive Sum P90–P10 (`kSm³`) | Width Reduction | Mean AR(1) `phi` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -406,7 +431,7 @@ Source CSVs live under `outputs/egg/` and `outputs/tables/foundation_challenger.
 
 ![Egg Model Mode 2 diagnostics](../outputs/egg/egg_mode2_diagnostics.png)
 
-### Zero-Shot Chronos-3 Scaling Study (`outputs/tables/foundation_challenger.csv`, 20 Rows)
+### Zero-Shot Chronos-3 Scaling Study ([foundation_challenger.csv](../outputs/tables/foundation_challenger.csv), 20 Rows)
 
 All models ran strictly with `future_df=None`, regular frequency enforcement (`10D` Egg, `D` Volve), and `keep_final_step_only=True`.
 
@@ -447,7 +472,7 @@ To test whether a fast, strictly pre-cutoff analytical surrogate can recommend a
 - **Constraints & objective:** Per-injector bounds `40 <= I_i <= 120 Sm³/d`. Sweep reallocation policies enforce exact voidage maintenance (`VRR=1`: `sum_i I_i(k) == Q_base`, where `Q_base = 645.60 Sm³/d` at `T_cut = 2160d` and `638.47 Sm³/d` at `T_cut = 1440d`), while the NPV policy relaxes equality (`sum_i I_i <= Q_base`) with water disposal cost ratio `c_w = 0.05` (`V = N_p - 0.05 * W_p`). Risk-adjusted policies maximize `(1 - lambda) * E[V] + lambda * CVaR_0.10[V]` (`lambda = 0.5`).
 - **Pre-`T_cut` deck verification & conservation:** Every generated Eclipse `.DATA` deck passes `verify_counterfactual_deck_causality(...)` before running `flow`, confirming byte-identical pre-`T_cut` schedules, zero post-`T_cut` history-match keywords, and exact feasibility. Across all 12 3D OPM Flow runs, pre-`T_cut` cumulative oil drift is `0.000 kSm³` (`464.232 kSm³` at `2160d`; `430.421 kSm³` at `1440d`).
 
-### 3D OPM Flow Counterfactual Scoreboard (`outputs/egg/egg_opt_scoreboard.csv`, 12 Rows)
+### 3D OPM Flow Counterfactual Scoreboard ([egg_opt_scoreboard.csv](../outputs/egg/egg_opt_scoreboard.csv), 12 Rows)
 
 | Cutoff | Policy | OPM Oil (`kSm³`) | Delta Oil (`kSm³`) | Delta Oil (`%`) | OPM Water (`kSm³`) | Water Delta (`%`) | NPV Proxy (`kSm³`) | Delta NPV (`kSm³`) | Surr. Oil Mean (`kSm³`) | Surr. Delta (`kSm³`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -464,12 +489,12 @@ To test whether a fast, strictly pre-cutoff analytical surrogate can recommend a
 | `1440d` | **CRMP+Gentil P90-Aware Staged Opt (`lambda=0.5, VRR=1, K=4`)** | **66.31** | **+1.29** | **+1.98%** | 1,312.80 | -0.10% | 0.67 | +1.35 | 56.99 | +4.16 |
 | `1440d` | CRMP+Gentil P90-Aware NPV Opt (`lambda=0.5, c_w=0.05, K=1`) | 45.26 | -19.76 | -30.39% | 645.99 | -50.84% | 12.96 | **+13.65** | 38.18 | -14.64 |
 
-### Schedule Reallocation & Surrogate-vs-OPM Findings (`outputs/egg/egg_opt_schedules.csv`, `outputs/egg/egg_opt_connectivity.csv`)
+### Schedule Reallocation & Surrogate-vs-OPM Findings ([egg_opt_schedules.csv](../outputs/egg/egg_opt_schedules.csv), [egg_opt_connectivity.csv](../outputs/egg/egg_opt_connectivity.csv))
 
 - **Reallocation mechanics (`T_cut = 2160d`):** Bootstrap CRMP identifies strong connectivity from `INJECT4/5/6` into lower-water-cut `PROD2` (`wc_0 = 92.6%`, `f_INJECT6 = 0.971`, `f_INJECT5 = 0.742`, `f_INJECT4 = 0.670`), while `INJECT1/2/3` primarily feed mature high-WC wells (`PROD1` `96.9%`, `PROD4` `95.2%`). Both deterministic and P90-aware `VRR=1` optimizers push `INJECT4/5/6` to `120.0 Sm³/d` and cut `INJECT1/2/3` to `40.0 Sm³/d`.
 - **P90-CVaR risk hedging payoff:** Where the deterministic point optimizer allocates aggressively to `INJECT8` (`120.0 Sm³/d`) and cuts `INJECT7` (`45.6 Sm³/d`) for `+0.39%` (`+0.13 kSm³`) OPM oil, the P90-aware CVaR optimizer hedges parameter uncertainty across both (`INJECT7 = 92.7 Sm³/d`, `INJECT8 = 72.9 Sm³/d`) and delivers **`+1.27%` (`+0.43 kSm³`)** OPM oil—more than triple the deterministic gain. At `T_cut = 1440d`, staged `K=4` control achieves **`+1.98%` (`+1.29 kSm³`)** OPM oil.
 - **Economic water-throttling (`c_w = 0.05`):** Relaxing `VRR=1` equality pins all 8 injectors to `40.0 Sm³/d` (`320.0 Sm³/d` total), cutting produced water by **`-50.8%`** at both cutoffs (`-50.82%` at `2160d`, `-50.84%` at `1440d`) and lifting NPV proxy by **`+9.35 kSm³`** (`2160d`) and **`+13.65 kSm³`** (`1440d`).
-- **Surrogate accuracy and 0D-vs-3D magnitude caveat:** State-anchored Gentil WOR predicts 4-year frozen baseline oil within ~1.7% (`33.02` vs. `33.59 kSm³` at `2160d`, eliminating the `-67.5%` unanchored Koval bias from `v0.9.0`). However, the 0D surrogate overestimates the *magnitude* of `VRR=1` incremental oil (`+1.84` vs. `+0.43 kSm³` at `2160d`; `+4.16` vs. `+1.29 kSm³` at `1440d`) because a 0D lumped tank cannot resolve 3D streamline re-routing and channelized sweep efficiency—confirming that fast 0D optimization is best used as a candidate generator verified by 3D physics simulation.
+- **Surrogate accuracy and 0D-vs-3D magnitude caveat:** State-anchored Gentil WOR predicts 4-year frozen baseline oil within ~1.7% (`33.02` vs. `33.59 kSm³` at `2160d`), eliminating the `-67.5%` unanchored Koval bias from `v0.9.0`. However, the 0D surrogate overstates `VRR=1` incremental oil (`+1.84` vs. `+0.43 kSm³` at `2160d`; `+4.16` vs. `+1.29 kSm³` at `1440d`) because a lumped tank cannot resolve 3D flow-path re-routing or channelized sweep efficiency. Use fast 0D optimization as a candidate generator, then verify every schedule in a 3D simulator.
 
 ![Egg Model 3D OPM Flow counterfactual waterflood optimization](../outputs/egg/egg_opt_diagnostics.png)
 
@@ -478,6 +503,10 @@ To test whether a fast, strictly pre-cutoff analytical surrogate can recommend a
 ## 9. Assumptions and Known Limitations
 
 - **Unpredictable shut-ins:** Operational choke changes and interventions dominate calendar-day oil error on intermittent Volve wells (`15/9-F-15 D`: `87.7%` shut-in error share; `15/9-F-1 C`: `44.4%` actual uptime), which is why trailing 60-day average uptime beats tree-based classifiers. In Norne Mode 1, open-loop models cannot see post-cutoff shut-ins (`B-1H` active 2/15 months, `E-2AH` 6/15, `D-4AH` 8/15).
-- **0D physics and deck observability limits:** On Volve, `15/9-F-12` lost its downhole pressure gauge after `2010-10-11` (`J_bhp = 0.0`, liquid fit `R² = -0.053`), verified `+8,000 Sm³` water spikes on `2008-05-24` / `2008-05-25` are masked to `NaN`, young wells hit Koval `K = 25.0`, and `F-1 C`, `F-11`, and `F-12` sit on `tau` bounds. On Norne, zero historical water injection rates in the schedule require extracting achieved injection from the OPM history run (`WWIT`/`WGIT`, with `C-1H` capped at 600 bara on 78/281 pre-cutoff steps); the 10-well CRMP mass balance omits roughly 10 abandoned older producers; the linear gas equivalence factor (`Bg = 0.004 rm³/Sm³`) approximates 3-phase black-oil gas dissolution; and `E-3CH` carries an atmospheric `1.01325 bara` floor in `NORNE_ATW2013.DATA`.
+- **0D physics and deck observability limits:** On Volve, `15/9-F-12` lost its downhole pressure gauge after `2010-10-11` (`J_bhp = 0.0`, liquid fit `R² = -0.053`), verified `+8,000 Sm³` water spikes on `2008-05-24` / `2008-05-25` are masked to `NaN`, young wells hit Koval `K = 25.0`, and `F-1 C`, `F-11`, and `F-12` sit on `tau` bounds. On Norne:
+  - Zero historical water injection rates in the schedule require extracting achieved injection from the OPM history run (`WWIT`/`WGIT`, with `C-1H` capped at 600 bara on 78/281 pre-cutoff steps).
+  - The 10-well CRMP mass balance omits roughly 10 abandoned older producers.
+  - The linear gas equivalence factor (`Bg = 0.004 rm³/Sm³`) approximates 3-phase black-oil gas dissolution.
+  - `E-3CH` carries an atmospheric `1.01325 bara` floor in `NORNE_ATW2013.DATA`.
 - **Monte Carlo and calendar-day oil scope:** Active-day Monte Carlo simulations (Volve and Norne) apply a Gaussian copula to active-rate residuals only (`max_gamma = 0.25`; pooled `0.218` on Volve; 3-month blocks on Norne). Coupled calendar-day Monte Carlo on Volve adds joint 14-day uptime residual blocks and a persistent well-level uptime-error term (`moving_block_uptime`), enclosing `4/5` wells (`15/9-F-14` falls below P90 after an unobserved uptime drop from `96.3%` to `84.7%`). Pre-cutoff validation out-of-fold predictions used for CQR warmup carry mild early-stopping optimism. Calendar-day oil uses an extended forward-fill fallback on shut-ins longer than 10 days, and Norne Mode 2 handles young-well cold starts (`E-2AH`, `E-3CH`) without a separate monthly uptime model.
 - **90-day statistical uncertainty and cyclic-well seed sensitivity:** At 90 days, the promoted bounded `±0.15` Koval-residual / `[0.25, 0.25, 0.50]` GBR-heavy configuration improves both oil WAPE (`29.20%` vs. `31.00%`) and water-cut MAE (`7.33` vs. `7.85 pts`), though paired 95% block-bootstrap CIs straddle zero (`-0.02` to `+3.36` pts oil; `-0.16` to `+1.26` pts water cut). Cyclic well `15/9-F-1 C` remains sensitive to initialization variance under deterministic seeding (`39.09%` 30-day oil WAPE).
