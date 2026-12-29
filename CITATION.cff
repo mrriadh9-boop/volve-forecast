@@ -1,10 +1,25 @@
 cff-version: 1.2.0
+type: software
 message: "If you use this software, please cite it using the metadata below."
 title: "volve-forecast: Multi-well oil and water-cut forecasting, calibrated uncertainty, and counterfactual waterflood optimization"
+abstract: "A zero-leakage multi-well oil and water-cut forecasting framework with physics-guided residuals (CRMP and Koval fractional flow), strictly causal conformal quantile regression with adaptive conformal inference (CQR+ACI), a generic multi-well CSV adapter, and OPM Flow-verified counterfactual waterflood optimization."
 version: "1.0.0"
 date-released: "2026-12-28"
 license: "MIT"
+url: "https://github.com/mrriadh9-boop/volve-forecast"
 repository-code: "https://github.com/mrriadh9-boop/volve-forecast"
+keywords:
+  - "reservoir-engineering"
+  - "oil-forecasting"
+  - "waterflood-optimization"
+  - "volve"
+  - "norne"
+  - "egg-model"
+  - "opm-flow"
+  - "conformal-prediction"
+  - "uncertainty-quantification"
+  - "pytorch"
 authors:
-  - family-names: "Mohd Riadh"
-    given-names: "Muhammad Radhi bin"
+  - given-names: "Muhammad Radhi"
+    name-particle: "bin"
+    family-names: "Mohd Riadh"

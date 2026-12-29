@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a new capability, benchmark, or improvement for volve-forecast.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What workflow, modeling gap, or benchmark question does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, CLI, notebook, or documentation change you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: leakage
+    attributes:
+      label: Zero-leakage & compatibility notes
+      description: Confirm how pre-cutoff causality, optional dependency isolation, and frozen release artifacts remain intact.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any alternative approaches you considered and why this option is preferred.

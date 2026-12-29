@@ -9,6 +9,15 @@ description = "Multi-well oil and water-cut forecasting, calibrated uncertainty,
 readme = "README.md"
 authors = [{ name = "Muhammad Radhi bin Mohd Riadh" }]
 license = { file = "LICENSE" }
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
 keywords = [
     "reservoir-engineering",
     "oil-forecasting",
@@ -34,8 +43,10 @@ dependencies = [
 ]
 
 [project.urls]
+Homepage = "https://github.com/mrriadh9-boop/volve-forecast"
 Repository = "https://github.com/mrriadh9-boop/volve-forecast"
 Issues = "https://github.com/mrriadh9-boop/volve-forecast/issues"
+Changelog = "https://github.com/mrriadh9-boop/volve-forecast/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.8"]
