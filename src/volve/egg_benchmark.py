@@ -83,14 +83,17 @@ def _write_egg_outputs(out_dir: Path, m1: dict[str, Any], m2: dict[str, Any]) ->
 
 
 def main(argv: Sequence[str] | None = None, prog: str | None = None) -> int:
+    """CLI entry point for `volve benchmark-egg` and `python -m volve.egg_benchmark`."""
     parser = argparse.ArgumentParser(
         prog=prog, description="Run Egg Model OPM Twin-Experiment Mode 1 & Mode 2 benchmarks."
     )
     parser.add_argument(
         "--egg-dir",
+        "--output-dir",
+        dest="egg_dir",
         type=Path,
         default=Path("outputs/egg"),
-        help="Output directory for Egg Model benchmark artifacts (default: outputs/egg).",
+        help="Output directory for benchmark CSVs (default: outputs/egg).",
     )
     parser.add_argument(
         "--from-summaries",
@@ -119,6 +122,8 @@ def main(argv: Sequence[str] | None = None, prog: str | None = None) -> int:
     )
     parser.add_argument(
         "--max-epochs",
+        "--epochs",
+        dest="max_epochs",
         type=int,
         default=60,
         help="Maximum training epochs for Mode 2 neural models (default: 60).",
@@ -210,8 +215,8 @@ def main(argv: Sequence[str] | None = None, prog: str | None = None) -> int:
         return 0
 
     raise SystemExit(
-        "Full Egg OPM benchmark requires pre-computed OPM summary CSVs from Colab. "
-        "Pass --from-summaries <dir> or --smoke for local synthetic verification."
+        "Full Egg benchmark needs pre-computed OPM Flow summary CSVs. "
+        "Pass --from-summaries <dir> to score existing summaries, or --smoke for a local synthetic run."
     )
 
 

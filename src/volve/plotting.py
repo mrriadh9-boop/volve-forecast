@@ -179,6 +179,7 @@ def plot_cqr_intervals(
         fontweight="bold",
     )
     fig.tight_layout(rect=[0, 0, 1, 0.975])
+    fig.subplots_adjust(hspace=0.35)
     plt.savefig(out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
@@ -344,6 +345,7 @@ def plot_horizon_decay(
         else:
             x_labels.append(f"{int(h_val)}d")
 
+    ensemble_color = "#0f766e"
     fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.7))
     axes[0].plot(
         h_all["Horizon (days)"], h_all["Oil Naive (%)"], "o:", color="gray", linewidth=1.9, label="7d median baseline"
@@ -365,7 +367,7 @@ def plot_horizon_decay(
             h_all["Horizon (days)"],
             h_all["Oil Blend (%)"],
             "^-",
-            color="#0f766e",
+            color=ensemble_color,
             linewidth=2.2,
             label="Final ensemble",
         )
@@ -397,7 +399,7 @@ def plot_horizon_decay(
             h_all["Horizon (days)"],
             h_all["WC Blend (pts)"],
             "^-",
-            color="#1d4ed8",
+            color=ensemble_color,
             linewidth=2.2,
             label="Final ensemble",
         )
@@ -677,7 +679,8 @@ def plot_crmp_connectivity(
     for i in range(len(producers)):
         for j in range(len(f_cols)):
             v = mat[i, j]
-            color = "white" if v >= 0.55 else "#0f172a"
+            norm_v = float(im.norm(v))
+            color = "white" if norm_v >= 0.5 else "black"
             ax_hm.text(j, i, f"{v:.3f}", ha="center", va="center", fontsize=9.5, color=color, fontweight="bold")
     fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Allocation factor")
     ax_hm.set_title("Injector-to-producer allocation", fontsize=11, fontweight="bold")

@@ -197,8 +197,8 @@ def _resolve_splits(
     if not (min_d < val_ts < cut_ts < max_d):
         raise ValueError(
             f"Invalid split ordering: require min_date ({min_d.strftime('%Y-%m-%d')}) "
-            f"< val_start ({val_ts.strftime('%Y-%m-%d')}) "
-            f"< cutoff_date ({cut_ts.strftime('%Y-%m-%d')}) "
+            f"< --val-start ({val_ts.strftime('%Y-%m-%d')}) "
+            f"< --cutoff ({cut_ts.strftime('%Y-%m-%d')}) "
             f"< max_date ({max_d.strftime('%Y-%m-%d')})."
         )
     return val_ts.strftime("%Y-%m-%d"), cut_ts.strftime("%Y-%m-%d")
@@ -287,8 +287,8 @@ def _run_daily_forecast(
         raise ValueError(
             f"Empty daily split after windowing (train={int(tr_mask.sum())}, "
             f"val={int(va_mask.sum())}, test={int(te_mask.sum())}). "
-            f"Adjust val_start={val_start}, cutoff_date={cutoff_date}, horizon_days={cfg.horizon_days}, "
-            f"or seq_len={cfg.seq_len}."
+            f"Adjust --val-start ({val_start}), --cutoff ({cutoff_date}), --horizon ({cfg.horizon_days}), "
+            f"or --seq-len ({cfg.seq_len})."
         )
 
     scaler = PreCutoffScaler().fit(
@@ -1006,7 +1006,7 @@ def _run_multiday_forecast(
         raise ValueError(
             f"Empty multi-day split after windowing (train={int(tr_mask.sum())}, "
             f"val={int(va_mask.sum())}, test={int(te_mask.sum())}). "
-            f"Adjust val_start={val_start}, cutoff_date={cutoff_date}, or horizon_days={cfg.horizon_days}."
+            f"Adjust --val-start ({val_start}), --cutoff ({cutoff_date}), or --horizon ({cfg.horizon_days})."
         )
 
     tr_df = panel_df.loc[tr_mask].reset_index(drop=True)

@@ -186,8 +186,9 @@ def _resolve_col(
             return lower_map[alias]
 
     if required:
+        aliases_str = ", ".join(_ALIASES.get(canonical, (canonical,)))
         raise ValueError(
-            f"Required column '{canonical}' (aliases: {_ALIASES.get(canonical, (canonical,))}) "
+            f"Required column '{canonical}' (aliases: {aliases_str}) "
             f"not found in {table_label}. Available columns: {cols}."
         )
     return None
@@ -331,9 +332,11 @@ def load_field_csv(
     assert date_c and well_c and oil_c
 
     if wat_c is None and wc_c is None:
+        wat_aliases = ", ".join(_ALIASES["water"])
+        wc_aliases = ", ".join(_ALIASES["water_cut"])
         raise ValueError(
             "Producers CSV must include either a water rate/volume column "
-            f"(aliases: {_ALIASES['water']}) or a water_cut column (aliases: {_ALIASES['water_cut']})."
+            f"(aliases: {wat_aliases}) or a water_cut column (aliases: {wc_aliases})."
         )
 
     # Parse dates, well names, and numeric validations upfront on the input frame.

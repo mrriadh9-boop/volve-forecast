@@ -255,6 +255,172 @@ def test_future_perturbation_invariance(synthetic_volve_data, feature_set):
     _assert_future_perturbation_invariant(raw, feature_set=feature_set, t0_str="2015-05-01")
 
 
+def test_v3_crm_physics_zero_post_cutoff_target_and_future_injection_leakage(synthetic_volve_data):
+    """v3_crm_physics must fit strictly < cutoff and never leak post-cutoff targets or future injection."""
+    from volve.features import V3_CRM_SEQ_NAMES, V3_CRM_STATIC_NAMES, V3_CRM_TAB_COLS
+    from volve.physics import build_per_injector_daily
+
+    raw, wi_orig, prod_orig = synthetic_volve_data
+    inj_orig = build_per_injector_daily(raw)
+    cutoff_str = "2015-06-01"
+    cutoff = pd.Timestamp(cutoff_str)
+    horizon_days = 30
+
+    # Guard: refusing full-series leakage when neither pre-fitted models nor physics_fit_cutoff is supplied
+    with pytest.raises(ValueError, match="physics_fit_cutoff"):
+        build_horizon_dataset(
+            prod_orig,
+            wi_orig,
+            horizon_days=horizon_days,
+            feature_set="v3_crm_physics",
+            inj_df=inj_orig,
+        )
+
+    ds_orig = build_horizon_dataset(
+        prod_orig,
+        wi_orig,
+        horizon_days=horizon_days,
+        feature_set="v3_crm_physics",
+        inj_df=inj_orig,
+        physics_fit_cutoff=cutoff_str,
+    )
+    assert set(V3_CRM_SEQ_NAMES).issubset(ds_orig.seq_feature_names)
+    assert set(V3_CRM_STATIC_NAMES).issubset(ds_orig.static_feature_names)
+    assert set(V3_CRM_TAB_COLS).issubset(ds_orig.X_tab.columns)
+    assert "koval_wc_pred" in ds_orig.meta.columns
+    assert "15/9-F-5" not in ds_orig.meta["well"].unique()
+    assert (ds_orig.meta["win_end_date"] == ds_orig.meta["target_date"] - pd.Timedelta(days=horizon_days)).all()
+    assert (
+        (ds_orig.meta["target_date"] - ds_orig.meta["lag_date"]).dt.days.between(horizon_days, horizon_days + 10).all()
+    )
+
+    # 1. Perturb ALL post-cutoff producer targets, sensors, and water injection (>= cutoff)
+    rng = np.random.default_rng(321)
+    raw_mut = raw.copy()
+    post = raw_mut["DATEPRD"] >= cutoff
+    for col in (
+        "BORE_OIL_VOL",
+        "BORE_WAT_VOL",
+        "BORE_WI_VOL",
+        "AVG_DOWNHOLE_PRESSURE",
+        "AVG_WHP_P",
+        "AVG_WHT_P",
+        "AVG_CHOKE_SIZE_P",
+    ):
+        if col in raw_mut.columns:
+            raw_mut.loc[post, col] = raw_mut.loc[post, col].fillna(0.0) + rng.uniform(
+                1000.0, 9000.0, size=int(post.sum())
+            )
+
+    wi_mut = build_field_water_injection(raw_mut)
+    inj_mut = build_per_injector_daily(raw_mut)
+    prod_mut = prepare_producer_daily(raw_mut, excluded_producers=("15/9-F-5",))
+    ds_mut = build_horizon_dataset(
+        prod_mut,
+        wi_mut,
+        horizon_days=horizon_days,
+        feature_set="v3_crm_physics",
+        inj_df=inj_mut,
+        physics_fit_cutoff=cutoff_str,
+    )
+
+    # All samples with win_end_date < cutoff (including rows whose target_date >= cutoff)
+    # must have bit-for-bit identical features, anchors, and Koval predictions.
+    m_orig = ds_orig.meta["win_end_date"] < cutoff
+    m_mut = ds_mut.meta["win_end_date"] < cutoff
+    idx_orig = pd.MultiIndex.from_frame(ds_orig.meta.loc[m_orig, ["well", "target_date"]])
+    idx_mut = pd.MultiIndex.from_frame(ds_mut.meta.loc[m_mut, ["well", "target_date"]])
+    shared = idx_orig.intersection(idx_mut)
+    assert len(shared) > 500
+
+    pos_orig = np.where(m_orig)[0][idx_orig.get_indexer(shared)]
+    pos_mut = np.where(m_mut)[0][idx_mut.get_indexer(shared)]
+
+    # Verify the invariance check genuinely covers rows whose post-cutoff targets were mutated
+    post_target_mask = (ds_orig.meta.iloc[pos_orig]["target_date"] >= cutoff).to_numpy()
+    assert post_target_mask.any()
+    assert not np.allclose(
+        ds_orig.meta.iloc[pos_orig[post_target_mask]]["oil_actual"].to_numpy(),
+        ds_mut.meta.iloc[pos_mut[post_target_mask]]["oil_actual"].to_numpy(),
+    )
+
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_orig.X_seq_raw[pos_orig], nan=-999999.0),
+        np.nan_to_num(ds_mut.X_seq_raw[pos_mut], nan=-999999.0),
+    )
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_orig.static_raw[pos_orig], nan=-999999.0),
+        np.nan_to_num(ds_mut.static_raw[pos_mut], nan=-999999.0),
+    )
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_orig.X_tab.iloc[pos_orig].to_numpy(dtype=np.float64), nan=-999999.0),
+        np.nan_to_num(ds_mut.X_tab.iloc[pos_mut].to_numpy(dtype=np.float64), nan=-999999.0),
+    )
+    for meta_col in ("anchor_oil", "anchor_wc", "koval_wc_pred"):
+        np.testing.assert_array_equal(
+            ds_orig.meta.iloc[pos_orig][meta_col].to_numpy(),
+            ds_mut.meta.iloc[pos_mut][meta_col].to_numpy(),
+        )
+
+    # PreCutoffScaler fitted strictly < cutoff on v3_crm_physics must also be invariant to post-cutoff mutation
+    tr_orig = (ds_orig.meta["target_date"] < pd.Timestamp("2015-03-01")).to_numpy()
+    reg_orig = (ds_orig.meta["target_date"] < cutoff).to_numpy()
+    tr_mut = (ds_mut.meta["target_date"] < pd.Timestamp("2015-03-01")).to_numpy()
+    reg_mut = (ds_mut.meta["target_date"] < cutoff).to_numpy()
+    sc1 = PreCutoffScaler().fit(ds_orig, fit_mask=tr_orig, regime_mask=reg_orig, cutoff_date=cutoff_str)
+    sc2 = PreCutoffScaler().fit(ds_mut, fit_mask=tr_mut, regime_mask=reg_mut, cutoff_date=cutoff_str)
+    np.testing.assert_array_equal(sc1.seq_mean, sc2.seq_mean)
+    np.testing.assert_array_equal(sc1.seq_std, sc2.seq_std)
+    np.testing.assert_array_equal(sc1.static_mean, sc2.static_mean)
+    np.testing.assert_array_equal(sc1.static_std, sc2.static_std)
+    assert sc1.well_regime == sc2.well_regime
+
+    # 2. Pure future-injection perturbation strictly >= t0 (during [win_end_date + 1, target_date])
+    t0_str = "2015-05-01"
+    t0 = pd.Timestamp(t0_str)
+    raw_inj_mut = raw.copy()
+    fut_inj = (raw_inj_mut["DATEPRD"] >= t0) & (raw_inj_mut["FLOW_KIND"] == "injection")
+    raw_inj_mut.loc[fut_inj, "BORE_WI_VOL"] = raw_inj_mut.loc[fut_inj, "BORE_WI_VOL"].fillna(0.0) * 10.0 + 25000.0
+
+    ds_t0_orig = build_horizon_dataset(
+        prod_orig,
+        wi_orig,
+        horizon_days=horizon_days,
+        feature_set="v3_crm_physics",
+        inj_df=inj_orig,
+        physics_fit_cutoff=t0_str,
+    )
+    ds_t0_mut = build_horizon_dataset(
+        prod_orig,
+        build_field_water_injection(raw_inj_mut),
+        horizon_days=horizon_days,
+        feature_set="v3_crm_physics",
+        inj_df=build_per_injector_daily(raw_inj_mut),
+        physics_fit_cutoff=t0_str,
+    )
+    m_t0_orig = (ds_t0_orig.meta["win_end_date"] < t0).to_numpy()
+    m_t0_mut = (ds_t0_mut.meta["win_end_date"] < t0).to_numpy()
+    assert np.array_equal(m_t0_orig, m_t0_mut)
+    assert m_t0_orig.sum() > 500
+    assert (ds_t0_orig.meta.loc[m_t0_orig, "target_date"] >= t0).any()
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_t0_orig.X_seq_raw[m_t0_orig], nan=-999999.0),
+        np.nan_to_num(ds_t0_mut.X_seq_raw[m_t0_mut], nan=-999999.0),
+    )
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_t0_orig.static_raw[m_t0_orig], nan=-999999.0),
+        np.nan_to_num(ds_t0_mut.static_raw[m_t0_mut], nan=-999999.0),
+    )
+    np.testing.assert_array_equal(
+        np.nan_to_num(ds_t0_orig.X_tab.iloc[m_t0_orig].to_numpy(dtype=np.float64), nan=-999999.0),
+        np.nan_to_num(ds_t0_mut.X_tab.iloc[m_t0_mut].to_numpy(dtype=np.float64), nan=-999999.0),
+    )
+    np.testing.assert_array_equal(
+        ds_t0_orig.meta.loc[m_t0_orig, "koval_wc_pred"].to_numpy(),
+        ds_t0_mut.meta.loc[m_t0_mut, "koval_wc_pred"].to_numpy(),
+    )
+
+
 def test_pre_cutoff_scaler_and_regime_zero_test_leakage(synthetic_volve_data):
     """Mutating post-cutoff (>= 2015-06-01) data must leave scaler & regimes bit-for-bit identical."""
     _, wi, prod = synthetic_volve_data

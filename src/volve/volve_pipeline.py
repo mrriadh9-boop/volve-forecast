@@ -130,6 +130,7 @@ def _cli_hook(name: str, default: Any) -> Any:
 
 
 def parse_args(argv: list[str] | None = None, prog: str | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for the Equinor Volve benchmark pipeline."""
     epilog = (
         "Subcommands:\n"
         "  forecast          Run generic waterflood CSV forecasting & calibration\n"

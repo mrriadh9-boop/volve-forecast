@@ -67,8 +67,9 @@ def load_chronos3_pipeline(
         from chronos import Chronos3Pipeline
     except ImportError as exc:
         raise ImportError(
-            "The optional 'chronos-forecasting>=3.0' dependency is not installed. "
-            'Install it with: pip install -e ".[foundation]"'
+            "Optional dependency 'chronos-forecasting>=3.0' is not installed. "
+            "Run: pip install 'volve-forecast[foundation]' "
+            "(or pip install -e '.[foundation]' from a source checkout)."
         ) from exc
 
     return Chronos3Pipeline.from_pretrained(model_id, device_map=device)
