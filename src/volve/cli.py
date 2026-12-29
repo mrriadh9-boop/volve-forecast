@@ -42,17 +42,62 @@ __all__ = [
 ]
 
 
+def _print_top_level_help() -> None:
+    """Print concise top-level usage summary for bare `volve` and `volve --help`."""
+    print(
+        "usage: volve <command> [options]\n"
+        "\n"
+        "Multi-well oil & water-cut forecasting, calibration, and waterflood optimization.\n"
+        "\n"
+        "Commands:\n"
+        "  forecast          Run generic zero-leakage waterflood forecasting on field CSVs\n"
+        "  optimize          Run state-anchored risk-adjusted waterflood optimization\n"
+        "  benchmark-volve   Run the Equinor Volve benchmark pipeline\n"
+        "  benchmark-egg     Run the OPM Flow Egg Model twin-experiment benchmark\n"
+        "  benchmark-norne   Run the OPM Flow Norne Field benchmark\n"
+        "\n"
+        "Options:\n"
+        "  -h, --help        Show this help message and exit\n"
+        "  -V, --version     Show package version and exit\n"
+        "\n"
+        "Note: legacy `volve --steps ...` still routes to `benchmark-volve`."
+    )
+
+
 def _parse_forecast_args(argv: list[str]) -> argparse.Namespace:
+    epilog = (
+        "Example:\n"
+        "  volve forecast --csv producers.csv --injectors-csv injectors.csv \\\n"
+        "    --cutoff 2024-01-01 --horizon 30 --output-dir outputs_custom/forecast"
+    )
     parser = argparse.ArgumentParser(
         prog="volve forecast",
         description="Run generic zero-leakage waterflood forecasting on custom field CSVs.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--csv", required=True, help="Path to producers CSV (or unified producer/injector CSV).")
-    parser.add_argument("--injectors-csv", default=None, help="Optional separate injectors CSV.")
-    parser.add_argument("--cutoff", default=None, help="Blind-test cutoff date (YYYY-MM-DD).")
-    parser.add_argument("--val-start", default=None, help="Pre-cutoff validation start date (YYYY-MM-DD).")
-    parser.add_argument("--horizon", type=int, default=30, help="Forecast horizon in days (default: 30).")
-    parser.add_argument("--seq-len", type=int, default=30, help="Lookback sequence length (default: 30).")
+    parser.add_argument(
+        "--csv", required=True, metavar="PATH", help="Path to producers CSV (or unified producer/injector CSV)."
+    )
+    parser.add_argument("--injectors-csv", default=None, metavar="PATH", help="Optional separate injectors CSV.")
+    parser.add_argument(
+        "--cutoff",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Blind-test cutoff date (default: auto ~75%% of timeline).",
+    )
+    parser.add_argument(
+        "--val-start",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Pre-cutoff validation start date (default: auto ~15%% before --cutoff).",
+    )
+    parser.add_argument(
+        "--horizon", type=int, default=30, metavar="DAYS", help="Forecast horizon in days (default: 30)."
+    )
+    parser.add_argument(
+        "--seq-len", type=int, default=30, metavar="DAYS", help="Lookback sequence length (default: 30)."
+    )
     parser.add_argument(
         "--model-family",
         default="blend_all",
@@ -69,8 +114,15 @@ def _parse_forecast_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--epochs", type=int, default=40, help="Maximum training epochs for neural models (default: 40)."
     )
-    parser.add_argument("--output-dir", default=None, help="Directory to write forecast tables and metadata.")
-    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"], help="Compute device.")
+    parser.add_argument(
+        "--output-dir", default=None, metavar="DIR", help="Directory to write forecast tables and metadata."
+    )
+    parser.add_argument(
+        "--device",
+        default="auto",
+        choices=["auto", "cuda", "cpu"],
+        help="Compute device (default: auto).",
+    )
     parser.add_argument("--smoke", action="store_true", help="Fast sanity run (1 seed, <=3 epochs, fewer MC sims).")
     parser.add_argument("--date-col", default=None, help="Explicit date column name.")
     parser.add_argument("--well-col", default=None, help="Explicit well identifier column name.")
@@ -124,34 +176,57 @@ def _run_forecast_cli(argv: list[str]) -> None:
     if not result.scoreboard_df.empty:
         print(result.scoreboard_df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
     if result.output_dir is not None:
-        print(f"\nSaved forecast artifacts -> {result.output_dir}")
+        print(f"\nSaved forecast outputs to {result.output_dir}")
 
 
 def _parse_optimize_args(argv: list[str]) -> argparse.Namespace:
+    epilog = (
+        "Example:\n"
+        "  volve optimize --csv producers.csv --injectors-csv injectors.csv \\\n"
+        "    --cutoff 2024-01-01 --horizon 1440 --blocks 4 --output-dir outputs_custom/opt"
+    )
     parser = argparse.ArgumentParser(
         prog="volve optimize",
         description="Run state-anchored risk-adjusted waterflood injection optimization.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--csv", required=True, help="Path to producers CSV (or unified producer/injector CSV).")
-    parser.add_argument("--injectors-csv", default=None, help="Optional separate injectors CSV.")
     parser.add_argument(
-        "--cutoff", default=None, help="Cutoff date (YYYY-MM-DD) separating history and optimization horizon."
+        "--csv", required=True, metavar="PATH", help="Path to producers CSV (or unified producer/injector CSV)."
     )
-    parser.add_argument("--horizon", type=int, default=1440, help="Optimization horizon in days (default: 1440).")
+    parser.add_argument("--injectors-csv", default=None, metavar="PATH", help="Optional separate injectors CSV.")
+    parser.add_argument(
+        "--cutoff",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Cutoff date separating history and optimization horizon (default: latest history date).",
+    )
+    parser.add_argument(
+        "--horizon", type=int, default=1440, metavar="DAYS", help="Optimization horizon in days (default: 1440)."
+    )
     parser.add_argument(
         "--blocks", type=int, default=1, help="Number of equal post-cutoff control blocks (default: 1)."
     )
-    parser.add_argument("--inj-min", type=float, default=40.0, help="Minimum rate per injector (Sm3/d, default: 40.0).")
     parser.add_argument(
-        "--inj-max", type=float, default=120.0, help="Maximum rate per injector (Sm3/d, default: 120.0)."
+        "--inj-min", type=float, default=40.0, metavar="SM3D", help="Minimum rate per injector (Sm3/d, default: 40.0)."
+    )
+    parser.add_argument(
+        "--inj-max",
+        type=float,
+        default=120.0,
+        metavar="SM3D",
+        help="Maximum rate per injector (Sm3/d, default: 120.0).",
     )
     parser.add_argument(
         "--total-inj-cap",
         type=float,
         default=None,
+        metavar="SM3D",
         help="Total field injection cap (Sm3/d; defaults to frozen baseline sum).",
     )
-    parser.add_argument("--max-ramp", type=float, default=None, help="Optional per-block rate-change cap (Sm3/d).")
+    parser.add_argument(
+        "--max-ramp", type=float, default=None, metavar="SM3D", help="Optional per-block rate-change cap (Sm3/d)."
+    )
     parser.add_argument(
         "--water-cost-ratio", type=float, default=0.0, help="Water disposal cost ratio c_w in NPV proxy (default: 0.0)."
     )
@@ -165,7 +240,7 @@ def _parse_optimize_args(argv: list[str]) -> argparse.Namespace:
         "--equality-total-inj",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enforce exact voidage-preserving sum(I_i) == total_inj_cap (default: True).",
+        help="Keep total field injection equal to --total-inj-cap instead of an upper bound (default: True).",
     )
     parser.add_argument(
         "--risk-aversion", type=float, default=0.5, help="CVaR risk-aversion weight in [0, 1] (default: 0.5)."
@@ -174,7 +249,9 @@ def _parse_optimize_args(argv: list[str]) -> argparse.Namespace:
         "--n-bootstrap", type=int, default=32, help="Number of chronological bootstrap ensemble members (default: 32)."
     )
     parser.add_argument("--seed", type=int, default=2026, help="Random seed (default: 2026).")
-    parser.add_argument("--output-dir", default=None, help="Directory to write optimization tables and summary JSON.")
+    parser.add_argument(
+        "--output-dir", default=None, metavar="DIR", help="Directory to write optimization tables and summary JSON."
+    )
     parser.add_argument("--date-col", default=None, help="Explicit date column name.")
     parser.add_argument("--well-col", default=None, help="Explicit well identifier column name.")
     parser.add_argument("--oil-col", default=None, help="Explicit oil rate/volume column name.")
@@ -222,19 +299,27 @@ def _run_optimize_cli(argv: list[str]) -> None:
         f"delta={s['delta_oil_mean_ksm3']:+.2f} kSm3 / {s['delta_oil_pct']:+.2f}%)"
     )
     if args.output_dir is not None:
-        print(f"Saved optimization artifacts -> {args.output_dir}")
+        print(f"Saved optimization outputs to {args.output_dir}")
 
 
 def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in SUBCOMMANDS:
+    if not raw_argv or raw_argv[0] in ("-h", "--help"):
+        _print_top_level_help()
+        raise SystemExit(0)
+    if raw_argv[0] in ("-V", "--version"):
+        from volve import __version__
+
+        print(f"volve-forecast {__version__}")
+        raise SystemExit(0)
+    if not raw_argv[0].startswith("-") and raw_argv[0] not in SUBCOMMANDS:
         print(
             f"Error: Unknown subcommand '{raw_argv[0]}'. Valid subcommands: {', '.join(SUBCOMMANDS)}.",
             file=sys.stderr,
         )
         raise SystemExit(2)
     try:
-        if raw_argv and raw_argv[0] in SUBCOMMANDS:
+        if raw_argv[0] in SUBCOMMANDS:
             subcmd = raw_argv[0]
             rest = raw_argv[1:]
             if subcmd == "forecast":
@@ -257,7 +342,7 @@ def main(argv: list[str] | None = None) -> None:
                 norne_main(rest, prog="volve benchmark-norne")
                 return
         _run_volve_benchmark(raw_argv)
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, ImportError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
 

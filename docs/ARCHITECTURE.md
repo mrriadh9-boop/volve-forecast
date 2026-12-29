@@ -1,6 +1,24 @@
 # Architecture
 
-A short map of `src/volve/` for people who need to change it. Numbers and benchmark results live in [RESULTS.md](RESULTS.md); the reasoning behind the design lives in [DECISIONS.md](DECISIONS.md).
+[Docs Index](README.md) · [Results](RESULTS.md) · [Custom Field](CUSTOM_FIELD.md) · [Decisions](DECISIONS.md)
+
+A short map of `src/volve/` for people who need to change it. Numbers and benchmark results live in [RESULTS.md](RESULTS.md); the reasoning behind the design lives in [DECISIONS.md](DECISIONS.md); custom CSV usage lives in [CUSTOM_FIELD.md](CUSTOM_FIELD.md).
+
+## Repository layout
+
+```text
+.
+├── src/volve/      # Data, physics, models, calibration, adapter, optimizer, OPM helpers, CLI
+├── tests/          # Leakage, physics, calibration, adapter, optimizer, API, and drift tests
+├── notebooks/      # Colab notebooks for CV, training, OPM Flow, and counterfactual optimization
+├── outputs/        # Saved CSV scoreboards and figures
+├── docs/           # README.md, RESULTS.md, CUSTOM_FIELD.md, ARCHITECTURE.md, DECISIONS.md
+├── data/raw/       # Place Volve production data.xlsx here (gitignored)
+├── models/         # Cached checkpoints and scalers (gitignored)
+├── CITATION.cff    # Citation metadata
+├── LICENSE         # MIT License for source code
+└── pyproject.toml  # Package metadata (v1.0.0)
+```
 
 ## Layers
 
@@ -60,6 +78,14 @@ These files keep older import paths working. Put new code in the submodules, not
 - **Frozen outputs.** `outputs/` and `models/` hold published artifacts; use `--smoke --output-dir outputs_smoke` for trial runs.
 
 ## Checks
+
+Bash (Linux / macOS):
+
+```bash
+VOLVE_SKIP_REAL_DATA=1 python -m pytest -W error::FutureWarning -W error::DeprecationWarning -v && python -m ruff check src tests && python -m ruff format --check src tests
+```
+
+PowerShell (Windows):
 
 ```powershell
 $env:VOLVE_SKIP_REAL_DATA="1"; python -m pytest -W error::FutureWarning -W error::DeprecationWarning -v

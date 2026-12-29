@@ -66,17 +66,9 @@ data/norne/
 *.RFT
 *.RSSPEC
 
+# Committed CSVs/PNGs in outputs/ are pinned release-verification artifacts.
+# Do not overwrite or regenerate them during code-only changes.
 # Generated summary reports
 outputs/summary_report.md
 outputs/norne/summary_report.md
 outputs/norne/opm_report.md
-
-# Local audit reports, helper scripts, and intermediate CV checkpoints
-ZERO_TRUST_*
-ANTIGRAVITY_TOOLS.md
-scripts/zero_trust_*
-
-# Local AI agent workflow instructions & hooks (kept locally, not tracked publicly)
-AGENTS.md
-.agents/
-scripts/hooks/

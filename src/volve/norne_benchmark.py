@@ -113,6 +113,7 @@ def write_norne_summary_report(
     t_cut: str,
     obs: pd.DataFrame | None = None,
 ) -> None:
+    """Write the Markdown summary report combining Norne Mode 1 and Mode 2 results."""
     sb1 = mode1_res["scoreboard_df"]
     sb2 = mode2_res["scoreboard_df"]
     cv_df = mode2_res["cv_df"]
@@ -325,6 +326,8 @@ def parse_args(argv: Sequence[str] | None = None, prog: str | None = None) -> ar
     )
     parser.add_argument(
         "--norne-dir",
+        "--output-dir",
+        dest="norne_dir",
         default="outputs/norne",
         help="Directory containing Norne observed/OPM CSVs and destination for outputs (default: outputs/norne).",
     )
@@ -335,6 +338,8 @@ def parse_args(argv: Sequence[str] | None = None, prog: str | None = None) -> ar
     )
     parser.add_argument(
         "--t-cut",
+        "--cutoff",
+        dest="t_cut",
         default=NORNE_TCUT,
         help=f"Blind forecast cutoff date YYYY-MM-DD (default: {NORNE_TCUT}).",
     )
@@ -347,6 +352,8 @@ def parse_args(argv: Sequence[str] | None = None, prog: str | None = None) -> ar
     )
     parser.add_argument(
         "--max-epochs",
+        "--epochs",
+        dest="max_epochs",
         type=int,
         default=60,
         help="Maximum training epochs for Mode 2 neural models (default: 60).",
@@ -355,7 +362,7 @@ def parse_args(argv: Sequence[str] | None = None, prog: str | None = None) -> ar
 
 
 def main(argv: Sequence[str] | None = None, prog: str | None = None) -> None:
-    """CLI entrypoint for `python -m volve.norne_benchmark`."""
+    """CLI entry point for `volve benchmark-norne` and `python -m volve.norne_benchmark`."""
     args = parse_args(argv, prog=prog)
     t_start = time.perf_counter()
     run_norne_benchmark(

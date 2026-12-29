@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pandas as pd
 
+import volve
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 README_PATH = REPO_ROOT / "README.md"
 RESULTS_PATH = REPO_ROOT / "docs/RESULTS.md"
@@ -265,6 +267,9 @@ def test_readme_local_links_and_images_exist() -> None:
         REPO_ROOT / "docs/ARCHITECTURE.md",
         REPO_ROOT / "docs/DECISIONS.md",
     ]
+    docs_index = REPO_ROOT / "docs/README.md"
+    if docs_index.exists():
+        doc_paths.append(docs_index)
     broken: list[str] = []
     for doc in doc_paths:
         assert doc.exists(), f"Missing documentation file: {doc.relative_to(REPO_ROOT)}"
@@ -284,3 +289,75 @@ def test_readme_has_local_links() -> None:
     links = re.findall(r"\]\(([^)#\s]+)\)", _load_readme())
     local_links = [lnk for lnk in links if not lnk.startswith(("http://", "https://", "mailto:"))]
     assert local_links, "Expected at least one local markdown link in README.md"
+
+
+def test_readme_no_broken_markdown_tables() -> None:
+    lines = _load_readme().splitlines()
+    violations: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    prev_was_table = False
+
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        fence_match = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+
+        if fence_char is not None:
+            if (
+                fence_match
+                and fence_match.group(1)[0] == fence_char
+                and len(fence_match.group(1)) >= fence_len
+                and not fence_match.group(2).strip()
+            ):
+                fence_char = None
+                fence_len = 0
+            prev_was_table = False
+            continue
+
+        is_table_row = len(stripped) >= 2 and stripped.startswith("|") and stripped.endswith("|")
+        if prev_was_table and stripped and not is_table_row:
+            violations.append(
+                f"README.md:{lineno}: non-blank non-table line immediately follows table row: {stripped!r}"
+            )
+
+        if fence_match and (fence_match.group(1)[0] == "~" or "`" not in fence_match.group(2)):
+            fence_char = fence_match.group(1)[0]
+            fence_len = len(fence_match.group(1))
+            prev_was_table = False
+            continue
+
+        prev_was_table = is_table_row
+
+    assert not violations, "Broken Markdown tables detected:\n" + "\n".join(violations)
+
+
+def _extract_pyproject_version(pyproject_text: str) -> str:
+    in_project = False
+    for line in pyproject_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_project = stripped == "[project]"
+            continue
+        if in_project:
+            match = re.match(r'^version\s*=\s*["\']([^"\']+)["\']\s*(?:#.*)?$', stripped)
+            if match:
+                return match.group(1)
+    raise AssertionError("Could not find [project] version in pyproject.toml")
+
+
+def test_version_metadata_in_sync() -> None:
+    pkg_version = volve.__version__
+    assert isinstance(pkg_version, str) and pkg_version.strip(), "volve.__version__ must be a non-empty string"
+
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject_version = _extract_pyproject_version(pyproject_text)
+
+    citation_text = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    citation_match = re.search(r'^version:\s*["\']?([^\s"\'#]+)["\']?\s*(?:#.*)?$', citation_text, flags=re.MULTILINE)
+    assert citation_match is not None, "Could not find version in CITATION.cff"
+    citation_version = citation_match.group(1)
+
+    assert pkg_version == pyproject_version == citation_version, (
+        f"Version mismatch: volve.__version__={pkg_version!r}, "
+        f"pyproject.toml={pyproject_version!r}, CITATION.cff={citation_version!r}"
+    )

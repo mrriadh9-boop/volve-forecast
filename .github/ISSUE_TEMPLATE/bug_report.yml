@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a reproducible bug or numerical/leakage defect in volve-forecast.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/mrriadh9-boop/volve-forecast/security/advisories/new) instead of a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear summary of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command, script, or notebook cell to reproduce the issue.
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / traceback
+      render: shell
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Core forecasting (Volve)
+        - Generic field CSV adapter (`volve.adapter`)
+        - Waterflood optimizer (`volve.optimize`)
+        - Norne OPM benchmark
+        - Egg Model OPM benchmark
+        - Chronos-3 foundation study (`volve.foundation`)
+        - Notebooks / Docs / CI
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, package version/commit, and whether GPU/OPM Flow is involved.
+      placeholder: "Ubuntu 22.04 / Windows 11, Python 3.12, volve-forecast v1.0.0"
+    validations:
+      required: true

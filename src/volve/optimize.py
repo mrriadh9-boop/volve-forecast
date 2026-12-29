@@ -2,8 +2,8 @@
 
 Pure Python/NumPy/SciPy/Pandas implementation with zero optional simulator imports.
 Fits a chronological Bayesian block-weighted bootstrap ensemble of step-aware CRMP
-and oil-cut-weighted Koval fractional-flow models strictly on pre-cutoff data, anchored
-seamlessly at the observed ``T_cut`` state, and optimizes budget-neutral / staged
+and Gentil WOR fractional-flow models (default; Koval optional) strictly on pre-cutoff
+data, anchored at the observed ``T_cut`` state, and optimizes budget-neutral or staged
 injection schedules via CVaR-aware SLSQP.
 """
 
@@ -23,7 +23,7 @@ from scipy.optimize import least_squares, minimize
 from scipy.signal import lfilter
 
 from volve.evaluation import atomic_save_csv, atomic_write_json
-from volve.physics import KovalFractionalFlowModel
+from volve.physics import KovalFractionalFlowModel, _project_capped_simplex
 
 __all__ = [
     "OptimizationConfig",
@@ -168,22 +168,6 @@ def _koval_fw_vec(t_d: np.ndarray, k_val: np.ndarray) -> np.ndarray:
         fw[mid] = (k_m - np.sqrt(k_m / t_d[mid])) / (k_m - 1.0)
     fw[t_d >= k] = 1.0
     return np.clip(fw, 0.0, 1.0)
-
-
-def _project_capped_simplex(v: np.ndarray, cap: float) -> np.ndarray:
-    """Euclidean projection onto ``{x >= 0, sum(x) <= cap}``."""
-    x = np.maximum(np.asarray(v, dtype=np.float64), 0.0)
-    if float(np.sum(x)) <= cap:
-        return x
-    u = np.sort(x)[::-1]
-    cssv = np.cumsum(u) - cap
-    ind = np.arange(1, len(u) + 1, dtype=np.float64)
-    cond = u - cssv / ind > 0.0
-    if not np.any(cond):
-        return np.zeros_like(x)
-    rho = int(np.nonzero(cond)[0][-1])
-    theta = float(cssv[rho]) / float(rho + 1)
-    return np.maximum(x - theta, 0.0)
 
 
 def _project_box_cap(
