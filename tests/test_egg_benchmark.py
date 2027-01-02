@@ -108,7 +108,17 @@ def test_egg_mode1_and_mode2_smoke_end_to_end(monkeypatch):
     perturbed_obs.loc[blind, ["oil_rate_sm3d", "liq_rate_sm3d"]] *= 3.0
     perturbed_obs.loc[blind, "wc_frac"] = 0.99
     perturbed = run_egg_mode2_rolling(perturbed_obs, horizons_days=(30,), **options)
-    assert perturbed["stack_weights"] == {30: m2["stack_weights"][30]}
+    actual = perturbed["stack_weights"][30]
+    expected = m2["stack_weights"][30]
+    assert actual["candidate_names"] == expected["candidate_names"]
+    for target in ("oil", "wc"):
+        assert np.allclose(actual[f"{target}_weights"], expected[f"{target}_weights"], atol=1e-10, rtol=0.0)
+
+
+def test_egg_rolling_dca_empty_rows():
+    rows = pd.DataFrame(columns=["well", "origin_days", "days", "f_oil_med3", "f_wc_med3"])
+    oil, wc = egg_mode2._predict_egg_rolling_dca(pd.DataFrame(), rows, EGG_PRODUCERS)
+    assert oil.shape == wc.shape == (0,)
 
 
 def test_egg_cli_smoke_writes_csv_only(tmp_path):

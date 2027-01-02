@@ -1346,13 +1346,20 @@ def _norne_stack_candidates(
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
     keys = ["well", "target_date"]
     index = pd.MultiIndex.from_frame(meta[keys])
+
+    def align(panel: pd.DataFrame) -> pd.DataFrame:
+        indexed = panel.set_index(keys)
+        if not indexed.index.is_unique:
+            raise ValueError("Norne stack candidates require unique (well, target_date) keys.")
+        return indexed.loc[index]
+
     oil, wc = [], []
     for name in _STACK_BASELINES:
-        aligned = baselines[name].rename(columns={"month_start": "target_date"}).set_index(keys).loc[index]
+        aligned = align(baselines[name].rename(columns={"month_start": "target_date"}))
         oil.append(aligned["oil_rate_sim"].to_numpy(dtype=np.float64))
         wc.append(aligned["wc_sim"].to_numpy(dtype=np.float64))
     for name in _ML_MODELS:
-        aligned = learned[name].set_index(keys).loc[index]
+        aligned = align(learned[name])
         oil.append(aligned[["oil_P90_low", "oil_P50_mid", "oil_P10_high"]].to_numpy(dtype=np.float64))
         wc.append(aligned[["wc_P90_low", "wc_P50_mid", "wc_P10_high"]].to_numpy(dtype=np.float64))
     return oil, wc
@@ -1761,7 +1768,7 @@ def _plot_mode2_figure(
     short_m = ["Last\nobs", "Arps\nDCA", "CRMP\n+Koval", "HistGBR", "GRU", "TCN", "Fixed\nblend"]
     if _STACK_NAME in sb2["case_name"].values:
         model_order.append(_STACK_NAME)
-        short_m.append("CV stack")
+        short_m.append("CV\nstack")
 
     fig, axes = plt.subplots(2, 2, figsize=(14.5, 9.5))
 

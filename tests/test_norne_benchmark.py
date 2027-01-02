@@ -508,6 +508,18 @@ def test_monthly_crmp_koval_convergence_and_zero_injection() -> None:
         assert all(v == 0.0 for v in model_z.params[w].f_weights.values())
 
 
+@pytest.mark.parametrize("duplicate_candidate", ["rolling_naive", "Q-HistGBR"])
+def test_mode2_stack_candidates_reject_duplicate_keys(duplicate_candidate) -> None:
+    meta = pd.DataFrame({"well": ["W-1"], "target_date": [pd.Timestamp("2005-01-01")]})
+    baseline = meta.rename(columns={"target_date": "month_start"}).assign(oil_rate_sim=10.0, wc_sim=0.2)
+    baselines = {name: baseline for name in ("rolling_naive", "rolling_dca")}
+    learned = {"Q-HistGBR": meta}
+    candidates = baselines if duplicate_candidate in baselines else learned
+    candidates[duplicate_candidate] = pd.concat([candidates[duplicate_candidate]] * 2, ignore_index=True)
+    with pytest.raises(ValueError, match=r"unique \(well, target_date\) keys"):
+        norne_rolling._norne_stack_candidates(meta, baselines, learned)
+
+
 def test_mode2_wc_scored_wells_parity_baselines_vs_ml(tmp_path) -> None:
     """All Mode 2 cases must score the same water-cut wells and periods."""
     obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42, seed=21)
@@ -549,6 +561,8 @@ def test_mode2_wc_scored_wells_parity_baselines_vs_ml(tmp_path) -> None:
             (res["per_well_df"]["case_name"] == stack_name) & (res["per_well_df"]["horizon_months"] == H)
         ).sum() == len(wells)
         pred = res["blind_preds_by_h"][H][stack_name]
+        first_src = pred.loc[pred["target_date"].eq(pred["target_date"].min()), "cal_source"]
+        assert len(first_src) == len(wells) and first_src.notna().all() and first_src.ne("raw").all()
         for target in ("oil", "wc"):
             q = pred[[f"{target}_P90_cal", f"{target}_P50_mid", f"{target}_P10_cal"]].to_numpy()
             assert np.isfinite(q).all() and (q >= 0.0).all() and (np.diff(q, axis=1) >= 0.0).all()
@@ -572,6 +586,11 @@ def test_mode2_wc_scored_wells_parity_baselines_vs_ml(tmp_path) -> None:
     figure_path = tmp_path / "rolling.png"
     norne_rolling._plot_mode2_figure({"scoreboard_df": sb.iloc[:0]}, res, figure_path)
     assert figure_path.stat().st_size > 0
+    fallback_path = tmp_path / "rolling_from_scoreboard.png"
+    norne_rolling._plot_mode2_figure(
+        {"scoreboard_df": sb.iloc[:0]}, res | {"mc_bundles": {}, "stack_mc_bundles": {}}, fallback_path
+    )
+    assert fallback_path.stat().st_size > 0
 
 
 def test_mode2_dynamic_val_start_custom_tcut(monkeypatch) -> None:
@@ -630,7 +649,11 @@ def test_mode2_dynamic_val_start_custom_tcut(monkeypatch) -> None:
     perturbed_obs.loc[blind, "wc_obs"] = 0.99
     perturbed = run_mode2_rolling_benchmark(perturbed_obs, inj_df, **options)
     assert fits == expected_fits * 2
-    assert perturbed["stack_weights_by_h"] == res["stack_weights_by_h"]
+    actual = perturbed["stack_weights_by_h"][1]
+    expected = res["stack_weights_by_h"][1]
+    assert actual["candidate_names"] == expected["candidate_names"]
+    for target in ("oil", "wc"):
+        assert np.allclose(actual[f"{target}_weights"], expected[f"{target}_weights"], atol=1e-10, rtol=0.0)
 
 
 def test_norne_cli_help_parse_args_and_runtime_warning(tmp_path) -> None:

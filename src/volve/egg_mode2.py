@@ -227,7 +227,6 @@ def _train_predict_torch_quantile(
     import torch.nn as nn
 
     is_conv = model_cls is SingleTargetQuantileTCN
-    seed_everything(int(seed), deterministic=not is_conv)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     n_all = len(X_seq_tr)
@@ -289,9 +288,6 @@ def _train_predict_torch_quantile(
     else:
         kwargs["num_layers"] = 1
 
-    model = model_cls(**kwargs).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-3)
-    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=4, factor=0.5)
     qs = torch.tensor([0.1, 0.5, 0.9], dtype=torch.float32, device=device)
 
     n_tr = int(xs_tr.shape[0])
@@ -301,7 +297,12 @@ def _train_predict_torch_quantile(
     best_state: dict[str, torch.Tensor] | None = None
     bad_epochs = 0
 
+    cudnn_deterministic = torch.backends.cudnn.deterministic
     try:
+        seed_everything(int(seed), deterministic=not is_conv or torch.are_deterministic_algorithms_enabled())
+        model = model_cls(**kwargs).to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-3)
+        sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=4, factor=0.5)
         for _ in range(max(int(max_epochs), 1)):
             model.train()
             perm = torch.randperm(n_tr, generator=gen, device=device)
@@ -336,8 +337,7 @@ def _train_predict_torch_quantile(
         with torch.no_grad():
             out = model(xs_te, st_te).cpu().numpy()
     finally:
-        if is_conv and torch.cuda.is_available():
-            torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.deterministic = cudnn_deterministic
     return out
 
 
@@ -723,6 +723,8 @@ def _predict_egg_rolling_dca(
         pred = _fit_predict_arps_dca(obs_df, float(origin), targets, wells=wells)
         pred["origin_days"] = float(origin)
         parts.append(pred[keys + ["oil_P50", "wc_P50"]])
+    if not parts:
+        return rows["f_oil_med3"].to_numpy(dtype=np.float64), rows["f_wc_med3"].to_numpy(dtype=np.float64)
     aligned = rows[keys + ["f_oil_med3", "f_wc_med3"]].merge(
         pd.concat(parts, ignore_index=True), on=keys, how="left", validate="many_to_one"
     )

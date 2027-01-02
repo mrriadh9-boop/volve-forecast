@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -325,6 +328,72 @@ def test_rolling_causal_dca_no_future_leakage():
     assert (p1 >= 0.0).all()
     assert (p1 <= 950.0 + 1e-6).all()
     assert np.isclose(m1.predict(meta_short)[0], 500.0)
+
+
+@pytest.mark.parametrize("cuda_available", [False, True])
+@pytest.mark.parametrize("raise_in_scope", [False, True])
+def test_deterministic_torch_algorithms_restores_state(monkeypatch, cuda_available, raise_in_scope):
+    def state():
+        return (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+            torch.backends.cudnn.deterministic,
+            torch.backends.cudnn.benchmark,
+        )
+
+    def check_scope():
+        with models._deterministic_torch_algorithms():
+            assert state() == (True, cuda_available, True, False)
+            assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+            if raise_in_scope:
+                raise RuntimeError("training failed")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    enabled, warn_only, cudnn_deterministic, cudnn_benchmark = state()
+    try:
+        torch.use_deterministic_algorithms(raise_in_scope, warn_only=not cuda_available)
+        torch.backends.cudnn.deterministic = False
+        torch.backends.cudnn.benchmark = True
+        before = state()
+        if raise_in_scope:
+            with pytest.raises(RuntimeError, match="training failed"):
+                check_scope()
+        else:
+            check_scope()
+        assert state() == before
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+        torch.backends.cudnn.deterministic = cudnn_deterministic
+        torch.backends.cudnn.benchmark = cudnn_benchmark
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_deterministic_torch_algorithms_cuda_after_eager_matmul():
+    # Start with a fresh cuBLAS handle and no workspace configuration from earlier tests.
+    env = os.environ.copy()
+    env.pop("CUBLAS_WORKSPACE_CONFIG", None)
+    script = """
+import torch
+from torch import nn
+from volve.models import _deterministic_torch_algorithms
+
+matrix = torch.ones(16, 16, device="cuda")
+assert (matrix @ matrix)[0, 0].item() == 16.0
+with _deterministic_torch_algorithms():
+    assert torch.is_deterministic_algorithms_warn_only_enabled()
+    conv = nn.Conv1d(3, 4, 3, padding=1).cuda()
+    linear = nn.Linear(4, 5).cuda()
+    gru = nn.GRU(5, 6, batch_first=True).cuda()
+    x = torch.randn(2, 3, 8, device="cuda")
+    y, _ = gru(linear(conv(x).transpose(1, 2)))
+    y.square().mean().backward()
+    for module in (conv, linear, gru):
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in module.parameters())
+torch.cuda.synchronize()
+"""
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_predict_torch_model_restores_cudnn_deterministic():
