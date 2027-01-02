@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - Community health and governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub issue/PR templates, and `dependabot.yml`).
-- Shared `volve.io_utils.atomic_save_joblib` helper consolidating atomic joblib persistence across scalers, models, physics, uptime, and Norne artifacts.
+- Shared `volve.io_utils.atomic_save_joblib` helper consolidating atomic joblib persistence across scalers, models, physics, and uptime artifacts.
 
 ### Changed
 - CI workflow hardened with read-only permissions, concurrency cancellation, `workflow_dispatch`, and pip caching (targeting `main`).
@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Notebook documentation polish across Egg, Norne, and Volve Colab runners.
 
 ### Fixed
-- Enforced causal pre-cutoff cutoff/aggregation guards, input validation for non-finite values, deterministic model inference/seed handling, and Windows-safe atomic file/figure/checkpoint persistence.
+- Enforced causal pre-cutoff aggregation guards, input validation for non-finite values, deterministic model inference/seed handling, and Windows-safe atomic file/figure/checkpoint persistence.
 
 ## [v1.0.0] - 2026-12-28
 
