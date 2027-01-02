@@ -377,7 +377,7 @@ def test_rolling_dca_cache_roundtrip_and_invalidation(tmp_path):
 
 
 def test_predict_torch_model_restores_cudnn_deterministic_on_exception(monkeypatch):
-    """CPU-safe monkeypatched test proving cudnn.deterministic toggles False and restores True even on error."""
+    """CPU-safe monkeypatched test proving cudnn.deterministic stays True during Conv1d inference even on error."""
     seen_flags = []
 
     class _ExplodingConv(torch.nn.Module):
@@ -408,7 +408,7 @@ def test_predict_torch_model_restores_cudnn_deterministic_on_exception(monkeypat
         s = np.zeros((4, 8), dtype=np.float32)
         with pytest.raises(RuntimeError, match="boom during forward"):
             predict_torch_model(_ExplodingConv(), x, s, _FakeCudaDevice())  # type: ignore[arg-type]
-        assert seen_flags == [False]
+        assert seen_flags == [True]
         assert torch.backends.cudnn.deterministic is True
     finally:
         torch.backends.cudnn.deterministic = prev
@@ -941,3 +941,120 @@ def test_wc_residual_bound_and_wc_blend_weights_forwarding(monkeypatch, tmp_path
     )
     assert captured_wc_weights, "Expected blend_quantile_predictions to be called"
     assert all(w == (0.1, 0.2, 0.7) for w in captured_wc_weights)
+
+
+def test_has_causal_allocated_injection_no_post_cutoff_fallthrough():
+    from volve.physics import _has_causal_allocated_injection
+
+    post_only = pd.Series([50.0, 120.0], index=pd.to_datetime(["2020-06-05", "2020-06-06"]))
+    assert _has_causal_allocated_injection(post_only, fit_cutoff="2020-06-01") is False
+    assert _has_causal_allocated_injection(post_only, fit_cutoff="") is True
+
+
+def test_precutoff_scaler_inf_safety_and_atomic_save(tmp_path):
+    ds = _synth_dataset(n=40)
+    ds.X_seq_raw[0, 0, 0] = np.inf
+    ds.X_seq_raw[1, 0, 0] = -np.inf
+    ds.static_raw[0, 0] = np.inf
+    ds.static_raw[1, 0] = -np.inf
+
+    tr_m = np.ones(len(ds.meta), dtype=bool)
+    scaler = PreCutoffScaler().fit(ds, fit_mask=tr_m)
+    assert np.isfinite(scaler.seq_mean).all()
+    assert np.isfinite(scaler.seq_std).all()
+    assert np.isfinite(scaler.static_mean).all()
+    assert np.isfinite(scaler.static_std).all()
+
+    X_seq, st_all, _, _ = scaler.transform(ds)
+    assert np.isfinite(X_seq).all()
+    assert np.isfinite(st_all).all()
+
+    out = tmp_path / "nested" / "scaler.pkl"
+    scaler.save(out)
+    assert out.exists()
+    assert not list(out.parent.glob("*.tmp"))
+
+
+def test_atomic_savefig_and_atomic_model_saves(tmp_path):
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+
+    from volve.io_utils import atomic_savefig
+
+    fig, ax = plt.subplots()
+    ax.plot([0, 1], [0, 1])
+    img_path = tmp_path / "figs" / "chart.png"
+    atomic_savefig(fig, img_path, dpi=80)
+    plt.close(fig)
+    assert img_path.exists() and img_path.stat().st_size > 0
+    assert not list(img_path.parent.glob("*.tmp*"))
+
+    # Atomic torch checkpoint + GBR save into nested dirs
+    m = MultiWellGRU(5, 3, hidden=8)
+    ckpt = tmp_path / "ckpts" / "gru.pt"
+    save_torch_checkpoint(m, ckpt)
+    assert ckpt.exists() and not list(ckpt.parent.glob("*.tmp"))
+
+    ds = _synth_dataset(n=60)
+    Y = make_targets(ds.meta, "median_log")
+    gbr = PooledQuantileHistGBR(max_iter=5, min_samples_leaf=5, random_state=42).fit(ds.X_tab, Y)
+    gbr_path = tmp_path / "gbr" / "model.pkl"
+    gbr.save(gbr_path)
+    assert gbr_path.exists() and not list(gbr_path.parent.glob("*.tmp"))
+
+
+def test_blend_quantile_predictions_rejects_nonpositive_weights():
+    a = np.ones((4, 2, 3), dtype=np.float32)
+    b = np.ones((4, 2, 3), dtype=np.float32) * 2.0
+    with pytest.raises(ValueError, match="weights"):
+        blend_quantile_predictions([a, b], [0.0, 0.0])
+    with pytest.raises(ValueError, match="weights"):
+        blend_quantile_predictions([a, b], [-1.0, 0.5])
+    with pytest.raises(ValueError, match="wc_weights"):
+        blend_quantile_predictions([a, b], [0.5, 0.5], wc_weights=[0.0, 0.0])
+
+
+def test_train_torch_model_guards_nonfinite_val_loss():
+    class _NanValModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(3, 2 * 3)
+
+        def forward(self, x_seq, x_stat):
+            out = self.lin(x_stat).view(-1, 2, 3)
+            if not self.training:
+                return out * float("nan")
+            return out
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(16, 4, 5)).astype(np.float32)
+    S = rng.normal(size=(16, 3)).astype(np.float32)
+    Y = rng.normal(size=(16, 2)).astype(np.float32)
+    W = np.ones(16, dtype=np.float32)
+    cfg = ModelConfig(max_epochs=5, batch_size=8, use_amp=False, early_stop_patience=2)
+    _, info = train_torch_model(
+        _NanValModel(), X, S, Y, W, X[:4], S[:4], Y[:4], cfg, device=torch.device("cpu"), is_quantile=True, seed=42
+    )
+    assert info["best_epoch"] == 0
+    assert info["best_val_loss"] == float("inf")
+
+
+def test_peak_anchored_arps_deduplicates_dates():
+    from volve.models import PeakAnchoredArpsBaseline
+
+    dates = pd.date_range("2020-01-01", periods=60, freq="D")
+    prod = pd.DataFrame(
+        {
+            "NPD_WELL_BORE_NAME": "W1",
+            "DATEPRD": dates,
+            "oil_24h": 500.0 * np.exp(-0.005 * np.arange(60)),
+        }
+    )
+    prod_dup = pd.concat([prod, prod.iloc[:10]], ignore_index=True)
+    m_clean = PeakAnchoredArpsBaseline().fit(prod, cutoff_date="2020-04-01")
+    m_dup = PeakAnchoredArpsBaseline().fit(prod_dup, cutoff_date="2020-04-01")
+    assert m_clean.params["W1"][0] == m_dup.params["W1"][0]
+    assert m_clean.params["W1"][1] == pytest.approx(m_dup.params["W1"][1], rel=1e-10)
+    assert m_clean.params["W1"][2] == pytest.approx(m_dup.params["W1"][2], rel=1e-10)

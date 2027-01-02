@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1221,9 +1224,10 @@ class PreCutoffScaler:
         std_s = np.ones(n_cont, dtype=x_fit.dtype)
         for ci in range(n_cont):
             col = x_fit[:, :, ci]
-            if np.isfinite(col).any():
-                mu = np.nanmean(col)
-                sd = np.nanstd(col)
+            finite_vals = col[np.isfinite(col)]
+            if finite_vals.size > 0:
+                mu = np.mean(finite_vals)
+                sd = np.std(finite_vals)
                 if np.isfinite(mu):
                     mean_s[ci] = mu
                 if np.isfinite(sd) and sd >= 1e-6:
@@ -1236,9 +1240,10 @@ class PreCutoffScaler:
         st_std = np.ones(st_fit.shape[1], dtype=np.float32)
         for ci in self.scale_static_idx:
             col = st_fit[:, ci]
-            if np.isfinite(col).any():
-                mu = float(np.nanmean(col))
-                sd = float(np.nanstd(col))
+            finite_vals = col[np.isfinite(col)]
+            if finite_vals.size > 0:
+                mu = float(np.mean(finite_vals))
+                sd = float(np.std(finite_vals))
                 st_mean[ci] = mu if np.isfinite(mu) else 0.0
                 st_std[ci] = sd if (np.isfinite(sd) and sd >= 1e-6) else 1.0
         self.static_mean = st_mean
@@ -1272,12 +1277,12 @@ class PreCutoffScaler:
             -5.0,
             5.0,
         )
-        X_seq = np.nan_to_num(X_seq, nan=0.0).astype(np.float32)
+        X_seq = np.nan_to_num(X_seq, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
         static_scaled = dataset.static_raw.copy()
         for ci in self.scale_static_idx:
             static_scaled[:, ci] = (dataset.static_raw[:, ci] - self.static_mean[ci]) / self.static_std[ci]
-        static_scaled = np.nan_to_num(static_scaled, nan=0.0).astype(np.float32)
+        static_scaled = np.nan_to_num(static_scaled, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
         n_wells = len(self.well_names)
         well_oh = np.zeros((len(dataset.meta), n_wells), dtype=np.float32)
@@ -1295,7 +1300,24 @@ class PreCutoffScaler:
         return X_seq, static_all, sample_weights, regimes
 
     def save(self, path: Path | str) -> None:
-        joblib.dump(self, Path(path))
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=p.parent,
+                prefix=f".{p.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+            joblib.dump(self, tmp_path)
+            os.replace(tmp_path, p)
+        except BaseException:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def load(path: Path | str) -> PreCutoffScaler:

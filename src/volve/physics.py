@@ -879,8 +879,7 @@ def _has_causal_allocated_injection(cum_inj_s: pd.Series, fit_cutoff: str) -> bo
         return False
     if fit_cutoff:
         chk = cum_inj_s.loc[cum_inj_s.index < pd.Timestamp(fit_cutoff)]
-        if len(chk) > 0:
-            return bool(float(chk.max()) > 1.0)
+        return bool(len(chk) > 0 and float(chk.max()) > 1.0)
     return bool(float(cum_inj_s.max()) > 1.0)
 
 

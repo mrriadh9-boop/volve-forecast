@@ -9,6 +9,8 @@ import matplotlib
 import numpy as np
 import pandas as pd
 
+from volve.io_utils import atomic_savefig
+
 
 def _get_plt(show: bool = False):
     if not show:
@@ -94,7 +96,7 @@ def plot_field_history_and_gauges(
         fontsize=8.8,
     )
     fig.tight_layout(rect=[0, 0, 1, 0.955])
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)
@@ -180,7 +182,7 @@ def plot_cqr_intervals(
     )
     fig.tight_layout(rect=[0, 0, 1, 0.975])
     fig.subplots_adjust(hspace=0.35)
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)
@@ -265,7 +267,7 @@ def plot_cqr_highlight(
         fontweight="bold",
     )
     fig.tight_layout(rect=[0, 0, 1, 0.945])
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)
@@ -312,7 +314,7 @@ def plot_permutation_importance(
     axes[1].grid(axis="x", alpha=0.25)
 
     plt.tight_layout()
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)
@@ -412,7 +414,7 @@ def plot_horizon_decay(
     axes[1].legend(loc="best", fontsize=8.8)
 
     plt.tight_layout()
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)
@@ -547,7 +549,7 @@ def plot_cumulative_mc(
     fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04, label="Residual correlation")
     ax_hm.set_title("Cross-well residual correlation (pre-cutoff)", fontsize=10.5, fontweight="bold")
 
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)
@@ -643,7 +645,7 @@ def plot_calendar_oil(
         y=1.01,
     )
     plt.tight_layout()
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)
@@ -717,7 +719,7 @@ def plot_crmp_connectivity(
         y=1.01,
     )
     plt.tight_layout()
-    plt.savefig(out_path, dpi=160, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=160, bbox_inches="tight")
     if show:
         plt.show()
     plt.close(fig)

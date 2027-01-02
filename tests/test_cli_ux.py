@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -197,3 +198,86 @@ def test_cli_main_catches_runtime_and_import_errors_cleanly(
     assert captured.out == ""
     assert captured.err.strip() == f"Error: {message}"
     assert "Traceback" not in captured.err
+
+
+def test_forecast_cli_forwards_cutoff_date_to_load_field_csv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_load_field_csv(csv, *, injectors_csv=None, schema=None, cutoff_date=None):
+        captured["csv"] = csv
+        captured["injectors_csv"] = injectors_csv
+        captured["schema"] = schema
+        captured["cutoff_date"] = cutoff_date
+        return SimpleNamespace()
+
+    def _fake_run_field_forecast(dataset, *, config, output_dir=None):
+        captured["run_cutoff_date"] = config.cutoff_date
+        captured["output_dir"] = output_dir
+        return SimpleNamespace(
+            cadence="daily",
+            step_days=1.0,
+            feature_set="test",
+            val_start="2024-01-01",
+            cutoff_date=config.cutoff_date,
+            scoreboard_df=SimpleNamespace(empty=True),
+            output_dir=None,
+        )
+
+    monkeypatch.setattr("volve.adapter.load_field_csv", _fake_load_field_csv)
+    monkeypatch.setattr("volve.adapter.run_field_forecast", _fake_run_field_forecast)
+
+    csv_path = tmp_path / "producers.csv"
+    cli._run_forecast_cli(["--csv", str(csv_path), "--cutoff", "2024-02-01"])
+
+    assert captured["csv"] == str(csv_path)
+    assert captured["schema"] is not None
+    assert captured["cutoff_date"] == "2024-02-01"
+    assert captured["run_cutoff_date"] == "2024-02-01"
+    assert "cutoff=2024-02-01" in capsys.readouterr().out
+
+
+def test_optimize_cli_forwards_cutoff_date_to_load_field_csv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_load_field_csv(csv, *, injectors_csv=None, schema=None, cutoff_date=None):
+        captured["csv"] = csv
+        captured["injectors_csv"] = injectors_csv
+        captured["schema"] = schema
+        captured["cutoff_date"] = cutoff_date
+        return SimpleNamespace(step_days=1.0)
+
+    def _fake_optimize_field_dataset(dataset, *, cutoff_date=None, config=None, output_dir=None):
+        captured["opt_cutoff_date"] = cutoff_date
+        captured["opt_output_dir"] = output_dir
+        return SimpleNamespace(
+            policy_name="test_policy",
+            cutoff_date=cutoff_date,
+            surrogate_summary={
+                "baseline_oil_mean_ksm3": 1.0,
+                "baseline_oil_p90_ksm3": 2.0,
+                "optimized_oil_mean_ksm3": 3.0,
+                "optimized_oil_p90_ksm3": 4.0,
+                "delta_oil_mean_ksm3": 2.0,
+                "delta_oil_pct": 200.0,
+            },
+        )
+
+    monkeypatch.setattr("volve.adapter.load_field_csv", _fake_load_field_csv)
+    monkeypatch.setattr("volve.optimize.optimize_field_dataset", _fake_optimize_field_dataset)
+
+    csv_path = tmp_path / "producers.csv"
+    cli._run_optimize_cli(["--csv", str(csv_path), "--cutoff", "2024-03-01"])
+
+    assert captured["csv"] == str(csv_path)
+    assert captured["schema"] is not None
+    assert captured["cutoff_date"] == "2024-03-01"
+    assert captured["opt_cutoff_date"] == "2024-03-01"
+    assert "cutoff=2024-03-01" in capsys.readouterr().out

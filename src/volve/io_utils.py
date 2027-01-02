@@ -71,3 +71,26 @@ def atomic_write_csv(df: pd.DataFrame, path: Path | str, *, index: bool = False)
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
         raise
+
+
+def atomic_savefig(fig: Any, path: Path | str, **kwargs: Any) -> None:
+    """Atomically save a Matplotlib figure to `path` via a same-directory temporary file."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    suffix = p.suffix if p.suffix else ".png"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=p.parent,
+            prefix=f".{p.name}.",
+            suffix=f".tmp{suffix}",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+        fig.savefig(tmp_path, **kwargs)
+        os.replace(tmp_path, p)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
