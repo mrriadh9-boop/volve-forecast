@@ -2,23 +2,21 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
 import shutil
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import joblib
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
 from sklearn.metrics import mean_absolute_error
 
+from volve import io_utils
 from volve.calibration import apply_causal_cqr_aci
 from volve.config import PipelineConfig
 from volve.features import (
@@ -40,24 +38,8 @@ def atomic_save_csv(df: pd.DataFrame, path: Path | str) -> None:
 
 
 def atomic_save_joblib(obj: Any, path: Path | str) -> None:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=p.parent,
-            prefix=f".{p.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-        joblib.dump(obj, tmp_path)
-        os.replace(tmp_path, p)
-    except BaseException:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-        raise
+    """Delegate atomic joblib persistence to `volve.io_utils.atomic_save_joblib`."""
+    io_utils.atomic_save_joblib(obj, path)
 
 
 def atomic_save_torch_checkpoint(
@@ -65,24 +47,8 @@ def atomic_save_torch_checkpoint(
     path: Path | str,
     metadata: dict[str, Any] | None = None,
 ) -> None:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=p.parent,
-            prefix=f".{p.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-        save_torch_checkpoint(model, tmp_path, metadata=metadata)
-        os.replace(tmp_path, p)
-    except BaseException:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-        raise
+    """Delegate to the already-atomic `save_torch_checkpoint` implementation."""
+    save_torch_checkpoint(model, path, metadata=metadata)
 
 
 def sync_artifact(local_path: Path, base_dir: Path, sync_dir: Path | None) -> None:

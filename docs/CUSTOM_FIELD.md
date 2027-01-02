@@ -2,9 +2,9 @@
 
 [Docs Index](README.md) · [Results](RESULTS.md) · [Architecture](ARCHITECTURE.md) · [Decisions](DECISIONS.md)
 
-`volve-forecast` supports arbitrary multi-well waterflood production and injection CSVs through `volve forecast` (probabilistic forecasting with online CQR + ACI calibration and correlated Portfolio Monte Carlo) and `volve optimize` (state-anchored, risk-adjusted waterflood injection allocation). No Volve-specific well names, gauge rules, or anomaly filters are applied unless explicitly configured via `FieldSchema`.
+`volve forecast` provides probabilistic forecasting with online CQR + ACI calibration and correlated Portfolio Monte Carlo; `volve optimize` provides state-anchored, risk-adjusted injection allocation. Both accept arbitrary multi-well production and injection CSVs. Volve-specific well names, gauge rules, and anomaly filters apply only when configured through `FieldSchema`.
 
-> **CLI vs. benchmark notebooks:** Use `volve forecast` and `volve optimize` locally for your own field CSVs—no GPU or OPM Flow installation is required. The 6 Colab notebooks in `notebooks/` (indexed in [docs/README.md](README.md)) exist solely to reproduce the frozen Volve, Norne, and Egg benchmark artifacts.
+> **CLI vs. benchmark notebooks:** The local CLI needs no GPU or OPM Flow installation. The 6 Colab notebooks in `notebooks/`, listed in [docs/README.md](README.md), reproduce the frozen Volve, Norne, and Egg benchmark artifacts.
 
 ```mermaid
 flowchart LR
@@ -171,18 +171,18 @@ print(opt.optimal_schedule_df)
 
 ### `volve forecast` (`--output-dir`)
 
-- `calibrated_predictions.csv` — per-well blind predictions (`P90`, `P50`, `P10`) for oil rate and water cut after online causal CQR + ACI calibration.
-- `test_scoreboard.csv` — per-well and field-mean oil WAPE and water-cut MAE against the trailing anchor baseline.
-- `calibration_scoreboard.csv` — raw vs. calibrated 80% interval coverage, width, and Winkler score.
-- `portfolio_mc.csv` — AR(1) correlated cumulative oil Monte Carlo P90–P10 intervals vs. naive daily-bound sums.
-- `run_metadata.json` — detected cadence, `step_days`, `val_start`, `cutoff_date`, selected `feature_set`, and configuration metadata.
-- `crmp_parameters.csv` and `koval_parameters.csv` — exported on daily waterfloods when positive pre-cutoff injection is present.
+- `calibrated_predictions.csv`: per-well blind predictions (`P90`, `P50`, `P10`) for oil rate and water cut after online causal CQR + ACI calibration.
+- `test_scoreboard.csv`: per-well and field-mean oil WAPE and water-cut MAE against the trailing anchor baseline.
+- `calibration_scoreboard.csv`: raw vs. calibrated 80% interval coverage, width, and Winkler score.
+- `portfolio_mc.csv`: AR(1) correlated cumulative oil Monte Carlo P90–P10 intervals vs. naive daily-bound sums.
+- `run_metadata.json`: detected cadence, `step_days`, `val_start`, `cutoff_date`, selected `feature_set`, and configuration metadata.
+- `crmp_parameters.csv` and `koval_parameters.csv`: exported on daily waterfloods when positive pre-cutoff injection is present.
 
 ### `volve optimize` (`--output-dir`)
 
-- `optimal_schedule.csv` — block-level post-cutoff injection rates per injector and total field injection (`Sm³/d`).
-- `connectivity_bootstrap.csv` — pre-cutoff bootstrap CRMP (`f_ij`, `tau_days`) and fractional-flow (`wor_beta`, `K_val`, `V_p`, `T_cut` anchors) summary per producer.
-- `member_outcomes.csv` — per-bootstrap-member baseline vs. optimized cumulative oil, produced water, and net value (`kSm³`).
-- `optimization_summary.json` — baseline vs. optimized surrogate mean, P90, CVaR10, incremental oil, water change, and runtime metadata.
+- `optimal_schedule.csv`: block-level post-cutoff injection rates per injector and total field injection (`Sm³/d`).
+- `connectivity_bootstrap.csv`: pre-cutoff bootstrap CRMP (`f_ij`, `tau_days`) and fractional-flow (`wor_beta`, `K_val`, `V_p`, `T_cut` anchors) summary per producer.
+- `member_outcomes.csv`: per-bootstrap-member baseline vs. optimized cumulative oil, produced water, and net value (`kSm³`).
+- `optimization_summary.json`: baseline vs. optimized surrogate mean, P90, CVaR10, incremental oil, water change, and runtime metadata.
 
 > **Note:** For extreme dry-oil histories (water cut near 0) or ultra-high water-cut histories (water cut above 0.99), prefer the default `gentil_wor` fractional-flow model over `koval`; Koval's water-cut response is poorly conditioned at both ends.
