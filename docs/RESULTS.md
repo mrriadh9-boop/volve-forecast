@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Custom Field](CUSTOM_FIELD.md) · [Architecture](ARCHITECTURE.md) · [Decisions](DECISIONS.md) · [Project README](../README.md)
 
-This document contains the per-well tables, cross-validation logs, metric definitions, and diagnostics behind [README.md](../README.md).
+Per-well tables, cross-validation logs, metric definitions, and diagnostics for [README.md](../README.md).
 
 ## Contents
 
@@ -301,7 +301,7 @@ The same analytical physics and probabilistic ML workflow is evaluated on the pu
 - **Conservation:** Observed field cumulative oil is `3,450.44 kSm³` (`3450.444592`) across every row of both benchmark modes (`tol = 0.001 kSm³`).
 - **OPM Flow history-match disclosure:** Post-cutoff producers switch from `WCONHIST` to predictive `WCONPROD` bottom-hole pressure control with frozen injection. However, the public `NORNE_ATW2013.DATA` reservoir model is manually history-matched to 1997–2006 field history and therefore likely incorporates test-period information. Analytical and ML models consume only observed monthly producer and injector rates, never OPM-simulated rates, water cuts, or bottom-hole pressures.
 
-### Mode 1 — 15-Month Open-Loop From September 2005
+### Mode 1: 15-Month Open-Loop From September 2005
 
 | Case | Oil Cont (6w, %) | Oil Vol-Wtd (10w, %) | WC Cont (6w, pts) | WC All-10 (pts) | Field Cum. Err (%) | Runtime (s) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -321,7 +321,7 @@ The same analytical physics and probabilistic ML workflow is evaluated on the pu
 
 ![Norne open-loop OPM Flow vs CRMP + Koval comparison](../outputs/norne/open_loop_opm_vs_crmp.png)
 
-### Mode 2 — Rolling Monthly Multi-Horizon (1-Month and 3-Month)
+### Mode 2: Rolling Monthly Multi-Horizon (1-Month and 3-Month)
 
 Oil models train strictly on active-to-active monthly transitions (`oil_actual > 1.0` and `anchor_oil > 1.0 Sm³/d`, log-delta clipped to `[-8.5, 2.0]`, neural CRMP features fit before the validation split). Online CQR + ACI scores resolved active-to-active transitions causally with an upper cap of `2.5 × max_train_oil_rate` (`17,584 Sm³/d`; max observed upper bound `10,383 Sm³/d`). Monthly Monte Carlo bands use pre-cutoff calibrated out-of-fold residuals, exclude shut-ins from residual z-scores, and apply clipped-support Jensen centering (`max |drift| = 2.21%`). All 7 models score identical `10/10` wells for water cut (`117` periods at 1 month, `115` at 3 months).
 
@@ -356,7 +356,7 @@ To eliminate the Norne history-match caveat, `v0.9.0` introduces an uncontaminat
 
 Source CSVs live under `outputs/egg/` and [foundation_challenger.csv](../outputs/tables/foundation_challenger.csv).
 
-### Mode 1 — Open-Loop from `T_cut = 2160` ([egg_mode1_scoreboard.csv](../outputs/egg/egg_mode1_scoreboard.csv))
+### Mode 1: Open-Loop from `T_cut = 2160` ([egg_mode1_scoreboard.csv](../outputs/egg/egg_mode1_scoreboard.csv))
 
 | Case | Oil WAPE (%) | Vol-Wtd Oil WAPE (%) | WC MAE (pts) | Field Cum. Oil Err (%) | Cov 80% (Oil / WC) | Runtime (s) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -374,7 +374,7 @@ Source CSVs live under `outputs/egg/` and [foundation_challenger.csv](../outputs
 
 ![Egg Model Mode 1 open-loop diagnostics](../outputs/egg/egg_open_loop_diagnostics.png)
 
-### Mode 2 — Full Blind Rolling Scoreboard ([egg_mode2_scoreboard.csv](../outputs/egg/egg_mode2_scoreboard.csv))
+### Mode 2: Full Blind Rolling Scoreboard ([egg_mode2_scoreboard.csv](../outputs/egg/egg_mode2_scoreboard.csv))
 
 | Horizon | Model | Oil WAPE (%) | Vol-Wtd Oil (%) | WC MAE (pts) | Field Cum. Oil Err | Oil Cov 80% | WC Cov 80% | Oil Winkler | WC Winkler |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -492,7 +492,7 @@ To test whether a fast, strictly pre-cutoff analytical surrogate can recommend a
 ### Schedule Reallocation & Surrogate-vs-OPM Findings ([egg_opt_schedules.csv](../outputs/egg/egg_opt_schedules.csv), [egg_opt_connectivity.csv](../outputs/egg/egg_opt_connectivity.csv))
 
 - **Reallocation mechanics (`T_cut = 2160d`):** Bootstrap CRMP identifies strong connectivity from `INJECT4/5/6` into lower-water-cut `PROD2` (`wc_0 = 92.6%`, `f_INJECT6 = 0.971`, `f_INJECT5 = 0.742`, `f_INJECT4 = 0.670`), while `INJECT1/2/3` primarily feed mature high-WC wells (`PROD1` `96.9%`, `PROD4` `95.2%`). Both deterministic and P90-aware `VRR=1` optimizers push `INJECT4/5/6` to `120.0 Sm³/d` and cut `INJECT1/2/3` to `40.0 Sm³/d`.
-- **P90-CVaR risk hedging payoff:** Where the deterministic point optimizer allocates aggressively to `INJECT8` (`120.0 Sm³/d`) and cuts `INJECT7` (`45.6 Sm³/d`) for `+0.39%` (`+0.13 kSm³`) OPM oil, the P90-aware CVaR optimizer hedges parameter uncertainty across both (`INJECT7 = 92.7 Sm³/d`, `INJECT8 = 72.9 Sm³/d`) and delivers **`+1.27%` (`+0.43 kSm³`)** OPM oil—more than triple the deterministic gain. At `T_cut = 1440d`, staged `K=4` control achieves **`+1.98%` (`+1.29 kSm³`)** OPM oil.
+- **P90-CVaR risk hedging payoff:** The deterministic optimizer allocates `120.0 Sm³/d` to `INJECT8` and `45.6 Sm³/d` to `INJECT7`, yielding `+0.39%` (`+0.13 kSm³`) OPM oil. The P90-aware CVaR optimizer hedges parameter uncertainty, allocating `92.7 Sm³/d` to `INJECT7` and `72.9 Sm³/d` to `INJECT8` for **`+1.27%` (`+0.43 kSm³`)**. At `T_cut = 1440d`, staged `K=4` control yields **`+1.98%` (`+1.29 kSm³`)** OPM oil.
 - **Economic water-throttling (`c_w = 0.05`):** Relaxing `VRR=1` equality pins all 8 injectors to `40.0 Sm³/d` (`320.0 Sm³/d` total), cutting produced water by **`-50.8%`** at both cutoffs (`-50.82%` at `2160d`, `-50.84%` at `1440d`) and lifting NPV proxy by **`+9.35 kSm³`** (`2160d`) and **`+13.65 kSm³`** (`1440d`).
 - **Surrogate accuracy and 0D-vs-3D magnitude caveat:** State-anchored Gentil WOR predicts 4-year frozen baseline oil within ~1.7% (`33.02` vs. `33.59 kSm³` at `2160d`), eliminating the `-67.5%` unanchored Koval bias from `v0.9.0`. However, the 0D surrogate overstates `VRR=1` incremental oil (`+1.84` vs. `+0.43 kSm³` at `2160d`; `+4.16` vs. `+1.29 kSm³` at `1440d`) because a lumped tank cannot resolve 3D flow-path re-routing or channelized sweep efficiency. Use fast 0D optimization as a candidate generator, then verify every schedule in a 3D simulator.
 

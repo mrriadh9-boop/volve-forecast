@@ -1,6 +1,6 @@
 # Contributing to `volve-forecast`
 
-Thank you for your interest in contributing to `volve-forecast`. Please follow the guidelines below so changes stay reproducible, leak-free, and easy to review.
+Keep contributions reproducible, leak-free, and easy to review.
 
 ## Code of Conduct
 
@@ -26,7 +26,7 @@ All contributors and maintainers are expected to follow the [Code of Conduct](CO
 
 - **Zero leakage:** Keep all scalers, physics fits (`CRMPModel`, `KovalFractionalFlowModel`), feature pruning specs, model/blend selections, and conformal calibration (`CQR+ACI`) strictly causal and fit on pre-cutoff data (`< 2015-06-01` for Volve, `<= T_cut` for Norne/Egg/generic fields). Never tune hyperparameters or select variants on blind-test rows.
 - **Raw data immutability:** `data/raw/` is read-only. Document data anomalies instead of mutating raw source files.
-- **Frozen release artifacts:** Do not overwrite or regenerate published CSVs/PNGs in `outputs/` or `models/` during code-only changes. Use `--smoke --output-dir outputs_smoke` for smoke checks and delete temporary directories afterward.
+- **Frozen release artifacts:** Do not overwrite or regenerate published CSVs/PNGs in `outputs/` or `models/`. For smoke checks, use `--smoke --output-dir outputs_smoke` and remove the temporary directory afterward.
 - **Optional dependencies:** Keep `resdata`, `res2df`, `chronos-forecasting`, and `pyarrow` lazily imported so the core package and CI suite run without them.
 
 ## Checks Before Opening a Pull Request

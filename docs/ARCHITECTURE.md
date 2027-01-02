@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Results](RESULTS.md) · [Custom Field](CUSTOM_FIELD.md) · [Decisions](DECISIONS.md)
 
-A short map of `src/volve/` for people who need to change it. Numbers and benchmark results live in [RESULTS.md](RESULTS.md); the reasoning behind the design lives in [DECISIONS.md](DECISIONS.md); custom CSV usage lives in [CUSTOM_FIELD.md](CUSTOM_FIELD.md).
+Module map for `src/volve/`. See [RESULTS.md](RESULTS.md) for benchmark results, [DECISIONS.md](DECISIONS.md) for design trade-offs, and [CUSTOM_FIELD.md](CUSTOM_FIELD.md) for custom CSV usage.
 
 ## Repository layout
 
