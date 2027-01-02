@@ -178,7 +178,10 @@ def _make_calendar_mc_fixtures(
 # ---------------------------------------------------------------------------
 
 
-def test_pre_cutoff_cv_selects_convex_stack_causally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("expected_mode", ["cv_convex", "fixed"])
+def test_pre_cutoff_cv_exports_selected_stack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expected_mode: str
+) -> None:
     raw = _make_synthetic_volve_raw()
     prod = prepare_producer_daily(raw)
     wi = build_field_water_injection(raw)
@@ -192,13 +195,19 @@ def test_pre_cutoff_cv_selects_convex_stack_causally(tmp_path: Path, monkeypatch
         fitted_dates.append(
             (kwargs["target"], pd.Timestamp(kwargs["cutoff_date"]), pd.DatetimeIndex(kwargs["oof_dates"]))
         )
-        return fit_weights(predictions, actual, **kwargs)
+        fit = fit_weights(predictions, actual, **kwargs)
+        if expected_mode == "cv_convex" and kwargs["target"] == "oil" and pd.Timestamp(kwargs["cutoff_date"]) == cutoff:
+            # Exercise an oil projection that would route the legacy model to GBR alone.
+            fit["weights"] = np.array([0.0, 0.0, 1.0, 0.0, 0.0])
+        return fit
 
     def controlled_oof(ds, folds, cfg, device, target_mode, model_type, **kwargs):
         assert ds.meta["target_date"].max() < cutoff
         # GBR leads on oil and TCN leads on WC. The three legacy scalar weights
         # cannot independently target the best family for each outcome.
         oil_mid, wc_mid = {"gru": (155.0, 0.64), "gbr": (100.0, 0.72), "tcn": (143.0, 0.4)}[model_type]
+        if model_type == "gbr" and expected_mode == "fixed":
+            wc_mid = 0.4
         folds_out = []
         for fold in folds:
             meta = (
@@ -225,9 +234,18 @@ def test_pre_cutoff_cv_selects_convex_stack_causally(tmp_path: Path, monkeypatch
     monkeypatch.setattr(cv_ablations, "_run_cv_model_family", controlled_oof)
     monkeypatch.setattr(cv_ablations, "fit_convex_blend_weights", capture_fit)
     selected = cv_ablations.run_pre_cutoff_cv(prod, wi, cfg)
-    assert selected["model_label"] == "blend_convex_cv"
-    assert selected["stacking_mode"] == "cv_convex"
+    assert selected["stacking_mode"] == expected_mode
     assert selected == json.loads((cfg.paths.tables_dir / "selected_config.json").read_text(encoding="utf-8"))
+    if expected_mode == "fixed":
+        assert selected["model_label"] == "gbr_only"
+        assert selected["model_family"] == "gbr"
+        assert selected["blend_candidates"] == ["Q-HistGBR"]
+        assert selected["blend_oil_weights"] == selected["blend_wc_weights"] == [1.0]
+        return
+
+    assert selected["model_label"] == "blend_convex_cv"
+    assert selected["model_family"] == "blend_all"
+    assert selected["blend_gbr_weight"] == 1.0
     assert selected["blend_gru_weight"] < 0.5
     for key, strongest in (("blend_oil_weights", "Q-HistGBR"), ("blend_wc_weights", "Q-TCN")):
         weights = np.asarray(selected[key])

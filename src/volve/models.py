@@ -1197,10 +1197,11 @@ def fit_convex_blend_weights(
                 constraints={"type": "eq", "fun": lambda w: w.sum() - 1.0, "jac": lambda w: np.ones_like(w)},
                 options={"ftol": 1e-10, "maxiter": 200},
             )
-            if opt.success:
-                fitted = _simplex_weights(np.clip(opt.x, 0.0, 1.0), len(names))
+            clipped = np.clip(opt.x, 0.0, 1.0)
+            if np.isfinite(opt.x).all() and clipped.sum() > 0.0:
+                fitted = clipped / clipped.sum()
                 fitted_loss, _ = loss(fitted)
-                if fitted_loss <= objective:
+                if fitted_loss < objective:
                     weights, objective = fitted, fitted_loss
     return {
         "weights": weights,
@@ -1252,7 +1253,7 @@ def stack_quantile_predictions(
                 weights=w[active_prob] if active_prob else None,
             )
         for i in point_indices:
-            mid = arrays[i] if arrays[i].ndim == 1 else arrays[i][:, 1]
+            mid = arrays[i] if arrays[i].ndim == 1 else np.sort(arrays[i], axis=-1)[:, 1]
             if probabilistic:
                 lower, upper = widths.T
             else:

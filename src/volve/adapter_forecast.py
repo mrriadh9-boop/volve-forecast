@@ -367,8 +367,19 @@ def _run_daily_forecast(
     max_epochs = min(cfg.max_epochs, 3) if cfg.smoke else int(cfg.max_epochs)
     mc_n_sims = min(cfg.mc_n_sims, 100) if cfg.smoke else int(cfg.mc_n_sims)
     n_tr = int(tr_mask.sum())
-    batch_size = min(128, max(2, n_tr))
-    if batch_size > 2 and (n_tr % batch_size == 1):
+
+    neural_train, neural_stop = tr_mask, va_mask
+    if use_convex:
+        train_dates = pd.DatetimeIndex(td.loc[tr_mask].unique()).sort_values()
+        neural_stop = tr_mask
+        if len(train_dates) > 1:
+            stop_start = train_dates[max(1, int(0.85 * len(train_dates)))]
+            neural_train = tr_mask & (td < stop_start).to_numpy()
+            neural_stop = tr_mask & (td >= stop_start).to_numpy()
+
+    n_neural_train = int(neural_train.sum())
+    batch_size = min(128, max(2, n_neural_train))
+    if batch_size > 2 and (n_neural_train % batch_size == 1):
         batch_size -= 1
 
     model_cfg = ModelConfig(
@@ -384,15 +395,6 @@ def _run_daily_forecast(
     te_parts: list[np.ndarray] = []
     part_weights: list[float] = []
     names: list[str] = []
-
-    neural_train, neural_stop = tr_mask, va_mask
-    if use_convex:
-        train_dates = pd.DatetimeIndex(td.loc[tr_mask].unique()).sort_values()
-        neural_stop = tr_mask
-        if len(train_dates) > 1:
-            stop_start = train_dates[max(1, int(0.85 * len(train_dates)))]
-            neural_train = tr_mask & (td < stop_start).to_numpy()
-            neural_stop = tr_mask & (td >= stop_start).to_numpy()
 
     if wg > 0.0:
         gru_va_list: list[np.ndarray] = []

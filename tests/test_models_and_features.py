@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 
+from volve import models
 from volve.config import ModelConfig
 from volve.features import (
     HorizonDataset,
@@ -170,6 +173,45 @@ def test_convex_blend_prior_shrinkage_and_finite_rows():
     np.testing.assert_array_equal(singleton["weights"], [1.0])
 
 
+@pytest.mark.parametrize(
+    ("iterate", "expected"),
+    [
+        ([2.0, -0.1], [1.0, 0.0]),
+        ([0.0, 1.0], [0.5, 0.5]),
+        ([0.5, 0.5], [0.5, 0.5]),
+        ([np.inf, 0.0], [0.5, 0.5]),
+        ([-0.1, -0.1], [0.5, 0.5]),
+    ],
+)
+def test_convex_blend_uses_improving_slsqp_iterate_even_on_non_success(monkeypatch, iterate, expected):
+    def stopped_optimizer(*args, **kwargs):
+        assert kwargs["method"] == "SLSQP"
+        return SimpleNamespace(success=False, x=np.asarray(iterate))
+
+    monkeypatch.setattr(models, "minimize", stopped_optimizer)
+    y = np.full(40, 100.0)
+    fit = fit_convex_blend_weights([y, y * 2.0], y, ["a"] * len(y))
+    np.testing.assert_array_equal(fit["weights"], expected)
+
+
+def test_convex_blend_single_candidate_drops_late_and_invalid_dates_in_non_strict_mode():
+    actual = np.array([100.0, 80.0, 1.0, 1.0])
+    pred = np.array([110.0, 100.0, 1e6, 1e6])
+    fit = fit_convex_blend_weights(
+        [pred],
+        actual,
+        ["a"] * 4,
+        oof_dates=["2015-05-30", "2015-05-31", "2015-06-01", None],
+        cutoff_date="2015-06-01",
+        strict=False,
+    )
+    expected = fit_convex_blend_weights([pred[:2]], actual[:2], ["a"] * 2)
+    np.testing.assert_array_equal(fit["weights"], [1.0])
+    assert fit["n_eff"] == 2
+    assert fit["objective"] == pytest.approx(expected["objective"])
+    assert fit["objective"] > 0.0
+
+
 def test_stack_point_candidates_keep_asymmetric_quantile_spreads():
     oil = [np.array([[140.0, 80.0, 100.0]]), np.array([[95.0, 105.0, 115.0]]), np.array([200.0])]
     wc = [np.array([[0.2, 0.4, 0.5]]), np.array([[0.3, 0.4, 0.5]]), np.array([0.95])]
@@ -182,6 +224,14 @@ def test_stack_point_candidates_keep_asymmetric_quantile_spreads():
     np.testing.assert_allclose(only_point[0, 1], [0.8, 0.95, 1.0])
     fallback = stack_quantile_predictions(oil[2:], wc[2:], [1], [1])
     np.testing.assert_allclose(fallback, [[[180.0, 200.0, 220.0], [0.9, 0.95, 1.0]]])
+    named_point = stack_quantile_predictions(
+        [np.array([[200.0, 300.0, 100.0]])],
+        [np.array([[0.95, 0.99, 0.6]])],
+        [1],
+        [1],
+        candidate_names=["Rolling-DCA"],
+    )
+    np.testing.assert_allclose(named_point, fallback)
     assert (np.diff(stacked, axis=-1) >= 0.0).all()
 
 

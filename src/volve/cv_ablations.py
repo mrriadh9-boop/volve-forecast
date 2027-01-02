@@ -59,6 +59,8 @@ from volve.physics import (
 from volve.plotting import plot_crmp_connectivity
 from volve.uptime import build_calendar_uptime_dataset, run_uptime_pre_cutoff_cv
 
+_BLEND_CANDIDATES = ("Q-GRU", "Q-TCN", "Q-HistGBR", "Last-Median", "Rolling-DCA")
+
 
 def _run_convex_blend_cv(
     prod_pre: pd.DataFrame,
@@ -68,7 +70,7 @@ def _run_convex_blend_cv(
     cutoff_date: str,
 ) -> tuple[list[pd.DataFrame], dict[str, Any]]:
     """Score each stack on the next OOF fold, then refit on all pre-cutoff OOF rows."""
-    names = ("Q-GRU", "Q-TCN", "Q-HistGBR", "Last-Median", "Rolling-DCA")
+    names = _BLEND_CANDIDATES
     oil_cols = ["oil_P90_low", "oil_P50_mid", "oil_P10_high"]
     wc_cols = ["wc_P90_low", "wc_P50_mid", "wc_P10_high"]
     cutoff = pd.Timestamp(cutoff_date)
@@ -79,7 +81,7 @@ def _run_convex_blend_cv(
     def fit_weights(before: str) -> tuple[np.ndarray, np.ndarray]:
         # Filter at the fold boundary even when custom validation windows overlap.
         meta = pd.concat([f for f, _, _ in history], ignore_index=True)
-        keep = (meta["target_date"] < pd.Timestamp(before)).to_numpy()
+        keep = (pd.to_datetime(meta["target_date"]) < pd.Timestamp(before)).to_numpy()
         oil = [np.concatenate(parts)[keep] for parts in zip(*(o for _, o, _ in history), strict=True)]
         wc = [np.concatenate(parts)[keep] for parts in zip(*(w for _, _, w in history), strict=True)]
         args = {
@@ -320,12 +322,23 @@ def run_pre_cutoff_cv(
         else:
             best_fixed_label = min(candidates, key=exp3_scores.__getitem__)
             wg, wt, wb = candidates[best_fixed_label][0]
+        blend_export = convex_export
     else:
         wg, wt, wb = candidates[best_model_label][0]
+        active_pairs = [
+            (name, weight) for name, weight in zip(_BLEND_CANDIDATES[:3], (wg, wt, wb), strict=True) if weight > 0.0
+        ]
+        blend_export = {
+            "blend_candidates": [name for name, _ in active_pairs],
+            "blend_oil_weights": [weight for _, weight in active_pairs],
+            "blend_wc_weights": [weight for _, weight in active_pairs],
+        }
     best_oof_folds = exp3_dfs[best_model_label]
     print(f"  -> Selected model/blend: {best_model_label} (w_gru={wg}, w_tcn={wt}, w_gbr={wb})")
 
-    if wg == 1.0:
+    if use_convex:
+        model_family = "blend_all"
+    elif wg == 1.0:
         model_family = "gru"
     elif wb == 1.0:
         model_family = "gbr"
@@ -475,7 +488,7 @@ def run_pre_cutoff_cv(
         "blend_tcn_weight": float(wt),
         "blend_gbr_weight": float(wb),
         "stacking_mode": "cv_convex" if use_convex else "fixed",
-        **convex_export,
+        **blend_export,
         "aci_gamma": float(best_gamma),
         "min_hist": int(best_min_h),
         "max_hist": int(best_max_h),
