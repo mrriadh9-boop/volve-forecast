@@ -828,8 +828,36 @@ def test_load_field_csv_rejects_inf_water_cut(tmp_path: Path, bad_wc: float) -> 
         load_field_csv(p)
 
 
+def test_roleless_unified_csv_pure_injector_leading_shutins(tmp_path: Path) -> None:
+    """Pure injector with leading zero-rate shut-in rows must stay in inj_panel_df, never prod_df."""
+    dates = pd.date_range("2022-01-01", periods=80, freq="D")
+    p1 = pd.DataFrame(
+        {"date": dates.strftime("%Y-%m-%d"), "well": "P1", "oil_rate": 250.0, "water_rate": 60.0, "water_inj_rate": 0.0}
+    )
+    i1 = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "well": "I1",
+            "oil_rate": 0.0,
+            "water_rate": 0.0,
+            "water_inj_rate": [0.0] * 5 + [500.0] * 75,
+        }
+    )
+    p = tmp_path / "leading_shutin_inj.csv"
+    pd.concat([p1, i1], ignore_index=True).to_csv(p, index=False)
+
+    for cutoff in (None, "2022-03-01"):
+        ds = load_field_csv(p, cutoff_date=cutoff)
+        assert ds.producers == ("P1",)
+        assert ds.injectors == ("I1",)
+        assert "I1" not in set(ds.prod_df["NPD_WELL_BORE_NAME"])
+        i1_rows = ds.inj_panel_df.loc[ds.inj_panel_df["well"] == "I1", "winj_rate_sm3d"]
+        assert len(i1_rows) == 80
+        assert int((i1_rows == 0.0).sum()) == 5
+
+
 def test_roleless_unified_csv_no_cutoff_future_perturbation_invariance(tmp_path: Path) -> None:
-    """Without cutoff_date, roleless partitioning must be strictly causal (no future lookahead)."""
+    """Without cutoff_date, post-active injector->producer conversion must not alter pre-cutoff rows."""
     dates = pd.date_range("2022-01-01", periods=10, freq="D")
     cutoff_ts = pd.Timestamp("2022-01-06")
 
@@ -843,27 +871,17 @@ def test_roleless_unified_csv_no_cutoff_future_perturbation_invariance(tmp_path:
                 "water_inj_rate": 0.0,
             }
         )
-        # Pre-cutoff shut-in well that optionally starts injecting strictly post-cutoff.
-        w_conv = pd.DataFrame(
-            {
-                "date": dates.strftime("%Y-%m-%d"),
-                "well": "W-CONV",
-                "oil_rate": 0.0,
-                "water_rate": 0.0,
-                "water_inj_rate": [0.0] * 5 + ([600.0] * 5 if future_convert else [0.0] * 5),
-            }
-        )
-        # Pre-cutoff injector (with shut-in day 3) that optionally converts to producer post-cutoff.
+        # Pre-cutoff injector (with leading + mid shut-ins) that optionally converts to producer post-cutoff.
         inj_to_prod = pd.DataFrame(
             {
                 "date": dates.strftime("%Y-%m-%d"),
                 "well": "INJ-TO-PROD",
                 "oil_rate": [0.0] * 5 + ([180.0] * 5 if future_convert else [0.0] * 5),
                 "water_rate": [0.0] * 5 + ([20.0] * 5 if future_convert else [0.0] * 5),
-                "water_inj_rate": [500.0, 500.0, 0.0, 500.0, 500.0] + ([0.0] * 5 if future_convert else [500.0] * 5),
+                "water_inj_rate": [0.0, 500.0, 0.0, 500.0, 500.0] + ([0.0] * 5 if future_convert else [500.0] * 5),
             }
         )
-        return pd.concat([p1, w_conv, inj_to_prod], ignore_index=True)
+        return pd.concat([p1, inj_to_prod], ignore_index=True)
 
     df_clean = _build_df(future_convert=False)
     df_pert = _build_df(future_convert=True)
@@ -884,7 +902,7 @@ def test_roleless_unified_csv_no_cutoff_future_perturbation_invariance(tmp_path:
     pd.testing.assert_frame_equal(ds_pert.prod_df, ds_shuf.prod_df)
     pd.testing.assert_frame_equal(ds_pert.inj_panel_df, ds_shuf.inj_panel_df)
 
-    # Pre-cutoff rows must be bit-for-bit invariant to post-cutoff conversions even with cutoff_date=None.
+    # Pre-cutoff rows must be bit-for-bit invariant to post-cutoff conversion even with cutoff_date=None.
     pd.testing.assert_frame_equal(
         ds_clean.prod_df.loc[ds_clean.prod_df["DATEPRD"] < cutoff_ts].reset_index(drop=True),
         ds_pert.prod_df.loc[ds_pert.prod_df["DATEPRD"] < cutoff_ts].reset_index(drop=True),
@@ -893,15 +911,84 @@ def test_roleless_unified_csv_no_cutoff_future_perturbation_invariance(tmp_path:
         ds_clean.inj_panel_df.loc[ds_clean.inj_panel_df["date"] < cutoff_ts].reset_index(drop=True),
         ds_pert.inj_panel_df.loc[ds_pert.inj_panel_df["date"] < cutoff_ts].reset_index(drop=True),
     )
-    # Day-3 shut-in of INJ-TO-PROD stays injector pre-cutoff; W-CONV pre-cutoff rows do not leak to inj_panel_df.
+    # Leading and mid shut-ins of INJ-TO-PROD stay injector pre-cutoff; post-cutoff oil goes to prod_df.
     itp_pre = ds_pert.inj_panel_df[
         (ds_pert.inj_panel_df["well"] == "INJ-TO-PROD") & (ds_pert.inj_panel_df["date"] < cutoff_ts)
     ]
     assert len(itp_pre) == 5
-    w_conv_pre = ds_pert.inj_panel_df[
-        (ds_pert.inj_panel_df["well"] == "W-CONV") & (ds_pert.inj_panel_df["date"] < cutoff_ts)
+    itp_prod_post = ds_pert.prod_df[
+        (ds_pert.prod_df["NPD_WELL_BORE_NAME"] == "INJ-TO-PROD") & (ds_pert.prod_df["DATEPRD"] >= cutoff_ts)
     ]
-    assert w_conv_pre.empty
+    assert len(itp_prod_post) == 5
+
+
+def test_multiday_gru_end_to_end_future_conversion_invariance(tmp_path: Path) -> None:
+    """Post-cutoff injector->producer conversion must not alter pre-existing wells' first blind GRU forecast."""
+    prod_df, inj_df = _make_multiday_field_frames(n_steps=70, step_days=10, with_injectors=True, seed=31)
+    cutoff_date = "2021-06-01"
+    val_start = "2021-02-01"
+    cutoff_ts = pd.Timestamp(cutoff_date)
+
+    # Unified roleless CSV: pre-cutoff producers M-1, M-2 plus injector I-CONV (named lexicographically before M-1).
+    prod_uni = prod_df.copy()
+    prod_uni["water_inj_rate"] = 0.0
+    inj_base = inj_df.copy()
+    inj_base["well"] = "I-CONV"
+    inj_base["oil_rate"] = 0.0
+    inj_base["water_rate"] = 0.0
+    inj_base = inj_base[["date", "well", "oil_rate", "water_rate", "water_inj_rate"]]
+
+    df_clean = pd.concat([prod_uni, inj_base], ignore_index=True)
+
+    # Post-cutoff conversion: I-CONV stops injecting and becomes an oil producer strictly at date >= cutoff_date.
+    inj_conv = inj_base.copy()
+    post_m = pd.to_datetime(inj_conv["date"]) >= cutoff_ts
+    inj_conv.loc[post_m, "oil_rate"] = 320.0
+    inj_conv.loc[post_m, "water_rate"] = 80.0
+    inj_conv.loc[post_m, "water_inj_rate"] = 0.0
+    df_conv = pd.concat([prod_uni, inj_conv], ignore_index=True)
+
+    p_clean = tmp_path / "md_clean.csv"
+    p_conv = tmp_path / "md_conv.csv"
+    df_clean.to_csv(p_clean, index=False)
+    df_conv.to_csv(p_conv, index=False)
+
+    cfg = FieldForecastConfig(
+        val_start=val_start,
+        cutoff_date=cutoff_date,
+        horizon_days=30,
+        seq_len=10,
+        model_family="gru",
+        ensemble_seeds=(42,),
+        max_epochs=2,
+        device="cpu",
+        smoke=True,
+    )
+    ds_clean = load_field_csv(p_clean, cutoff_date=cutoff_date)
+    ds_conv = load_field_csv(p_conv, cutoff_date=cutoff_date)
+    assert "I-CONV" not in ds_clean.producers
+    assert "I-CONV" in ds_conv.producers
+
+    res_clean = run_field_forecast(ds_clean, config=cfg)
+    res_conv = run_field_forecast(ds_conv, config=cfg)
+
+    first_dt = res_clean.predictions_df["target_date"].min()
+    sub_c = res_clean.predictions_df.loc[res_clean.predictions_df["target_date"] == first_dt].sort_values("well")
+    sub_p = res_conv.predictions_df.loc[res_conv.predictions_df["target_date"] == first_dt].sort_values("well")
+    assert sub_c["well"].tolist() == sub_p["well"].tolist() == ["M-1", "M-2"]
+    for col in (
+        "oil_P90_low",
+        "oil_P50_mid",
+        "oil_P10_high",
+        "oil_P90_cal",
+        "oil_P10_cal",
+        "wc_P90_low",
+        "wc_P50_mid",
+        "wc_P10_high",
+        "wc_P90_cal",
+        "wc_P10_cal",
+    ):
+        np.testing.assert_allclose(sub_c[col].to_numpy(), sub_p[col].to_numpy(), rtol=0.0, atol=1e-10)
 
 
 def test_multiday_torch_sanitizes_non_finite_and_aborts_non_finite_val_loss(

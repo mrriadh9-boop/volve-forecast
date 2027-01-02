@@ -880,6 +880,35 @@ def test_select_calendar_mc_method_guards_nan_scores_as_inf():
     )
     assert select_calendar_mc_method(df_nan_winkler) == "moving_block_uptime"
 
+    # Mixed-pool S1 regression: unscorable NaN cov/Winkler with 1% drift must NEVER beat
+    # a valid finite candidate with 80% coverage and 3% drift.
+    df_mixed_pool = pd.DataFrame(
+        [
+            {
+                "Uptime Method": "markov_turnaround",
+                "MC Cov 80 (%)": np.nan,
+                "MC Winkler (kSm3)": np.nan,
+                "Mean P50 Drift (%)": 1.0,
+            },
+            {
+                "Uptime Method": "moving_block_uptime",
+                "MC Cov 80 (%)": 80.0,
+                "MC Winkler (kSm3)": 95.0,
+                "Mean P50 Drift (%)": 3.0,
+            },
+        ]
+    )
+    assert select_calendar_mc_method(df_mixed_pool) == "moving_block_uptime"
+
+    # Also guard single-metric NaN (NaN cov or NaN winkler) with low drift against finite candidate with >2.5% drift.
+    df_mixed_cov_nan = df_mixed_pool.copy()
+    df_mixed_cov_nan.loc[0, "MC Winkler (kSm3)"] = 40.0
+    assert select_calendar_mc_method(df_mixed_cov_nan) == "moving_block_uptime"
+
+    df_mixed_wk_nan = df_mixed_pool.copy()
+    df_mixed_wk_nan.loc[0, "MC Cov 80 (%)"] = 80.0
+    assert select_calendar_mc_method(df_mixed_wk_nan) == "moving_block_uptime"
+
     # All methods non-finite -> default_method fallback.
     df_all_nan = pd.DataFrame(
         [

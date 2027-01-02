@@ -312,7 +312,11 @@ def load_field_csv(
       - Separate ``producers_csv`` and optional ``injectors_csv`` files.
 
     Performs zero field-specific well exclusions or anomaly masking unless explicitly
-    configured via ``schema``.
+    configured via ``schema``. When partitioning a roleless unified CSV, supplying
+    ``cutoff_date`` classifies wells strictly from pre-cutoff rows (``date < cutoff_date``);
+    when ``cutoff_date`` is omitted, roleless classification uses causal cumulative history
+    with leading zero-rate rows assigned by each well's first active event so pure injectors
+    with leading shut-ins remain in ``inj_panel_df``.
     """
     cfg = schema if schema is not None else FieldSchema()
     raw_prod_in = _read_csv_checked(producers_csv, "producers")
@@ -426,6 +430,8 @@ def load_field_csv(
             pre_oil_by_well = oil_clean.loc[pre_mask].groupby(wells_all.loc[pre_mask]).max()
             well_max_wi = wells_all.map(pre_wi_by_well).fillna(0.0)
             well_max_oil = wells_all.map(pre_oil_by_well).fillna(0.0)
+            pure_inj_well = (well_max_wi > 0.0) & (well_max_oil <= 0.0)
+            inj_mask = (pure_inj_well & (oil_clean <= 0.0)) | ((wi_clean > 0.0) & (oil_clean <= 0.0))
         else:
             order_df = pd.DataFrame(
                 {
@@ -436,10 +442,17 @@ def load_field_csv(
                 },
                 index=raw_prod_in.index,
             ).sort_values(["_well", "_date"], kind="mergesort")
-            well_max_wi = order_df.groupby("_well", sort=False)["_wi"].cummax().reindex(raw_prod_in.index)
-            well_max_oil = order_df.groupby("_well", sort=False)["_oil"].cummax().reindex(raw_prod_in.index)
-        pure_inj_well = (well_max_wi > 0.0) & (well_max_oil <= 0.0)
-        inj_mask = (pure_inj_well & (oil_clean <= 0.0)) | ((wi_clean > 0.0) & (oil_clean <= 0.0))
+            cum_wi = order_df.groupby("_well", sort=False)["_wi"].cummax().reindex(raw_prod_in.index)
+            cum_oil = order_df.groupby("_well", sort=False)["_oil"].cummax().reindex(raw_prod_in.index)
+            active_rows = order_df.loc[(order_df["_wi"] > 0.0) | (order_df["_oil"] > 0.0)]
+            first_active = active_rows.groupby("_well", sort=False).first()
+            first_is_inj_map = (first_active["_wi"] > 0.0) & (first_active["_oil"] <= 0.0)
+            first_inj_wells = frozenset(first_is_inj_map.index[first_is_inj_map].tolist())
+            first_is_inj = wells_all.isin(first_inj_wells).to_numpy(dtype=bool)
+            leading_zero = ((cum_wi <= 0.0) & (cum_oil <= 0.0)).to_numpy(dtype=bool)
+            causal_inj = ((cum_wi > 0.0) & (cum_oil <= 0.0)).to_numpy(dtype=bool)
+            inj_state = pd.Series(causal_inj | (leading_zero & first_is_inj), index=raw_prod_in.index)
+            inj_mask = (inj_state & (oil_clean <= 0.0)) | ((wi_clean > 0.0) & (oil_clean <= 0.0))
         prod_mask = ~inj_mask
         if bool(inj_mask.any()):
             inj_dates = dates_all.loc[inj_mask]

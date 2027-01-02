@@ -708,20 +708,16 @@ def select_calendar_mc_method(val_df: pd.DataFrame, default_method: str = "movin
         return default_method
     scores: dict[str, tuple[int, float, float]] = {}
     for meth, g in val_df.groupby("Uptime Method"):
+        cov_err = float(np.mean(np.abs(g["MC Cov 80 (%)"].to_numpy(dtype=np.float64) - 80.0)))
+        winkler = float(np.mean(g["MC Winkler (kSm3)"].to_numpy(dtype=np.float64)))
+        if not (np.isfinite(cov_err) and np.isfinite(winkler)):
+            continue
         drift_ok = 0
         if "Mean P50 Drift (%)" in g.columns:
             mean_abs_drift = float(np.mean(np.abs(g["Mean P50 Drift (%)"].to_numpy(dtype=np.float64))))
             drift_ok = 0 if (np.isfinite(mean_abs_drift) and mean_abs_drift <= 2.5) else 1
-        cov_err = float(np.mean(np.abs(g["MC Cov 80 (%)"].to_numpy(dtype=np.float64) - 80.0)))
-        winkler = float(np.mean(g["MC Winkler (kSm3)"].to_numpy(dtype=np.float64)))
-        scores[str(meth)] = (
-            drift_ok,
-            cov_err if np.isfinite(cov_err) else float("inf"),
-            winkler if np.isfinite(winkler) else float("inf"),
-        )
-    if not scores or all(not np.isfinite(v[1]) and not np.isfinite(v[2]) for v in scores.values()):
-        return default_method
-    return min(scores, key=lambda k: scores[k])
+        scores[str(meth)] = (drift_ok, cov_err, winkler)
+    return min(scores, key=lambda k: scores[k]) if scores else default_method
 
 
 def validate_calendar_mc_calibration(
