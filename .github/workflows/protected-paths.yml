@@ -1,0 +1,36 @@
+name: Protected Paths
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: protected-paths-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  protected-paths:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'allow-protected-artifacts') }}
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check for changes to protected paths
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'allow-protected-artifacts') }}
+        run: |
+          CHANGED=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- data/raw outputs models)
+          if [ -n "$CHANGED" ]; then
+            echo "Protected paths were modified:"
+            printf '%s\n' "$CHANGED"
+            exit 1
+          fi
+
+      - name: Report label bypass
+        if: ${{ contains(github.event.pull_request.labels.*.name, 'allow-protected-artifacts') }}
+        run: echo "Protected paths guard bypassed via the allow-protected-artifacts label."
