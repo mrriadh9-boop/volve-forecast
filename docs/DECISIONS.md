@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Results](RESULTS.md) · [Custom Field](CUSTOM_FIELD.md) · [Architecture](ARCHITECTURE.md)
 
-A candid log of what was chosen, what was rejected, and what the evidence does and does not support. Numbers come from the saved CSVs summarized in [RESULTS.md](RESULTS.md).
+Choices, rejected alternatives, and evidence from the saved CSVs summarized in [RESULTS.md](RESULTS.md).
 
 ## Decision Summary
 

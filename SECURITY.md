@@ -17,7 +17,7 @@ Please report potential vulnerabilities privately using GitHub Security Advisori
 
 - [https://github.com/mrriadh9-boop/volve-forecast/security/advisories/new](https://github.com/mrriadh9-boop/volve-forecast/security/advisories/new)
 
-When submitting a report, please include:
+Include in your report:
 
 - A clear description of the vulnerability and potential impact
 - Steps to reproduce (or a minimal proof of concept)
