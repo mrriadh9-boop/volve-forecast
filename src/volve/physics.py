@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import warnings
 from dataclasses import dataclass, field
@@ -13,6 +12,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares, minimize
 from scipy.signal import lfilter
+
+from volve.io_utils import atomic_save_joblib
 
 
 def injector_short_tag(well: str) -> str:
@@ -606,11 +607,7 @@ class CRMPModel:
         return pd.DataFrame(rows)
 
     def save(self, path: Path | str) -> None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-        joblib.dump(self, tmp)
-        os.replace(tmp, p)
+        atomic_save_joblib(self, path)
 
     @staticmethod
     def load(path: Path | str) -> CRMPModel:
@@ -813,11 +810,7 @@ class KovalFractionalFlowModel:
         return pd.DataFrame(rows)
 
     def save(self, path: Path | str) -> None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-        joblib.dump(self, tmp)
-        os.replace(tmp, p)
+        atomic_save_joblib(self, path)
 
     @staticmethod
     def load(path: Path | str) -> KovalFractionalFlowModel:

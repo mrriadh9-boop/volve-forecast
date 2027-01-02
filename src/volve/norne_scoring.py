@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from volve.eclipse_parser import _coerce_date
-from volve.io_utils import atomic_write_csv, atomic_write_text
+from volve.io_utils import atomic_savefig, atomic_write_csv, atomic_write_text
 from volve.opm_io import _get_well_series, _normalize_summary_index
 
 # ---------------------------------------------------------------------------
@@ -887,7 +887,7 @@ def recompute_norne_opm_outputs(
     ax.grid(axis="y", alpha=0.3)
 
     plt.tight_layout()
-    fig.savefig(dst / "opm_diagnostics.png", dpi=150)
+    atomic_savefig(fig, dst / "opm_diagnostics.png", dpi=150)
     plt.close(fig)
 
     pw_c1_m = per_well_df[
