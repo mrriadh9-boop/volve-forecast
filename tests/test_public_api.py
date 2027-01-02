@@ -86,6 +86,8 @@ def test_curated_public_api_all_symbols_importable() -> None:
         "FieldForecastResult",
         "load_field_csv",
         "run_field_forecast",
+        "fit_convex_blend_weights",
+        "stack_quantile_predictions",
         "OptimizationConfig",
         "SurrogateMember",
         "OptimizationResult",
@@ -101,6 +103,15 @@ def test_curated_public_api_all_symbols_importable() -> None:
     for name in volve.__all__:
         assert hasattr(volve, name), f"Missing public symbol in volve: {name}"
         assert getattr(volve, name) is not None
+
+
+def test_adapter_stacking_config_modes() -> None:
+    assert volve.FieldForecastConfig().stacking_mode == "cv_convex"
+    cfg = volve.FieldForecastConfig(model_family="tcn", stacking_mode="fixed")
+    assert cfg.model_family == "tcn"
+    assert cfg.stacking_mode == "fixed"
+    with pytest.raises(ValueError, match="stacking_mode"):
+        volve.FieldForecastConfig(stacking_mode="other")
 
 
 def test_import_volve_has_zero_optional_dependencies_loaded() -> None:

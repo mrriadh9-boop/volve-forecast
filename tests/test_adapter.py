@@ -292,6 +292,17 @@ def test_run_field_forecast_invalid_cutoff_order(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _assert_convex_metadata(metadata: dict) -> None:
+    assert metadata["stacking_mode"] == "cv_convex"
+    assert set(metadata["blend_candidates"]) == {"Q-HistGBR", "Q-GRU", "Q-TCN", "Last-Median", "Rolling-DCA"}
+    for key in ("blend_oil_weights", "blend_wc_weights"):
+        weights = np.asarray(metadata[key])
+        assert weights.shape == (5,)
+        assert np.isfinite(weights).all()
+        assert (weights >= 0.0).all()
+        assert weights.sum() == pytest.approx(1.0)
+
+
 def test_daily_field_with_injectors_and_sensors_smoke(tmp_path: Path) -> None:
     prod_df, inj_df = _make_daily_field_frames(n_days=300, with_injectors=True, with_sensors=True, seed=7)
     p_csv, i_csv = tmp_path / "prod.csv", tmp_path / "inj.csv"
@@ -341,6 +352,8 @@ def test_daily_field_with_injectors_and_sensors_smoke(tmp_path: Path) -> None:
         assert (out_dir / fname).exists(), f"Missing artifact: {fname}"
     meta = json.loads((out_dir / "run_metadata.json").read_text(encoding="utf-8"))
     assert meta["feature_set"] == "v3_crm_physics"
+    _assert_convex_metadata(meta)
+    assert meta == res.metadata
 
 
 def test_daily_field_sensorless_no_injectors_zero_warnings(tmp_path: Path) -> None:
@@ -363,6 +376,7 @@ def test_daily_field_sensorless_no_injectors_zero_warnings(tmp_path: Path) -> No
             seq_len=15,
             min_well_samples=20,
             model_family="blend_all",
+            stacking_mode="fixed",
             device="cpu",
             smoke=True,
         ),
@@ -372,6 +386,9 @@ def test_daily_field_sensorless_no_injectors_zero_warnings(tmp_path: Path) -> No
     assert not res.portfolio_mc_df.empty
     assert res.crmp_params_df.empty
     assert res.koval_params_df.empty
+    assert res.metadata["stacking_mode"] == "fixed"
+    assert res.metadata["blend_candidates"] == ["Q-GRU", "Q-TCN", "Q-HistGBR"]
+    assert res.metadata["blend_oil_weights"] == res.metadata["blend_wc_weights"] == [0.5, 0.25, 0.25]
     _assert_non_crossing(res.predictions_df)
 
 
@@ -402,6 +419,7 @@ def test_multiday_10d_cadence_smoke(tmp_path: Path) -> None:
     assert not res.predictions_df.empty
     assert not res.portfolio_mc_df.empty
     _assert_non_crossing(res.predictions_df)
+    _assert_convex_metadata(res.metadata)
     assert (tmp_path / "out_multiday" / "portfolio_mc.csv").exists()
     assert (tmp_path / "out_multiday" / "run_metadata.json").exists()
 
@@ -420,11 +438,11 @@ def test_daily_future_perturbation_invariance(tmp_path: Path) -> None:
     prod_df.to_csv(p_clean, index=False)
     inj_df.to_csv(i_clean, index=False)
 
-    # Perturb strictly post-cutoff oil, water, and water_inj by 10x.
+    # Perturb oil, water, and water injection from the cutoff onward, including a change in WC.
     prod_pert = prod_df.copy()
     m_p = pd.to_datetime(prod_pert["date"]) >= pd.Timestamp(cutoff_date)
     prod_pert.loc[m_p, "oil_rate"] = prod_pert.loc[m_p, "oil_rate"] * 10.0
-    prod_pert.loc[m_p, "water_rate"] = prod_pert.loc[m_p, "water_rate"] * 10.0
+    prod_pert.loc[m_p, "water_rate"] = prod_pert.loc[m_p, "water_rate"] * 3.0
     inj_pert = inj_df.copy()
     m_i = pd.to_datetime(inj_pert["date"]) >= pd.Timestamp(cutoff_date)
     inj_pert.loc[m_i, "water_inj_rate"] = inj_pert.loc[m_i, "water_inj_rate"] * 10.0
@@ -447,6 +465,8 @@ def test_daily_future_perturbation_invariance(tmp_path: Path) -> None:
     )
     res_clean = run_field_forecast(load_field_csv(p_clean, injectors_csv=i_clean), config=cfg)
     res_pert = run_field_forecast(load_field_csv(p_pert, injectors_csv=i_pert), config=cfg)
+    for key in ("blend_oil_weights", "blend_wc_weights"):
+        np.testing.assert_array_equal(res_clean.metadata[key], res_pert.metadata[key])
 
     # Pre-cutoff CRMP and Koval parameters must be identical within 1e-10.
     pd.testing.assert_frame_equal(res_clean.crmp_params_df, res_pert.crmp_params_df, rtol=1e-10, atol=1e-10)
@@ -485,7 +505,7 @@ def test_multiday_future_perturbation_invariance(tmp_path: Path) -> None:
     prod_pert = prod_df.copy()
     m_p = pd.to_datetime(prod_pert["date"]) >= pd.Timestamp(cutoff_date)
     prod_pert.loc[m_p, "oil_rate"] = prod_pert.loc[m_p, "oil_rate"] * 10.0
-    prod_pert.loc[m_p, "water_rate"] = prod_pert.loc[m_p, "water_rate"] * 10.0
+    prod_pert.loc[m_p, "water_rate"] = prod_pert.loc[m_p, "water_rate"] * 3.0
     inj_pert = inj_df.copy()
     m_i = pd.to_datetime(inj_pert["date"]) >= pd.Timestamp(cutoff_date)
     inj_pert.loc[m_i, "water_inj_rate"] = inj_pert.loc[m_i, "water_inj_rate"] * 10.0
@@ -507,6 +527,8 @@ def test_multiday_future_perturbation_invariance(tmp_path: Path) -> None:
     )
     res_clean = run_field_forecast(load_field_csv(p_clean, injectors_csv=i_clean), config=cfg)
     res_pert = run_field_forecast(load_field_csv(p_pert, injectors_csv=i_pert), config=cfg)
+    for key in ("blend_oil_weights", "blend_wc_weights"):
+        np.testing.assert_array_equal(res_clean.metadata[key], res_pert.metadata[key])
 
     first_dt = res_clean.predictions_df["target_date"].min()
     sub_c = res_clean.predictions_df.loc[res_clean.predictions_df["target_date"] == first_dt].sort_values("well")

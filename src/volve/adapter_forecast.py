@@ -48,11 +48,14 @@ from volve.models import (
     PooledQuantileHistGBR,
     QuantileMultiWellGRU,
     QuantileMultiWellTCN,
+    RollingCausalDCABaseline,
     SingleTargetQuantileGRU,
     SingleTargetQuantileTCN,
     blend_quantile_predictions,
+    fit_convex_blend_weights,
     pinball_loss,
     predict_torch_model,
+    stack_quantile_predictions,
     train_torch_model,
 )
 from volve.physics import CRMPModel, KovalFractionalFlowModel
@@ -97,12 +100,15 @@ class FieldForecastConfig:
     mc_seed: int = 42
     device: str = "auto"
     smoke: bool = False
+    stacking_mode: str = "cv_convex"  # "cv_convex" | "fixed"
 
     def __post_init__(self) -> None:
         if self.model_family not in {"blend_all", "gbr", "gru", "tcn"}:
             raise ValueError(
                 f"Unsupported model_family={self.model_family!r}. Expected one of ('blend_all', 'gbr', 'gru', 'tcn')."
             )
+        if self.stacking_mode not in {"cv_convex", "fixed"}:
+            raise ValueError(f"Unsupported stacking_mode={self.stacking_mode!r}. Expected 'cv_convex' or 'fixed'.")
         if self.horizon_days < 1:
             raise ValueError(f"horizon_days must be >= 1, got {self.horizon_days!r}.")
         if self.seq_len < 1:
@@ -227,6 +233,37 @@ def _family_weights(model_family: str) -> tuple[float, float, float]:
     raise ValueError(f"Unsupported model_family={model_family!r}.")
 
 
+def _fit_field_stacking(
+    validation: pd.DataFrame,
+    oil_predictions: list[np.ndarray],
+    wc_predictions: list[np.ndarray],
+    names: list[str],
+    step_days: float,
+    cutoff_date: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    fit_args = {
+        "wells": validation["well"],
+        "oof_dates": validation["target_date"],
+        "cutoff_date": cutoff_date,
+        "candidate_names": names,
+        "step_days": step_days,
+    }
+    oil_fit = fit_convex_blend_weights(oil_predictions, validation["oil_actual"], target="oil", **fit_args)
+    wc_fit = fit_convex_blend_weights(wc_predictions, validation["wc_actual"], target="wc", **fit_args)
+    return oil_fit["weights"], wc_fit["weights"]
+
+
+def _blend_metadata(
+    use_convex: bool, names: list[str], oil_weights: Sequence[float], wc_weights: Sequence[float]
+) -> dict[str, Any]:
+    return {
+        "stacking_mode": "cv_convex" if use_convex else "fixed",
+        "blend_candidates": names,
+        "blend_oil_weights": [float(w) for w in oil_weights],
+        "blend_wc_weights": [float(w) for w in wc_weights],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Daily Cadence Forecaster
 # ---------------------------------------------------------------------------
@@ -241,6 +278,7 @@ def _run_daily_forecast(
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, str, dict[str, Any]]:
     cutoff_ts = pd.Timestamp(cutoff_date)
     val_start_ts = pd.Timestamp(val_start)
+    use_convex = cfg.model_family == "blend_all" and cfg.stacking_mode == "cv_convex"
 
     # Auto-select feature set using strictly pre-cutoff injection availability.
     inj_cols = [c for c in dataset.inj_df.columns if str(c).startswith("wi::")]
@@ -262,8 +300,11 @@ def _run_daily_forecast(
 
     if has_pre_inj:
         feature_set = "v3_crm_physics"
-        crmp_model = CRMPModel().fit(dataset.prod_df, dataset.inj_df, fit_cutoff=cutoff_ts)
-        koval_model = KovalFractionalFlowModel().fit(dataset.prod_df, crmp_model, dataset.inj_df, fit_cutoff=cutoff_ts)
+        physics_cutoff = val_start if use_convex else cutoff_date
+        crmp_model = CRMPModel().fit(dataset.prod_df, dataset.inj_df, fit_cutoff=physics_cutoff)
+        koval_model = KovalFractionalFlowModel().fit(
+            dataset.prod_df, crmp_model, dataset.inj_df, fit_cutoff=physics_cutoff
+        )
         crmp_params_df = crmp_model.to_parameters_df()
         koval_params_df = koval_model.to_parameters_df()
     elif has_pre_surface_sensors:
@@ -284,7 +325,7 @@ def _run_daily_forecast(
         inj_df=dataset.inj_df if has_pre_inj else None,
         crmp_model=crmp_model,
         koval_model=koval_model,
-        physics_fit_cutoff=cutoff_date if has_pre_inj else None,
+        physics_fit_cutoff=physics_cutoff if has_pre_inj else None,
         require_surface_sensors=has_pre_surface_sensors,
     )
 
@@ -292,6 +333,16 @@ def _run_daily_forecast(
     tr_mask = (td < val_start_ts).to_numpy()
     va_mask = ((td >= val_start_ts) & (td < cutoff_ts)).to_numpy()
     te_mask = (td >= cutoff_ts).to_numpy()
+    if use_convex:
+        # Match the dataset minimum using only pre-cutoff production and forecast rows.
+        active_counts = prod_pre.loc[prod_pre["BORE_OIL_VOL"] > 0, "NPD_WELL_BORE_NAME"].value_counts()
+        sample_counts = ds.meta.loc[tr_mask | va_mask, "well"].value_counts()
+        eligible_wells = active_counts[active_counts >= cfg.min_well_samples].index.intersection(
+            sample_counts[sample_counts >= cfg.min_well_samples].index
+        )
+        eligible = ds.meta["well"].isin(eligible_wells).to_numpy()
+        tr_mask = tr_mask & eligible
+        va_mask = va_mask & eligible
     tr_gbr_mask = tr_mask | va_mask
 
     if not tr_mask.any() or not va_mask.any() or not te_mask.any():
@@ -316,8 +367,19 @@ def _run_daily_forecast(
     max_epochs = min(cfg.max_epochs, 3) if cfg.smoke else int(cfg.max_epochs)
     mc_n_sims = min(cfg.mc_n_sims, 100) if cfg.smoke else int(cfg.mc_n_sims)
     n_tr = int(tr_mask.sum())
-    batch_size = min(128, max(2, n_tr))
-    if batch_size > 2 and (n_tr % batch_size == 1):
+
+    neural_train, neural_stop = tr_mask, va_mask
+    if use_convex:
+        train_dates = pd.DatetimeIndex(td.loc[tr_mask].unique()).sort_values()
+        neural_stop = tr_mask
+        if len(train_dates) > 1:
+            stop_start = train_dates[max(1, int(0.85 * len(train_dates)))]
+            neural_train = tr_mask & (td < stop_start).to_numpy()
+            neural_stop = tr_mask & (td >= stop_start).to_numpy()
+
+    n_neural_train = int(neural_train.sum())
+    batch_size = min(128, max(2, n_neural_train))
+    if batch_size > 2 and (n_neural_train % batch_size == 1):
         batch_size -= 1
 
     model_cfg = ModelConfig(
@@ -332,6 +394,7 @@ def _run_daily_forecast(
     va_parts: list[np.ndarray] = []
     te_parts: list[np.ndarray] = []
     part_weights: list[float] = []
+    names: list[str] = []
 
     if wg > 0.0:
         gru_va_list: list[np.ndarray] = []
@@ -349,13 +412,13 @@ def _run_daily_forecast(
             )
             m_gru, _ = train_torch_model(
                 m_gru,
-                X_seq[tr_mask],
-                static_all[tr_mask],
-                Y_all[tr_mask],
-                w_all[tr_mask],
-                X_seq[va_mask],
-                static_all[va_mask],
-                Y_all[va_mask],
+                X_seq[neural_train],
+                static_all[neural_train],
+                Y_all[neural_train],
+                w_all[neural_train],
+                X_seq[neural_stop],
+                static_all[neural_stop],
+                Y_all[neural_stop],
                 model_cfg,
                 device=device,
                 is_quantile=True,
@@ -368,6 +431,7 @@ def _run_daily_forecast(
         va_parts.append(np.sort(np.mean(gru_va_list, axis=0), axis=-1))
         te_parts.append(np.sort(np.mean(gru_te_list, axis=0), axis=-1))
         part_weights.append(wg)
+        names.append("Q-GRU")
 
     if wt > 0.0:
         tcn_va_list: list[np.ndarray] = []
@@ -385,13 +449,13 @@ def _run_daily_forecast(
             )
             m_tcn, _ = train_torch_model(
                 m_tcn,
-                X_seq[tr_mask],
-                static_all[tr_mask],
-                Y_all[tr_mask],
-                w_all[tr_mask],
-                X_seq[va_mask],
-                static_all[va_mask],
-                Y_all[va_mask],
+                X_seq[neural_train],
+                static_all[neural_train],
+                Y_all[neural_train],
+                w_all[neural_train],
+                X_seq[neural_stop],
+                static_all[neural_stop],
+                Y_all[neural_stop],
                 model_cfg,
                 device=device,
                 is_quantile=True,
@@ -404,6 +468,7 @@ def _run_daily_forecast(
         va_parts.append(np.sort(np.mean(tcn_va_list, axis=0), axis=-1))
         te_parts.append(np.sort(np.mean(tcn_te_list, axis=0), axis=-1))
         part_weights.append(wt)
+        names.append("Q-TCN")
 
     if wb > 0.0:
         gbr_max_iter = 40 if cfg.smoke else 200
@@ -426,17 +491,45 @@ def _run_daily_forecast(
         gbr_prod.fit(ds.X_tab.loc[tr_gbr_mask], Y_all[tr_gbr_mask], sample_weight=w_all[tr_gbr_mask])
         te_parts.append(gbr_prod.predict(ds.X_tab.loc[te_mask]))
         part_weights.append(wb)
+        names.append("Q-HistGBR")
 
-    va_raw = blend_quantile_predictions(va_parts, part_weights) if len(va_parts) > 1 else va_parts[0]
-    te_raw = blend_quantile_predictions(te_parts, part_weights) if len(te_parts) > 1 else te_parts[0]
+    def prediction_frames(mask: np.ndarray, parts: list[np.ndarray]) -> list[pd.DataFrame]:
+        meta = ds.meta.loc[mask].reset_index(drop=True)
+        reg = regimes.loc[mask].reset_index(drop=True)
+        if not use_convex:
+            parts = [blend_quantile_predictions(parts, part_weights)] if len(parts) > 1 else parts
+        return [_preds_to_df(meta, reg, part, target_mode="median_log") for part in parts]
 
-    meta_va = ds.meta.loc[va_mask].reset_index(drop=True)
-    reg_va = regimes.loc[va_mask].reset_index(drop=True)
-    val_oof_df = _enforce_calibrated_non_crossing(_preds_to_df(meta_va, reg_va, va_raw, target_mode="median_log"))
+    va_frames = prediction_frames(va_mask, va_parts)
+    te_frames = prediction_frames(te_mask, te_parts)
+    val_oof_df, pred_te_df = va_frames[0], te_frames[0]
+    oil_weights = wc_weights = part_weights
+    if use_convex:
+        # The rolling fit selects history through each row's forecast origin.
+        dca = RollingCausalDCABaseline(mode="exponential").fit(dataset.prod_df)
+        names.extend(("Last-Median", "Rolling-DCA"))
+        oil_cols = ["oil_P90_low", "oil_P50_mid", "oil_P10_high"]
+        wc_cols = ["wc_P90_low", "wc_P50_mid", "wc_P10_high"]
 
-    meta_te = ds.meta.loc[te_mask].reset_index(drop=True)
-    reg_te = regimes.loc[te_mask].reset_index(drop=True)
-    pred_te_df = _enforce_calibrated_non_crossing(_preds_to_df(meta_te, reg_te, te_raw, target_mode="median_log"))
+        def physical_candidates(
+            frames: list[pd.DataFrame], mask: np.ndarray
+        ) -> tuple[list[np.ndarray], list[np.ndarray]]:
+            meta = ds.meta.loc[mask]
+            oil = [f[oil_cols].to_numpy() for f in frames]
+            wc = [f[wc_cols].to_numpy() for f in frames]
+            oil.extend((meta["anchor_oil"].to_numpy(), dca.predict(meta)))
+            wc_anchor = meta["anchor_wc"].to_numpy()
+            wc.extend((wc_anchor, wc_anchor))
+            return oil, wc
+
+        va_oil, va_wc = physical_candidates(va_frames, va_mask)
+        oil_weights, wc_weights = _fit_field_stacking(val_oof_df, va_oil, va_wc, names, dataset.step_days, cutoff_date)
+        te_oil, te_wc = physical_candidates(te_frames, te_mask)
+        for frame, oil, wc in ((val_oof_df, va_oil, va_wc), (pred_te_df, te_oil, te_wc)):
+            stacked = stack_quantile_predictions(oil, wc, oil_weights, wc_weights, candidate_names=names)
+            frame[oil_cols], frame[wc_cols] = stacked[:, 0], stacked[:, 1]
+    val_oof_df = _enforce_calibrated_non_crossing(val_oof_df)
+    pred_te_df = _enforce_calibrated_non_crossing(pred_te_df)
 
     cal_df = apply_causal_cqr_aci(
         pred_te_df,
@@ -463,6 +556,7 @@ def _run_daily_forecast(
         "n_test": int(te_mask.sum()),
         "eff_horizon_days": int(cfg.horizon_days),
         "has_pre_cutoff_injection": bool(has_pre_inj),
+        **_blend_metadata(use_convex, names, oil_weights, wc_weights),
     }
     return (
         cal_df,
@@ -997,6 +1091,16 @@ def _multiday_portfolio_mc_df(
     return pd.DataFrame(rows)
 
 
+def _multiday_rolling_dca(dataset: FieldDataset) -> RollingCausalDCABaseline:
+    """Build a per-well rolling Arps baseline on observed multi-day oil rates."""
+    history = dataset.obs_panel_df[["well", "date", "oil_rate_sm3d"]].rename(
+        columns={"well": "NPD_WELL_BORE_NAME", "date": "DATEPRD", "oil_rate_sm3d": "oil_24h"}
+    )
+    # Use approximately a year of active observations, with enough steps to estimate a trend.
+    window_steps = max(6, round(365.0 / dataset.step_days))
+    return RollingCausalDCABaseline(window_active_days=window_steps, min_fit_days=6, mode="exponential").fit(history)
+
+
 def _run_multiday_forecast(
     dataset: FieldDataset,
     cfg: FieldForecastConfig,
@@ -1006,6 +1110,7 @@ def _run_multiday_forecast(
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, str, dict[str, Any]]:
     cutoff_ts = pd.Timestamp(cutoff_date)
     val_start_ts = pd.Timestamp(val_start)
+    use_convex = cfg.model_family == "blend_all" and cfg.stacking_mode == "cv_convex"
 
     obs_dates = _as_dt64_ns(dataset.obs_panel_df["date"])
     pre_obs_df = dataset.obs_panel_df.loc[obs_dates < cutoff_ts]
@@ -1072,6 +1177,7 @@ def _run_multiday_forecast(
     te_o_parts: list[np.ndarray] = []
     te_w_parts: list[np.ndarray] = []
     part_weights: list[float] = []
+    names: list[str] = []
 
     if wb > 0.0:
         gbr_max_iter = 40 if cfg.smoke else 100
@@ -1129,6 +1235,7 @@ def _run_multiday_forecast(
         te_o_parts.append(to)
         te_w_parts.append(tw)
         part_weights.append(wb)
+        names.append("Q-HistGBR")
 
     if wg > 0.0 or wt > 0.0:
         x_seq_tr, x_stat_tr = _build_multiday_sequences(
@@ -1160,7 +1267,10 @@ def _run_multiday_forecast(
         dates_tr = tr_df["target_date"].to_numpy()
         n_w_oh = len(pre_wells)
 
-        for fam_w, model_cls in ((wg, SingleTargetQuantileGRU), (wt, SingleTargetQuantileTCN)):
+        for fam_w, model_cls, name in (
+            (wg, SingleTargetQuantileGRU, "Q-GRU"),
+            (wt, SingleTargetQuantileTCN, "Q-TCN"),
+        ):
             if fam_w <= 0.0:
                 continue
             vo_list, vw_list, to_list, tw_list = [], [], [], []
@@ -1202,13 +1312,30 @@ def _run_multiday_forecast(
             te_o_parts.append(np.mean(to_list, axis=0))
             te_w_parts.append(np.mean(tw_list, axis=0))
             part_weights.append(fam_w)
+            names.append(name)
 
-    w_norm = np.asarray(part_weights, dtype=np.float64)
-    w_norm = w_norm / np.sum(w_norm)
-    va_oil_q = np.sort(sum(wi * a for wi, a in zip(w_norm, va_o_parts, strict=True)), axis=-1)
-    va_wc_q = np.sort(sum(wi * a for wi, a in zip(w_norm, va_w_parts, strict=True)), axis=-1)
-    te_oil_q = np.sort(sum(wi * a for wi, a in zip(w_norm, te_o_parts, strict=True)), axis=-1)
-    te_wc_q = np.sort(sum(wi * a for wi, a in zip(w_norm, te_w_parts, strict=True)), axis=-1)
+    if use_convex:
+        names.extend(("Last-Median", "Rolling-DCA"))
+        dca = _multiday_rolling_dca(dataset)
+        for rows, oil, wc in ((va_df, va_o_parts, va_w_parts), (te_df, te_o_parts, te_w_parts)):
+            med_oil, med_wc = rows["f_oil_med3"].to_numpy(), rows["f_wc_med3"].to_numpy()
+            # lag_date is the origin_date on the multi-day grid. DCA predicts oil
+            # only, so the rolling median is also its WC estimate.
+            oil.extend((med_oil, dca.predict(rows.assign(anchor_oil=med_oil))))
+            wc.extend((med_wc, med_wc))
+        oil_weights, wc_weights = _fit_field_stacking(va_df, va_o_parts, va_w_parts, names, step_days, cutoff_date)
+        va_q = stack_quantile_predictions(va_o_parts, va_w_parts, oil_weights, wc_weights, candidate_names=names)
+        te_q = stack_quantile_predictions(te_o_parts, te_w_parts, oil_weights, wc_weights, candidate_names=names)
+        va_oil_q, va_wc_q = va_q[:, 0], va_q[:, 1]
+        te_oil_q, te_wc_q = te_q[:, 0], te_q[:, 1]
+    else:
+        w_norm = np.asarray(part_weights, dtype=np.float64)
+        w_norm = w_norm / np.sum(w_norm)
+        oil_weights = wc_weights = w_norm
+        va_oil_q = np.sort(sum(wi * a for wi, a in zip(w_norm, va_o_parts, strict=True)), axis=-1)
+        va_wc_q = np.sort(sum(wi * a for wi, a in zip(w_norm, va_w_parts, strict=True)), axis=-1)
+        te_oil_q = np.sort(sum(wi * a for wi, a in zip(w_norm, te_o_parts, strict=True)), axis=-1)
+        te_wc_q = np.sort(sum(wi * a for wi, a in zip(w_norm, te_w_parts, strict=True)), axis=-1)
 
     def _assemble_df(df_sub: pd.DataFrame, oq: np.ndarray, wq: np.ndarray) -> pd.DataFrame:
         out = df_sub[
@@ -1257,6 +1384,7 @@ def _run_multiday_forecast(
         "horizon_steps": int(horizon_steps),
         "eff_horizon_days": int(eff_horizon_days),
         "lookback_steps": int(lookback_steps),
+        **_blend_metadata(use_convex, names, oil_weights, wc_weights),
     }
     return (
         cal_df,

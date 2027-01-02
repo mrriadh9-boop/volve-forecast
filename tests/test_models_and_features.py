@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 
+from volve import models
 from volve.config import ModelConfig
 from volve.features import (
     HorizonDataset,
@@ -25,10 +28,12 @@ from volve.models import (
     SingleTargetQuantileGRU,
     SingleTargetQuantileTCN,
     blend_quantile_predictions,
+    fit_convex_blend_weights,
     load_torch_checkpoint,
     pinball_loss,
     predict_torch_model,
     save_torch_checkpoint,
+    stack_quantile_predictions,
     train_torch_model,
 )
 
@@ -121,6 +126,113 @@ def test_quantile_histgbr_non_crossing():
     blended = blend_quantile_predictions([preds, preds * 0.9], [0.7, 0.3])
     assert (blended[:, :, 0] <= blended[:, :, 1]).all()
     assert (blended[:, :, 1] <= blended[:, :, 2]).all()
+
+
+@pytest.mark.parametrize(("target", "actual"), [("oil", 100.0), ("wc", 0.4)])
+def test_convex_blend_recovers_dominant_candidate(target, actual):
+    y = np.full(400, actual)
+    candidates = [y * 1.25, np.column_stack((y * 0.95, y, y * 1.05)), y * 1.5]
+    wells = ["a"] * 300 + ["b"] * 100
+    fit = fit_convex_blend_weights(candidates, y, wells, target=target)
+    weights = fit["weights"]
+    assert (weights >= 0.0).all()
+    assert weights.sum() == pytest.approx(1.0)
+    assert weights[1] > 0.95
+    assert fit["n_eff"] == 400
+    assert np.isfinite(fit["objective"])
+    np.testing.assert_array_equal(weights, fit_convex_blend_weights(candidates, y, wells, target=target)["weights"])
+
+
+def test_convex_blend_prior_shrinkage_and_finite_rows():
+    names = ["Q-GRU", "Rolling-DCA", "Q-HistGBR"]
+    y = np.full(400, 0.4)
+    candidates = [y.copy(), y + 0.02, y + 0.02]
+    wells = ["a"] * len(y)
+    args = {"target": "wc", "candidate_names": names, "prior_weights": [1, 2, 2]}
+    small = fit_convex_blend_weights([p[:20] for p in candidates], y[:20], wells[:20], **args)
+    large = fit_convex_blend_weights(candidates, y, wells, **args)
+    assert small["lambda_eff"] == pytest.approx(0.15)
+    assert large["lambda_eff"] == pytest.approx(0.015 * 300 / 400)
+    assert small["weights"][0] < large["weights"][0]
+    for step_days, n_rows, prior in [
+        (1.0, 20, [0.2, 0.4, 0.4]),
+        (10.0, 400, [0.2, 0.4, 0.4]),
+        (1.0, 400, [1.0 / 3] * 3),
+    ]:
+        fit = fit_convex_blend_weights(
+            [p[:n_rows] for p in candidates], y[:n_rows], wells[:n_rows], candidate_names=names, step_days=step_days
+        )
+        np.testing.assert_allclose(fit["prior_weights"], prior)
+
+    fit = fit_convex_blend_weights([np.zeros(3), np.array([0.0, np.inf, 1.0])], np.zeros(3), ["a"] * 3)
+    assert fit["n_eff"] == 2
+    assert np.isfinite(fit["objective"])
+    assert fit["weights"][0] > fit["weights"][1]
+    singleton = fit_convex_blend_weights([np.array([np.nan])], np.zeros(1), ["a"])
+    assert singleton["n_eff"] == 0
+    np.testing.assert_array_equal(singleton["weights"], [1.0])
+
+
+@pytest.mark.parametrize(
+    ("iterate", "expected"),
+    [
+        ([2.0, -0.1], [1.0, 0.0]),
+        ([0.0, 1.0], [0.5, 0.5]),
+        ([0.5, 0.5], [0.5, 0.5]),
+        ([np.inf, 0.0], [0.5, 0.5]),
+        ([-0.1, -0.1], [0.5, 0.5]),
+    ],
+)
+def test_convex_blend_uses_improving_slsqp_iterate_even_on_non_success(monkeypatch, iterate, expected):
+    def stopped_optimizer(*args, **kwargs):
+        assert kwargs["method"] == "SLSQP"
+        return SimpleNamespace(success=False, x=np.asarray(iterate))
+
+    monkeypatch.setattr(models, "minimize", stopped_optimizer)
+    y = np.full(40, 100.0)
+    fit = fit_convex_blend_weights([y, y * 2.0], y, ["a"] * len(y))
+    np.testing.assert_array_equal(fit["weights"], expected)
+
+
+def test_convex_blend_single_candidate_drops_late_and_invalid_dates_in_non_strict_mode():
+    actual = np.array([100.0, 80.0, 1.0, 1.0])
+    pred = np.array([110.0, 100.0, 1e6, 1e6])
+    fit = fit_convex_blend_weights(
+        [pred],
+        actual,
+        ["a"] * 4,
+        oof_dates=["2015-05-30", "2015-05-31", "2015-06-01", None],
+        cutoff_date="2015-06-01",
+        strict=False,
+    )
+    expected = fit_convex_blend_weights([pred[:2]], actual[:2], ["a"] * 2)
+    np.testing.assert_array_equal(fit["weights"], [1.0])
+    assert fit["n_eff"] == 2
+    assert fit["objective"] == pytest.approx(expected["objective"])
+    assert fit["objective"] > 0.0
+
+
+def test_stack_point_candidates_keep_asymmetric_quantile_spreads():
+    oil = [np.array([[140.0, 80.0, 100.0]]), np.array([[95.0, 105.0, 115.0]]), np.array([200.0])]
+    wc = [np.array([[0.2, 0.4, 0.5]]), np.array([[0.3, 0.4, 0.5]]), np.array([0.95])]
+    names = ["Q-GRU", "Q-HistGBR", "Last-Median"]
+    stacked = stack_quantile_predictions(oil, wc, [0.1, 0.3, 0.6], [0.2, 0.0, 0.8], candidate_names=names)
+    np.testing.assert_allclose(stacked[0, 0], [149.0, 161.5, 179.0])
+    np.testing.assert_allclose(stacked[0, 1], [0.64, 0.84, 0.94])
+    only_point = stack_quantile_predictions(oil, wc, [0, 0, 1], [0, 0, 1], candidate_names=names)
+    np.testing.assert_allclose(only_point[0, 0], [185.0, 200.0, 225.0])
+    np.testing.assert_allclose(only_point[0, 1], [0.8, 0.95, 1.0])
+    fallback = stack_quantile_predictions(oil[2:], wc[2:], [1], [1])
+    np.testing.assert_allclose(fallback, [[[180.0, 200.0, 220.0], [0.9, 0.95, 1.0]]])
+    named_point = stack_quantile_predictions(
+        [np.array([[200.0, 300.0, 100.0]])],
+        [np.array([[0.95, 0.99, 0.6]])],
+        [1],
+        [1],
+        candidate_names=["Rolling-DCA"],
+    )
+    np.testing.assert_allclose(named_point, fallback)
+    assert (np.diff(stacked, axis=-1) >= 0.0).all()
 
 
 def test_checkpoint_and_scaler_reload_parity(tmp_path):
