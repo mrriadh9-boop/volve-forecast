@@ -788,10 +788,15 @@ def validate_calendar_mc_calibration(
                     assert fit_up["target_date"].max() < st
                     assert fit_rt["target_date"].max() < st
                 else:
-                    lwo_up = up_hist.loc[(up_hist["target_date"] < st) | (up_hist["target_date"] > en)]
-                    lwo_rt = rate_src.loc[(rate_src["target_date"] < st) | (rate_src["target_date"] > en)]
-                    fit_up = lwo_up if len(lwo_up) >= 40 else up_hist
-                    fit_rt = lwo_rt if len(lwo_rt) >= 40 else rate_src
+                    fit_up = up_hist.loc[(up_hist["target_date"] < st) | (up_hist["target_date"] > en)]
+                    fit_rt = rate_src.loc[(rate_src["target_date"] < st) | (rate_src["target_date"] > en)]
+                    if (
+                        len(fit_up) < 40
+                        or int(fit_up["target_date"].nunique()) < 30
+                        or len(fit_rt) < 40
+                        or int(fit_rt["target_date"].nunique()) < 30
+                    ):
+                        continue
 
                 um = fit_uptime_stochastic_model(
                     fit_up,

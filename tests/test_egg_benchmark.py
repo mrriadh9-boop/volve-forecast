@@ -283,7 +283,20 @@ def test_egg_mode1_arps_dca_finite_dedup_polyfit_and_exp_overflow_guard():
     assert np.isfinite(out_dirty["wc_P50"].to_numpy()).all()
     assert out_dirty["wc_P50"].between(0.0, 1.0).all()
 
-    # 3. Steep negative slope evaluated far backward would overflow exp(>709) without clip guard.
+    # 3. Large finite rate (1e23) preserves exact finite parity (no arbitrary clip at exp(50)).
+    obs_large = pd.DataFrame(
+        {
+            "well": ["PROD1"] * len(t_clean),
+            "days": t_clean,
+            "date": pd.Timestamp("2011-01-01") + pd.to_timedelta(t_clean, unit="D"),
+            "oil_rate_sm3d": np.full(len(t_clean), 1e23, dtype=np.float64),
+            "wc_frac": np.full(len(t_clean), 0.25, dtype=np.float64),
+        }
+    )
+    out_large = _fit_predict_arps_dca(obs_large, origin_days=60.0, target_days=targ, wells=("PROD1",))
+    np.testing.assert_allclose(out_large["oil_P50"].to_numpy(), np.full(len(targ), 1e23), rtol=1e-10, atol=0.0)
+
+    # 4. Normal float64 underflow is preserved (exp(-1000) -> 0.0) while actual float64 overflow (>709.78) is capped.
     t_late = np.array([40000.0, 40010.0, 40020.0, 40030.0], dtype=np.float64)
     obs_overflow = pd.DataFrame(
         {
@@ -294,11 +307,14 @@ def test_egg_mode1_arps_dca_finite_dedup_polyfit_and_exp_overflow_guard():
             "wc_frac": [0.2, 0.22, 0.24, 0.26],
         }
     )
+    # target_days=0.0 -> exp_arg ~ +806 > log(finfo.max); target_days=90000.0 -> exp_arg ~ -994 -> underflows to 0.0
     out_ovf = _fit_predict_arps_dca(
         obs_overflow,
         origin_days=40030.0,
-        target_days=np.array([0.0, 41000.0], dtype=np.float64),
+        target_days=np.array([0.0, 90000.0], dtype=np.float64),
         wells=("PROD1",),
     )
-    assert np.isfinite(out_ovf["oil_P50"].to_numpy()).all()
-    assert (out_ovf["oil_P50"] >= 0.0).all()
+    vals_ovf = out_ovf["oil_P50"].to_numpy()
+    assert np.isfinite(vals_ovf).all()
+    assert np.isclose(vals_ovf[0], float(np.exp(np.log(np.finfo(np.float64).max))), rtol=1e-12, atol=0.0)
+    assert vals_ovf[1] == 0.0

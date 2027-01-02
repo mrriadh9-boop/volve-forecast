@@ -943,8 +943,43 @@ def test_validate_calendar_mc_non_causal_excludes_full_window(monkeypatch: pytes
         causal_only=False,
     )
     assert len(val_df) == 1
+    assert int(val_df["N Windows"].iloc[0]) >= 2
     assert len(observed_fit_ranges) >= 2
     for st, en, up_dates, rt_dates in observed_fit_ranges:
         win_dates = set(pd.date_range(st, en, freq="D"))
         assert win_dates.isdisjoint(up_dates), f"Non-causal uptime fit leaked dates inside [{st}, {en}]"
         assert win_dates.isdisjoint(rt_dates), f"Non-causal rate fit leaked dates inside [{st}, {en}]"
+
+    # Short-history regression: 40-day single-well history with window_days=(15,) leaves only 25 rows (< 40).
+    # Non-causal mode must skip every window instead of restoring [st, en].
+    first_well = str(sorted(oof_up["well"].unique())[0])
+    short_dates = sorted(pd.to_datetime(oof_up["target_date"]).unique())[:40]
+    short_up = oof_up.loc[(oof_up["well"] == first_well) & (oof_up["target_date"].isin(short_dates))].copy()
+    short_rt = oof_rt.loc[(oof_rt["well"] == first_well) & (oof_rt["target_date"].isin(short_dates))].copy()
+    assert len(short_up) == 40 and len(short_rt) == 40
+
+    observed_fit_ranges.clear()
+    short_fit_calls = 0
+
+    def _forbid_fit(*_args: object, **_kwargs: object) -> None:
+        nonlocal short_fit_calls
+        short_fit_calls += 1
+        raise AssertionError("Short-history non-causal window must be skipped, not fit on restored held-out data.")
+
+    monkeypatch.setattr(cmc, "fit_uptime_stochastic_model", _forbid_fit)
+    monkeypatch.setattr(cmc, "fit_residual_correlation_model", _forbid_fit)
+
+    short_val_df, short_sel = cmc.validate_calendar_mc_calibration(
+        short_up,
+        oof_rate_df=short_rt,
+        window_days=(15,),
+        step_days=1,
+        n_sims=20,
+        seed=42,
+        uptime_methods=("moving_block_uptime",),
+        causal_only=False,
+    )
+    assert short_fit_calls == 0
+    assert observed_fit_ranges == []
+    assert short_val_df.empty
+    assert short_sel == "moving_block_uptime"

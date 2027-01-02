@@ -458,7 +458,8 @@ def _fit_predict_arps_dca(
                 slope, intercept = np.polyfit(dt_o, log_q, 1)
                 if np.isfinite(slope) and np.isfinite(intercept):
                     slope = float(np.clip(slope, -0.02, 0.0))
-                    exp_arg = np.clip(intercept + slope * (target_days - t_o[0]), -500.0, 50.0)
+                    max_exp_arg = float(np.log(np.finfo(np.float64).max))
+                    exp_arg = np.minimum(intercept + slope * (target_days - t_o[0]), max_exp_arg)
                     o_pred = np.maximum(np.exp(exp_arg), 0.0)
                 else:
                     o_pred = np.full_like(

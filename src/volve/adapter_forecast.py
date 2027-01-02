@@ -751,16 +751,14 @@ def _train_predict_multiday_torch(
     n_tr = int(xs_tr.shape[0])
     bs = max(2, int(batch_size))
     gen = torch.Generator(device=device).manual_seed(int(seed))
-    init_state: dict[str, torch.Tensor] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_val = float("inf")
     best_state: dict[str, torch.Tensor] | None = None
     bad_epochs = 0
 
     try:
-        for _ in range(max(int(max_epochs), 1)):
+        for epoch in range(max(int(max_epochs), 1)):
             model.train()
             perm = torch.randperm(n_tr, generator=gen, device=device)
-            non_finite_batch = False
             for start in range(0, n_tr, bs):
                 idx = perm[start : start + bs]
                 if is_conv and idx.numel() == 1 and start > 0:
@@ -769,20 +767,19 @@ def _train_predict_multiday_torch(
                 pred = model(xs_tr[idx], st_tr[idx])
                 loss = pinball_loss(pred, yt_tr[idx], qs).mean()
                 if not torch.isfinite(loss):
-                    non_finite_batch = True
-                    break
+                    raise ValueError(
+                        f"Non-finite training loss ({float(loss.item())!r}) encountered at epoch {epoch + 1}."
+                    )
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
-            if non_finite_batch:
-                break
 
             model.eval()
             with torch.no_grad():
                 vpred = model(xs_va, st_va)
                 vloss = float(pinball_loss(vpred, yt_va, qs).mean().item())
             if not np.isfinite(vloss):
-                break
+                raise ValueError(f"Non-finite validation loss ({vloss!r}) encountered at epoch {epoch + 1}.")
             sched.step(vloss)
             if vloss < best_val - 1e-7:
                 best_val = vloss
@@ -793,7 +790,8 @@ def _train_predict_multiday_torch(
                 if bad_epochs >= int(patience):
                     break
 
-        model.load_state_dict(best_state if best_state is not None else init_state)
+        if best_state is not None:
+            model.load_state_dict(best_state)
         model.eval()
         outputs: list[np.ndarray] = []
         with torch.no_grad():

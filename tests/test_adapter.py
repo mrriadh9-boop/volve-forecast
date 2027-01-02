@@ -955,7 +955,7 @@ def test_multiday_torch_sanitizes_non_finite_and_aborts_non_finite_val_loss(
     assert out_dirty.shape == (5, 3)
     assert np.isfinite(out_dirty).all()
 
-    # 2. Non-finite validation loss aborts immediately without stepping LR scheduler or running extra epochs.
+    # 2. Non-finite validation loss fails explicitly without stepping LR scheduler or running extra epochs.
     y_nan_val = y.copy()
     y_nan_val[-3:] = np.nan  # strictly in chronological validation tail
     sched_calls: list[float] = []
@@ -979,25 +979,75 @@ def test_multiday_torch_sanitizes_non_finite_and_aborts_non_finite_val_loss(
 
     monkeypatch.setattr(af, "pinball_loss", _spy_pinball)
 
-    (out_abort,) = af._train_predict_multiday_torch(
+    with pytest.raises(ValueError, match="Non-finite validation loss"):
+        af._train_predict_multiday_torch(
+            SingleTargetQuantileGRU,
+            x_seq,
+            x_stat,
+            y_nan_val,
+            dates,
+            [x_ev],
+            [s_ev],
+            n_wells_oh=2,
+            seed=42,
+            max_epochs=8,
+            device=torch.device("cpu"),
+        )
+    assert val_eval_count == 1
+    assert sched_calls == []
+
+    # 3. Non-finite training loss also fails explicitly before validation or scheduler step.
+    val_eval_count = 0
+    y_nan_tr = y.copy()
+    y_nan_tr[0] = np.nan
+    with pytest.raises(ValueError, match="Non-finite training loss"):
+        af._train_predict_multiday_torch(
+            SingleTargetQuantileGRU,
+            x_seq,
+            x_stat,
+            y_nan_tr,
+            dates,
+            [x_ev],
+            [s_ev],
+            n_wells_oh=2,
+            seed=42,
+            max_epochs=8,
+            device=torch.device("cpu"),
+        )
+    assert val_eval_count == 0
+    assert sched_calls == []
+
+    # 4. Valid training remains untouched and responds to opposite targets.
+    (out_pos,) = af._train_predict_multiday_torch(
         SingleTargetQuantileGRU,
         x_seq,
         x_stat,
-        y_nan_val,
+        np.full(n_tr, 2.0, dtype=np.float64),
         dates,
         [x_ev],
         [s_ev],
         n_wells_oh=2,
         seed=42,
-        max_epochs=8,
+        max_epochs=3,
         device=torch.device("cpu"),
     )
-    assert val_eval_count == 1
-    assert sched_calls == []
-    assert out_abort.shape == (5, 3)
-    assert np.isfinite(out_abort).all()
+    (out_neg,) = af._train_predict_multiday_torch(
+        SingleTargetQuantileGRU,
+        x_seq,
+        x_stat,
+        np.full(n_tr, -2.0, dtype=np.float64),
+        dates,
+        [x_ev],
+        [s_ev],
+        n_wells_oh=2,
+        seed=42,
+        max_epochs=3,
+        device=torch.device("cpu"),
+    )
+    assert np.isfinite(out_pos).all() and np.isfinite(out_neg).all()
+    assert not np.allclose(out_pos, out_neg)
 
-    # 3. _enforce_calibrated_non_crossing sanitizes NaN/+Inf/-Inf to finite physical bounds.
+    # 5. _enforce_calibrated_non_crossing sanitizes NaN/+Inf/-Inf to finite physical bounds.
     bad_df = pd.DataFrame(
         {
             "oil_P90_low": [np.nan, -np.inf],
