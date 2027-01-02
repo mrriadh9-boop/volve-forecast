@@ -19,10 +19,14 @@ import pandas as pd
 from volve.eclipse_parser import (
     FORBIDDEN_POST_TCUT_KEYWORDS,
     POST_TCUT_FORECAST_MARKER,
+    EclipseLineScanner,
+    _safe_float,
     format_eclipse_date,
-    iter_records,
+    parse_eclipse_date,
+    read_record_block,
     read_single_record,
     resolve_include_path,
+    split_keyword_line,
     strip_eclipse_comment,
     tokenize_record,
 )
@@ -133,13 +137,7 @@ def _as_dt64_ns(values: Any) -> pd.Series | pd.DatetimeIndex:
 
 
 def _extract_keyword(line: str) -> str | None:
-    stripped = strip_eclipse_comment(line).strip()
-    if not stripped:
-        return None
-    token = stripped.split()[0].upper().rstrip("/")
-    if re.fullmatch(r"[A-Z][A-Z0-9_]*", token):
-        return token
-    return None
+    return split_keyword_line(line)[0]
 
 
 def _find_summary_col(df: pd.DataFrame, vector: str, well: str | None = None) -> str | None:
@@ -349,9 +347,7 @@ def _format_perm_include_line(perm_include_path: Path | str, base_path: Path | N
 
 
 def _extract_inline_rest(raw_line: str) -> str:
-    cleaned = strip_eclipse_comment(raw_line).strip()
-    parts = cleaned.split(None, 1)
-    return parts[1] if len(parts) > 1 else ""
+    return split_keyword_line(raw_line)[1]
 
 
 def _extract_existing_schedule_well_blocks(
@@ -437,9 +433,17 @@ def _format_summary_keyword_lines(keyword: str) -> list[str]:
 
 
 def _is_perm_include_target(line: str) -> bool:
-    """Return True if a GRID INCLUDE body line references a ``PERM*`` or ``mDARCY*`` file."""
-    cleaned = strip_eclipse_comment(line).strip().upper()
-    return ("PERM" in cleaned) or ("MDARCY" in cleaned)
+    """Return True if a GRID INCLUDE target basename references ``PERM*`` or ``mDARCY*``."""
+    cleaned = strip_eclipse_comment(line).strip()
+    if not cleaned:
+        return False
+    toks = tokenize_record(cleaned.rstrip("/").strip())
+    raw_target = str(toks[0]).strip() if toks and toks[0] is not None else cleaned
+    raw_target = raw_target.strip().strip("'").rstrip("/\\")
+    if not raw_target:
+        return False
+    basename = re.split(r"[/\\]", raw_target)[-1].upper()
+    return ("PERM" in basename) or ("MDARCY" in basename)
 
 
 def build_egg_realization_deck(
@@ -465,7 +469,7 @@ def build_egg_realization_deck(
     else:
         raise FileNotFoundError(f"Base Egg deck not found: {base_path}")
 
-    sched = schedule_df.copy().sort_values("days").reset_index(drop=True)
+    sched = schedule_df.copy().sort_values("days", kind="mergesort").reset_index(drop=True)
     if "days" not in sched.columns or "date" not in sched.columns:
         raise ValueError("schedule_df must contain 'days' and 'date' columns.")
     if sched.empty:
@@ -482,19 +486,16 @@ def build_egg_realization_deck(
     i_scan = 0
     n_raw = len(raw_lines)
     while i_scan < n_raw:
-        kw_s = _extract_keyword(raw_lines[i_scan])
+        kw_s, inline_s = split_keyword_line(raw_lines[i_scan])
         i_scan += 1
         if kw_s == "SCHEDULE":
             break
         if kw_s == "PATHS":
-            gen = iter_records(raw_lines, i_scan)
-            try:
-                while True:
-                    toks = tokenize_record(next(gen))
-                    if len(toks) >= 2 and toks[0] and toks[1]:
-                        path_aliases[str(toks[0]).upper()] = str(toks[1]).strip()
-            except StopIteration as stop:
-                i_scan = stop.value
+            recs, i_scan, _closed, _trailing = read_record_block(raw_lines, i_scan, inline_rest=inline_s)
+            for rec in recs:
+                toks = tokenize_record(rec)
+                if len(toks) >= 2 and toks[0] and toks[1]:
+                    path_aliases[str(toks[0]).upper()] = str(toks[1]).strip()
 
     welspecs_lines, compdat_lines = _extract_existing_schedule_well_blocks(
         raw_lines, base_path=base_path, path_aliases=path_aliases
@@ -706,23 +707,38 @@ def verify_egg_deck_zero_leakage(
     post_lines = lines[marker_idx + 1 :]
     forbidden_found: list[tuple[int, str]] = []
     n_post_dates = 0
-    in_dates = False
     banned = set(_EGG_FORBIDDEN_POST_TCUT) if frozen_post_tcut else set(FORBIDDEN_POST_TCUT_KEYWORDS)
 
-    for rel_i, raw in enumerate(post_lines):
-        kw = _extract_keyword(raw)
-        if kw == "DATES":
-            in_dates = True
+    scan = EclipseLineScanner(post_lines, line_offset=marker_idx + 2)
+    while (item := scan.next_line()) is not None:
+        raw, line_no, _from_pending = item
+        kw, inline_rest = split_keyword_line(raw)
+        if kw is None:
             continue
-        if in_dates:
-            stripped = strip_eclipse_comment(raw).strip()
-            if stripped == "/":
-                in_dates = False
-            elif stripped:
+        if kw == "DATES":
+            recs, closed = scan.read_block(inline_rest)
+            if not closed:
+                raise AssertionError(f"Unclosed DATES block starting at line {line_no} in {p}.")
+            for rec in recs:
+                toks = tokenize_record(rec, expand_value_repeats=True)
+                if parse_eclipse_date(toks) is None:
+                    raise AssertionError(
+                        f"Malformed or unclosed DATES block near line {line_no} in {p}: unexpected record {rec!r}."
+                    )
+                clean_toks = [str(t) for t in toks if t is not None]
+                if len(clean_toks) > 4 or (
+                    len(clean_toks) == 4 and not re.fullmatch(r"\d{1,2}:\d{2}:\d{2}", clean_toks[3])
+                ):
+                    raise AssertionError(
+                        f"Malformed DATES record near line {line_no} in {p}: unexpected trailing tokens in {rec!r}."
+                    )
                 n_post_dates += 1
             continue
         if kw in banned:
-            forbidden_found.append((marker_idx + 2 + rel_i, kw))
+            forbidden_found.append((line_no, kw))
+            continue
+        if kw == "WCONINJE":
+            scan.read_block(inline_rest)
 
     if forbidden_found:
         details = ", ".join(f"line {ln}: {kw}" for ln, kw in forbidden_found[:10])
@@ -738,24 +754,64 @@ def verify_egg_deck_zero_leakage(
     }
 
 
+_WCONINJE_VALID_FLUIDS = frozenset({"WATER", "GAS", "OIL", "STEAM", "SOLVENT", "WAT"})
+_WCONINJE_VALID_STATUSES = frozenset({"OPEN", "STOP", "SHUT", "AUTO"})
+_WCONINJE_VALID_MODES = frozenset({"RATE", "RESV", "BHP", "THP", "GRUP"})
+
+
+def _is_valid_wconinje_record(chunk: str) -> bool:
+    """Return True iff ``chunk`` is a demonstrably pure, quoted-well ``WCONINJE`` data record."""
+    rec = chunk.strip()
+    if not rec or re.match(r"^'[^']+'(?:\s|$)", rec) is None:
+        return False
+    toks = tokenize_record(rec, expand_value_repeats=True)
+    if len(toks) < 2 or not toks[0] or toks[1] is None:
+        return False
+    if str(toks[1]).upper() not in _WCONINJE_VALID_FLUIDS:
+        return False
+    if len(toks) > 2 and toks[2] is not None and str(toks[2]).upper() not in _WCONINJE_VALID_STATUSES:
+        return False
+    if len(toks) > 3 and toks[3] is not None and str(toks[3]).upper() not in _WCONINJE_VALID_MODES:
+        return False
+    return all(num_tok is None or _safe_float(num_tok) is not None for num_tok in toks[4:])
+
+
+def _is_pure_wconinje_tail(tail: Sequence[str]) -> bool:
+    """Return True iff ``tail`` contains solely a single closed ``WCONINJE`` block (plus blanks/comments)."""
+    n = len(tail)
+    i = 0
+    while i < n and not strip_eclipse_comment(tail[i]).strip():
+        i += 1
+    if i >= n:
+        return False
+    kw, inline_rest = split_keyword_line(tail[i])
+    if kw != "WCONINJE":
+        return False
+    recs, next_i, closed, trailing = read_record_block(tail, i + 1, inline_rest=inline_rest)
+    if not closed or trailing or not recs:
+        return False
+    if not all(_is_valid_wconinje_record(rec) for rec in recs):
+        return False
+    return all(not strip_eclipse_comment(ln).strip() for ln in tail[next_i:])
+
+
 def _strip_trailing_pre_marker_freeze(pre_lines: Sequence[str]) -> list[str]:
-    """Drop trailing WCONINJE block emitted after the last DATES block before POST_TCUT_FORECAST_MARKER."""
+    """Drop trailing pure ``WCONINJE`` block emitted after the last ``DATES`` block before marker."""
     lines = [ln.rstrip() for ln in pre_lines]
     while lines and not lines[-1].strip():
         lines.pop()
-    last_dates_slash = -1
-    in_dates = False
-    for idx, raw in enumerate(lines):
-        kw = _extract_keyword(raw)
+    last_dates_end = -1
+    idx = 0
+    n_lines = len(lines)
+    while idx < n_lines:
+        kw, inline_rest = split_keyword_line(lines[idx])
+        idx += 1
         if kw == "DATES":
-            in_dates = True
-        elif in_dates and strip_eclipse_comment(raw).strip() == "/":
-            last_dates_slash = idx
-            in_dates = False
-    if last_dates_slash >= 0 and last_dates_slash + 1 < len(lines):
-        tail = lines[last_dates_slash + 1 :]
-        if any(_extract_keyword(ln) == "WCONINJE" for ln in tail):
-            lines = lines[: last_dates_slash + 1]
+            _recs, idx, _closed, trailing = read_record_block(lines, idx, inline_rest=inline_rest)
+            if not trailing:
+                last_dates_end = idx
+    if last_dates_end >= 0 and last_dates_end < len(lines) and _is_pure_wconinje_tail(lines[last_dates_end:]):
+        lines = lines[:last_dates_end]
     while lines and not lines[-1].strip():
         lines.pop()
     return lines
@@ -775,12 +831,12 @@ def build_egg_counterfactual_deck(
 ) -> Path:
     """Build an Eclipse ``.DATA`` deck with identical pre-``T_cut`` history and counterfactual post-``T_cut`` rates."""
     pre_sched = pre_tcut_schedule_df.loc[pre_tcut_schedule_df["days"] <= float(t_cut_days)].copy()
-    pre_sched = pre_sched.sort_values("days").reset_index(drop=True)
+    pre_sched = pre_sched.sort_values("days", kind="mergesort").reset_index(drop=True)
     if pre_sched.empty:
         raise ValueError(f"pre_tcut_schedule_df has no rows with days <= t_cut_days={t_cut_days}.")
 
     post_sched = post_tcut_rates_df.loc[post_tcut_rates_df["days"] > float(t_cut_days)].copy()
-    post_sched = post_sched.sort_values("days").reset_index(drop=True)
+    post_sched = post_sched.sort_values("days", kind="mergesort").reset_index(drop=True)
     if post_sched.empty:
         raise ValueError(f"post_tcut_rates_df has no rows with days > t_cut_days={t_cut_days}.")
     for inj in injectors:
@@ -866,91 +922,112 @@ def verify_counterfactual_deck_causality(
     forbidden_kws = {"WCONHIST", "GCONHIST", "INCLUDE"}
     inj_set = {w.upper() for w in injectors}
     active_rates: dict[str, float] = {}
-    pre_lines = lines[:m_idx]
-    j = 0
-    n_pre = len(pre_lines)
-    while j < n_pre:
-        kw_pre = _extract_keyword(pre_lines[j])
-        j += 1
+    pre_scan = EclipseLineScanner(lines[:m_idx])
+    while (item := pre_scan.next_line()) is not None:
+        kw_pre, inline_pre = split_keyword_line(item[0])
         if kw_pre == "WCONINJE":
-            while j < n_pre:
-                ln = pre_lines[j]
-                j += 1
-                cleaned = strip_eclipse_comment(ln).strip()
-                if not cleaned:
-                    continue
-                if cleaned == "/":
-                    break
-                toks = tokenize_record(cleaned)
-                if len(toks) >= 5 and toks[0] is not None and toks[4] is not None:
+            for rec in pre_scan.read_block(inline_pre)[0]:
+                toks = tokenize_record(rec, expand_value_repeats=True)
+                if len(toks) >= 5 and toks[0] is not None:
                     w_name = str(toks[0]).strip().upper()
-                    if w_name in inj_set:
-                        active_rates[w_name] = float(toks[4])
+                    if w_name in inj_set and toks[4] is not None:
+                        rate_val = _safe_float(toks[4])
+                        if rate_val is None:
+                            raise AssertionError(
+                                f"Invalid or non-finite pre-T_cut WCONINJE rate {toks[4]!r} "
+                                f"for injector {w_name} in {p}."
+                            )
+                        active_rates[w_name] = rate_val
+        elif kw_pre == "DATES":
+            pre_scan.read_block(inline_pre)
+        elif kw_pre == "TSTEP":
+            pre_scan.read_single(inline_pre)
+
     n_blocks = 0
     max_block_total = 0.0
     min_rate_seen = float("inf")
     max_rate_seen = float("-inf")
+    validated_since_marker = False
+    any_rates_validated = False
 
-    i = 0
-    n_post = len(post_lines)
-    while i < n_post:
-        raw = post_lines[i]
-        i += 1
-        kw = _extract_keyword(raw)
+    def _validate_active_rates(label: str) -> None:
+        nonlocal max_block_total, min_rate_seen, max_rate_seen, any_rates_validated
+        for w_name, rate in active_rates.items():
+            if rate < float(inj_min_sm3d) - float(tol) or rate > float(inj_max_sm3d) + float(tol):
+                raise AssertionError(
+                    f"{label} injector {w_name} rate {rate:.3f} outside bounds "
+                    f"[{inj_min_sm3d}, {inj_max_sm3d}] (tol={tol})."
+                )
+            min_rate_seen = min(min_rate_seen, rate)
+            max_rate_seen = max(max_rate_seen, rate)
+        if active_rates:
+            any_rates_validated = True
+            tot_rate = float(sum(active_rates.values()))
+            max_block_total = max(max_block_total, tot_rate)
+            if tot_rate > float(total_inj_cap_sm3d) + float(tol):
+                raise AssertionError(
+                    f"{label} total injection {tot_rate:.3f} exceeds capacity {total_inj_cap_sm3d:.3f} (tol={tol})."
+                )
+        if equality_total_inj:
+            if len(active_rates) != len(inj_set):
+                missing = sorted(inj_set - set(active_rates))
+                raise AssertionError(
+                    f"{label} equality check incomplete; missing active injector rates for: {missing}."
+                )
+            tot_rate = float(sum(active_rates.values()))
+            if abs(tot_rate - float(total_inj_cap_sm3d)) > float(tol):
+                raise AssertionError(
+                    f"{label} total injection {tot_rate:.3f} violates equality cap "
+                    f"{total_inj_cap_sm3d:.3f} (tol={tol})."
+                )
+
+    post_scan = EclipseLineScanner(post_lines, line_offset=m_idx + 2)
+    while (item := post_scan.next_line()) is not None:
+        raw, line_no, _from_pending = item
+        kw, inline_rest = split_keyword_line(raw)
+        if kw is None:
+            continue
         if kw in forbidden_kws:
-            raise AssertionError(f"Forbidden post-T_cut keyword {kw!r} found at line {m_idx + 1 + i} in {p}.")
+            raise AssertionError(f"Forbidden post-T_cut keyword {kw!r} found at line {line_no} in {p}.")
         if kw == "WCONINJE":
             n_blocks += 1
             block_rates: dict[str, float] = {}
-            while i < n_post:
-                ln = post_lines[i]
-                i += 1
-                cleaned = strip_eclipse_comment(ln).strip()
-                if not cleaned:
-                    continue
-                if cleaned == "/":
-                    break
-                toks = tokenize_record(cleaned)
-                if len(toks) >= 5 and toks[0] is not None and toks[4] is not None:
+            for rec in post_scan.read_block(inline_rest)[0]:
+                toks = tokenize_record(rec, expand_value_repeats=True)
+                if len(toks) >= 5 and toks[0] is not None:
                     w_name = str(toks[0]).strip().upper()
-                    rate = float(toks[4])
-                    if w_name in inj_set:
-                        if rate < float(inj_min_sm3d) - float(tol) or rate > float(inj_max_sm3d) + float(tol):
+                    if w_name in inj_set and toks[4] is not None:
+                        rate = _safe_float(toks[4])
+                        if rate is None:
                             raise AssertionError(
-                                f"Post-T_cut injector {w_name} rate {rate:.3f} outside bounds "
-                                f"[{inj_min_sm3d}, {inj_max_sm3d}] (tol={tol})."
+                                f"Invalid or non-finite post-T_cut WCONINJE rate {toks[4]!r} "
+                                f"for injector {w_name} in {p}."
                             )
                         block_rates[w_name] = rate
                         active_rates[w_name] = rate
-                        min_rate_seen = min(min_rate_seen, rate)
-                        max_rate_seen = max(max_rate_seen, rate)
             if block_rates:
-                tot_rate = float(sum(active_rates.values()))
-                max_block_total = max(max_block_total, tot_rate)
-                if tot_rate > float(total_inj_cap_sm3d) + float(tol):
-                    raise AssertionError(
-                        f"Post-T_cut total injection {tot_rate:.3f} exceeds capacity "
-                        f"{total_inj_cap_sm3d:.3f} (tol={tol})."
-                    )
-                if equality_total_inj:
-                    if len(active_rates) != len(inj_set):
-                        missing = sorted(inj_set - set(active_rates))
-                        raise AssertionError(
-                            f"Post-T_cut equality check incomplete; missing active injector rates for: {missing}."
-                        )
-                    if abs(tot_rate - float(total_inj_cap_sm3d)) > float(tol):
-                        raise AssertionError(
-                            f"Post-T_cut total injection {tot_rate:.3f} violates equality cap "
-                            f"{total_inj_cap_sm3d:.3f} (tol={tol})."
-                        )
+                _validate_active_rates("Post-T_cut")
+                validated_since_marker = True
+            continue
+        if kw in ("DATES", "TSTEP"):
+            if not validated_since_marker:
+                _validate_active_rates("Carried pre-T_cut")
+                validated_since_marker = True
+            if kw == "DATES":
+                post_scan.read_block(inline_rest)
+            else:
+                post_scan.read_single(inline_rest)
+
+    if not validated_since_marker:
+        _validate_active_rates("Carried pre-T_cut")
 
     return {
         "deck_path": str(p),
         "marker_line": m_idx + 1,
         "n_post_wconinje_blocks": int(n_blocks),
         "max_block_total_sm3d": float(max_block_total),
-        "min_rate_sm3d": float(min_rate_seen) if n_blocks > 0 else float("nan"),
-        "max_rate_sm3d": float(max_rate_seen) if n_blocks > 0 else float("nan"),
+        "min_rate_sm3d": float(min_rate_seen) if any_rates_validated else float("nan"),
+        "max_rate_sm3d": float(max_rate_seen) if any_rates_validated else float("nan"),
         "ok": True,
     }
 
@@ -971,7 +1048,7 @@ def evaluate_egg_counterfactual_policies(
 
     def _compute_totals(df: pd.DataFrame) -> dict[str, float]:
         days, _ = _summary_days_and_dates(df)
-        order = np.argsort(days)
+        order = np.argsort(days, kind="mergesort")
         d = days[order]
         dt_arr = np.zeros_like(d, dtype=np.float64)
         if len(d) > 1:
@@ -1029,8 +1106,13 @@ def evaluate_egg_counterfactual_policies(
     rows: list[dict[str, Any]] = []
     for name, df in policy_summaries.items():
         cur = _compute_totals(df)
+        if not np.isfinite(cur["pre_oil_ksm3"]) or not np.isfinite(base_t["pre_oil_ksm3"]):
+            raise AssertionError(
+                f"Pre-T_cut cumulative oil conservation violated for policy {name!r}: "
+                f"non-finite pre-T_cut cumulative oil (policy={cur['pre_oil_ksm3']}, baseline={base_t['pre_oil_ksm3']})."
+            )
         drift = abs(cur["pre_oil_ksm3"] - base_t["pre_oil_ksm3"])
-        if drift > 1e-3:
+        if not np.isfinite(drift) or drift > 1e-3:
             raise AssertionError(
                 f"Pre-T_cut cumulative oil conservation violated for policy {name!r}: "
                 f"drift={drift:.6f} kSm3 > 1e-3 kSm3."
