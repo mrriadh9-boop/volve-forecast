@@ -25,6 +25,7 @@ from volve.calibration import (
     apply_causal_cqr_aci,
 )
 from volve.config import ModelConfig, seed_everything
+from volve.io_utils import atomic_savefig
 from volve.metrics import winkler_interval_score
 from volve.models import (
     RollingCausalDCABaseline,
@@ -1862,5 +1863,5 @@ def _plot_mode2_figure(
     ax.grid(True, which="both", alpha=0.25)
 
     plt.tight_layout()
-    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)

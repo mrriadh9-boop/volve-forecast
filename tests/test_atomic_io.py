@@ -9,6 +9,7 @@ import joblib
 import pytest
 import torch
 
+import volve.io_utils as io_utils
 import volve.metrics as metrics
 from volve.metrics import atomic_save_joblib, atomic_save_torch_checkpoint
 from volve.models import QuantileMultiWellGRU, load_torch_checkpoint
@@ -29,6 +30,33 @@ def test_atomic_save_joblib_round_trip_nested_directory(tmp_path: Path) -> None:
     assert target.exists()
     assert joblib.load(target) == payload
     _assert_no_tmp_files(tmp_path, [target])
+
+
+def test_io_utils_atomic_save_joblib_round_trip_nested_directory(tmp_path: Path) -> None:
+    from volve.io_utils import atomic_save_joblib as io_atomic_save_joblib
+
+    target = tmp_path / "nested" / "deeper" / "artifact.joblib"
+    payload = {"weights": [4, 5, 6], "name": "io-utils"}
+
+    io_atomic_save_joblib(payload, target)
+
+    assert target.exists()
+    assert joblib.load(target) == payload
+    _assert_no_tmp_files(tmp_path, [target])
+
+
+def test_metrics_atomic_save_joblib_delegates_to_io_utils(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[Any, Path]] = []
+
+    def _record(obj: Any, path: Path | str) -> None:
+        calls.append((obj, Path(path)))
+
+    monkeypatch.setattr(io_utils, "atomic_save_joblib", _record)
+    target = tmp_path / "delegated.joblib"
+
+    atomic_save_joblib({"a": 1}, target)
+
+    assert calls == [({"a": 1}, target)]
 
 
 def test_atomic_save_torch_checkpoint_round_trip_nested_directory(tmp_path: Path) -> None:
