@@ -4,13 +4,13 @@
 
 [Docs Index](docs/README.md) · [Full Results](docs/RESULTS.md) · [Custom Field CSV](docs/CUSTOM_FIELD.md) · [Architecture](docs/ARCHITECTURE.md) · [Design Decisions](docs/DECISIONS.md)
 
-Probabilistic oil-rate and water-cut forecasting plus counterfactual waterflood optimization for offshore production fields, benchmarked on Volve, Norne, and the Egg Model.
+Probabilistic oil-rate and water-cut forecasting, plus counterfactual waterflood optimization, benchmarked on Volve, Norne, and the Egg Model.
 
-- **Calibrated multi-horizon forecasts:** 7-, 30-, and 90-day P10/P50/P90 predictions with online conformalized quantile regression (CQR) 80% bands and correlated field Monte Carlo totals.
-- **Any-field CLI:** `volve forecast` and `volve optimize` run on arbitrary daily or multi-day producer/injector CSVs without Volve-specific hardcoding.
-- **3D-verified waterflood optimization:** state-anchored analytical injection reallocation graded independently in 3D OPM Flow reservoir simulations.
+- **Forecasts:** 7-, 30-, and 90-day P10/P50/P90 predictions with online conformalized quantile regression (CQR) 80% bands and correlated field Monte Carlo totals.
+- **Any-field CLI:** `volve forecast` and `volve optimize` accept daily or multi-day producer/injector CSVs without Volve-specific hardcoding.
+- **Waterflood optimization:** state-anchored analytical injection reallocation, independently graded in 3D OPM Flow simulations.
 
-**Honest bottom line:** gains over a simple baseline on Volve are modest, simpler baselines or zero-shot foundation models often win on new fields, and unexpected well shut-ins dominate calendar-day volume error.
+On Volve, gains over a simple baseline are modest. Simpler baselines or zero-shot foundation models often win on new fields, and unexpected well shut-ins dominate calendar-day volume error.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ VOLVE_SKIP_REAL_DATA=1 python -m pytest -v
 
 For a CPU-only PyTorch build, install it first with `python -m pip install torch --index-url https://download.pytorch.org/whl/cpu`. Add `.[foundation]` for Chronos-3.
 
-Run on any daily or multi-day field CSV (schemas in [docs/CUSTOM_FIELD.md](docs/CUSTOM_FIELD.md)):
+For custom-field schemas and CLI examples, see [docs/CUSTOM_FIELD.md](docs/CUSTOM_FIELD.md):
 
 ```bash
 volve forecast \
