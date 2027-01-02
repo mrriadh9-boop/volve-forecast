@@ -209,3 +209,96 @@ def test_tcn_trainer_handles_batch_size_remainder_one():
     )
     assert out.shape == (5, 3)
     assert np.isfinite(out).all()
+
+
+def test_egg_mode1_open_loop_future_injector_perturbation_and_unsorted_fw_days():
+    from volve.egg_mode1 import _fit_predict_crmp_koval_open_loop
+
+    ds = generate_synthetic_egg_dataset(n_prior=3, total_days=900, step_days=10, t_cut_days=600, seed=61)
+    obs_df = ds["obs_df"]
+    inj_clean = ds["inj_df"]
+    t_cut = float(ds["t_cut_days"])
+    blind_days = np.array(sorted(obs_df.loc[obs_df["days"] > t_cut, "days"].unique()), dtype=np.float64)
+
+    # Perturb post-t_cut injection rates and add a strictly post-t_cut-only injector well.
+    inj_pert = inj_clean.copy()
+    post_m = inj_pert["days"] > t_cut
+    inj_pert.loc[post_m, "winj_rate_sm3d"] = inj_pert.loc[post_m, "winj_rate_sm3d"] * 10.0 + 5000.0
+    post_only = inj_clean.loc[post_m & (inj_clean["well"] == inj_clean["well"].iloc[0])].copy()
+    post_only["well"] = "INJ_POST_ONLY"
+    post_only["winj_rate_sm3d"] = 9999.0
+    inj_pert = pd.concat([inj_pert, post_only], ignore_index=True)
+
+    fc_clean = _fit_predict_crmp_koval_open_loop(obs_df, inj_clean, t_cut, blind_days)
+    fc_pert = _fit_predict_crmp_koval_open_loop(obs_df, inj_pert, t_cut, blind_days)
+
+    pd.testing.assert_frame_equal(fc_clean, fc_pert, rtol=0.0, atol=0.0)
+    assert np.isfinite(fc_pert["oil_P50"].to_numpy()).all()
+    assert np.isfinite(fc_pert["wc_P50"].to_numpy()).all()
+
+    # Non-30d-aligned t_cut_days where t_cut_days > fut_bins[0]*30+15 (e.g. obs stops at 600, t_cut_days=650)
+    obs_gap = obs_df.loc[(obs_df["days"] <= 600.0) | (obs_df["days"] > 650.0)].copy()
+    inj_gap = inj_clean.loc[(inj_clean["days"] <= 600.0) | (inj_clean["days"] > 650.0)].copy()
+    blind_gap = np.array(sorted(obs_gap.loc[obs_gap["days"] > 650.0, "days"].unique()), dtype=np.float64)
+    fc_gap = _fit_predict_crmp_koval_open_loop(obs_gap, inj_gap, 650.0, blind_gap)
+    assert not fc_gap.empty
+    assert np.isfinite(fc_gap["oil_P50"].to_numpy()).all()
+    assert (fc_gap["oil_P50"] >= 0.0).all()
+    assert fc_gap["wc_P50"].between(0.0, 1.0).all()
+
+
+def test_egg_mode1_arps_dca_finite_dedup_polyfit_and_exp_overflow_guard():
+    from volve.egg_mode1 import _fit_predict_arps_dca
+
+    # 1. Valid clean exponential decline matches analytical log-linear math exactly.
+    t_clean = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], dtype=np.float64)
+    q0, d_rate = 500.0, -0.005
+    obs_valid = pd.DataFrame(
+        {
+            "well": ["PROD1"] * len(t_clean),
+            "days": t_clean,
+            "date": pd.Timestamp("2011-01-01") + pd.to_timedelta(t_clean, unit="D"),
+            "oil_rate_sm3d": q0 * np.exp(d_rate * (t_clean - t_clean[0])),
+            "wc_frac": np.clip(0.10 + 0.002 * (t_clean - t_clean[0]), 0.0, 1.0),
+        }
+    )
+    targ = np.array([70.0, 100.0], dtype=np.float64)
+    out_valid = _fit_predict_arps_dca(obs_valid, origin_days=60.0, target_days=targ, wells=("PROD1",))
+    expected_q = q0 * np.exp(d_rate * (targ - t_clean[0]))
+    np.testing.assert_allclose(out_valid["oil_P50"].to_numpy(), expected_q, rtol=1e-10, atol=1e-10)
+
+    # 2. Duplicate timestamps + NaN/Inf values do not raise RankWarning/LinAlgError or emit NaN/Inf.
+    obs_dirty = pd.DataFrame(
+        {
+            "well": ["PROD1"] * 7,
+            "days": [10.0, 10.0, 10.0, 10.0, 20.0, 30.0, 40.0],
+            "date": pd.Timestamp("2011-01-01") + pd.to_timedelta([10, 10, 10, 10, 20, 30, 40], unit="D"),
+            "oil_rate_sm3d": [100.0, np.inf, np.nan, 200.0, 180.0, -np.inf, 160.0],
+            "wc_frac": [0.2, np.nan, np.inf, 0.25, 0.30, np.nan, 0.35],
+        }
+    )
+    out_dirty = _fit_predict_arps_dca(obs_dirty, origin_days=40.0, target_days=targ, wells=("PROD1",))
+    assert np.isfinite(out_dirty["oil_P50"].to_numpy()).all()
+    assert (out_dirty["oil_P50"] >= 0.0).all()
+    assert np.isfinite(out_dirty["wc_P50"].to_numpy()).all()
+    assert out_dirty["wc_P50"].between(0.0, 1.0).all()
+
+    # 3. Steep negative slope evaluated far backward would overflow exp(>709) without clip guard.
+    t_late = np.array([40000.0, 40010.0, 40020.0, 40030.0], dtype=np.float64)
+    obs_overflow = pd.DataFrame(
+        {
+            "well": ["PROD1"] * 4,
+            "days": t_late,
+            "date": pd.Timestamp("2011-01-01") + pd.to_timedelta(t_late, unit="D"),
+            "oil_rate_sm3d": 500.0 * np.exp(-0.02 * (t_late - t_late[0])),
+            "wc_frac": [0.2, 0.22, 0.24, 0.26],
+        }
+    )
+    out_ovf = _fit_predict_arps_dca(
+        obs_overflow,
+        origin_days=40030.0,
+        target_days=np.array([0.0, 41000.0], dtype=np.float64),
+        wells=("PROD1",),
+    )
+    assert np.isfinite(out_ovf["oil_P50"].to_numpy()).all()
+    assert (out_ovf["oil_P50"] >= 0.0).all()

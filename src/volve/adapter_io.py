@@ -357,6 +357,8 @@ def load_field_csv(
     if wc_c is not None:
         wc_all = pd.to_numeric(raw_prod_in[wc_c], errors="coerce")
         wc_vals = wc_all.to_numpy(dtype=np.float64)
+        if bool(np.isinf(wc_vals).any()):
+            raise ValueError(f"Non-finite (Inf) value(s) detected in '{wc_c}' (count={int(np.isinf(wc_vals).sum())}).")
         bad_wc = np.isfinite(wc_vals) & ((wc_vals < 0.0) | (wc_vals > 1.0))
         if bool(bad_wc.any()):
             raise ValueError(
@@ -425,8 +427,17 @@ def load_field_csv(
             well_max_wi = wells_all.map(pre_wi_by_well).fillna(0.0)
             well_max_oil = wells_all.map(pre_oil_by_well).fillna(0.0)
         else:
-            well_max_wi = wi_clean.groupby(wells_all).transform("max")
-            well_max_oil = oil_clean.groupby(wells_all).transform("max")
+            order_df = pd.DataFrame(
+                {
+                    "_well": wells_all,
+                    "_date": dates_all,
+                    "_wi": wi_clean,
+                    "_oil": oil_clean,
+                },
+                index=raw_prod_in.index,
+            ).sort_values(["_well", "_date"], kind="mergesort")
+            well_max_wi = order_df.groupby("_well", sort=False)["_wi"].cummax().reindex(raw_prod_in.index)
+            well_max_oil = order_df.groupby("_well", sort=False)["_oil"].cummax().reindex(raw_prod_in.index)
         pure_inj_well = (well_max_wi > 0.0) & (well_max_oil <= 0.0)
         inj_mask = (pure_inj_well & (oil_clean <= 0.0)) | ((wi_clean > 0.0) & (oil_clean <= 0.0))
         prod_mask = ~inj_mask

@@ -57,33 +57,41 @@ def merge_horizon_benchmark_df(
     cfg: PipelineConfig,
 ) -> pd.DataFrame:
     """Replace only horizons present in `new_df` inside `existing_df` and annotate routing columns."""
-    new_h = set(pd.to_numeric(new_df["Horizon (days)"], errors="coerce").dropna().astype(int).tolist())
-    kept = existing_df[~pd.to_numeric(existing_df["Horizon (days)"], errors="coerce").isin(new_h)].copy()
+    new_h_num = pd.to_numeric(new_df["Horizon (days)"], errors="coerce")
+    new_valid = new_h_num.notna() & np.isfinite(new_h_num.to_numpy(dtype=np.float64))
+    new_clean = new_df.loc[new_valid].copy()
+    new_h = set(new_h_num.loc[new_valid].astype(int).tolist())
+
+    exist_h_num = pd.to_numeric(existing_df["Horizon (days)"], errors="coerce")
+    exist_valid = exist_h_num.notna() & np.isfinite(exist_h_num.to_numpy(dtype=np.float64))
+    kept_mask = exist_valid & ~exist_h_num.isin(new_h)
+    kept = existing_df.loc[kept_mask].copy()
     if len(kept) > 0:
+        kept_h_ints = exist_h_num.loc[kept_mask].astype(int).tolist()
         if "Config" not in kept.columns:
             kept.insert(
                 list(kept.columns).index("Scope") + 1 if "Scope" in kept.columns else len(kept.columns),
                 "Config",
-                [resolve_horizon_config(cfg, int(h))["config_label"] for h in kept["Horizon (days)"]],
+                [resolve_horizon_config(cfg, h)["config_label"] for h in kept_h_ints],
             )
         else:
             kept["Config"] = [
-                resolve_horizon_config(cfg, int(h))["config_label"] if pd.isna(c) else str(c)
-                for h, c in zip(kept["Horizon (days)"], kept["Config"], strict=True)
+                resolve_horizon_config(cfg, h)["config_label"] if pd.isna(c) else str(c)
+                for h, c in zip(kept_h_ints, kept["Config"], strict=True)
             ]
         if "Feature_Set" not in kept.columns:
             kept.insert(
                 list(kept.columns).index("Config") + 1,
                 "Feature_Set",
-                [resolve_horizon_config(cfg, int(h))["feature_set"] for h in kept["Horizon (days)"]],
+                [resolve_horizon_config(cfg, h)["feature_set"] for h in kept_h_ints],
             )
         else:
             kept["Feature_Set"] = [
-                resolve_horizon_config(cfg, int(h))["feature_set"] if pd.isna(f) else str(f)
-                for h, f in zip(kept["Horizon (days)"], kept["Feature_Set"], strict=True)
+                resolve_horizon_config(cfg, h)["feature_set"] if pd.isna(f) else str(f)
+                for h, f in zip(kept_h_ints, kept["Feature_Set"], strict=True)
             ]
 
-    merged = pd.concat([kept, new_df.copy()], ignore_index=True)
+    merged = pd.concat([kept, new_clean], ignore_index=True)
     scope_order = {"Continuous": 0, "All 5 wells": 1}
     merged["_h_sort"] = pd.to_numeric(merged["Horizon (days)"], errors="coerce").fillna(9999).astype(int)
     merged["_s_sort"] = merged["Scope"].astype(str).map(scope_order).fillna(99).astype(int)
@@ -591,8 +599,10 @@ def run_horizon_benchmark(
         ci_path = cfg.paths.tables_dir / "horizon_bootstrap_cis.csv"
         if merge_existing_ci and ci_path.exists():
             ci_old = pd.read_csv(ci_path)
-            new_hs = set(ci_new["Horizon (days)"].astype(int).tolist())
-            ci_kept = ci_old[~ci_old["Horizon (days)"].astype(int).isin(new_hs)].copy()
+            old_h_num = pd.to_numeric(ci_old["Horizon (days)"], errors="coerce")
+            old_valid = old_h_num.notna() & np.isfinite(old_h_num.to_numpy(dtype=np.float64))
+            new_hs = set(pd.to_numeric(ci_new["Horizon (days)"], errors="coerce").dropna().astype(int).tolist())
+            ci_kept = ci_old.loc[old_valid & ~old_h_num.isin(new_hs)].copy()
             ci_out = pd.concat([ci_kept, ci_new], ignore_index=True) if len(ci_kept) > 0 else ci_new
             ci_out = ci_out.sort_values(["Horizon (days)", "Scope", "Metric"]).reset_index(drop=True)
         else:
@@ -1027,6 +1037,8 @@ def generate_summary_report(cfg: PipelineConfig, out_path: Path) -> Path:
             ["git", "-C", str(cfg.paths.root), "rev-parse", "--abbrev-ref", "HEAD"],
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
         ).strip()
         if branch and branch not in {"HEAD", "main", "master", ver_label, f"{ver_label}-dev"}:

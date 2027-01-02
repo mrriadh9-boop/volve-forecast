@@ -248,9 +248,10 @@ def _fit_predict_crmp_koval_open_loop(
     trail = inj_pre.loc[(inj_pre["days"] > t_cut_days - 30.0) & (inj_pre["days"] <= t_cut_days)]
     if trail.empty:
         trail = inj_pre
-    frozen_inj_vals = {
-        w: float(trail.loc[trail["well"] == w, "winj_rate_sm3d"].mean()) for w in sorted(inj_df["well"].unique())
-    }
+    frozen_inj_vals: dict[str, float] = {}
+    for w in sorted(inj_pre["well"].unique()):
+        w_mean = trail.loc[trail["well"] == w, "winj_rate_sm3d"].mean()
+        frozen_inj_vals[w] = float(w_mean) if pd.notna(w_mean) and np.isfinite(w_mean) else 0.0
 
     last_bin = max(bin_to_ts)
     max_fut_bin = int(np.floor((float(np.max(blind_days)) - step_d + 1e-9) / 30.0))
@@ -320,6 +321,10 @@ def _fit_predict_crmp_koval_open_loop(
         )
         o_vals = np.concatenate([[anc_oil], fw["oil_rate_sim"].fillna(0.0).to_numpy(dtype=np.float64)])
         wc_vals = np.concatenate([[anc_wc], fw["wc_sim"].fillna(0.0).to_numpy(dtype=np.float64)])
+        order = np.argsort(fw_days, kind="mergesort")
+        fw_days = fw_days[order]
+        o_vals = o_vals[order]
+        wc_vals = wc_vals[order]
         o_interp = np.maximum(np.interp(blind_days, fw_days, o_vals), 0.0)
         wc_interp = np.clip(np.interp(blind_days, fw_days, wc_vals), 0.0, 1.0)
         for d, o_v, wc_v in zip(blind_days, o_interp, wc_interp, strict=True):
@@ -434,32 +439,58 @@ def _fit_predict_arps_dca(
     )
     rows: list[dict[str, Any]] = []
     for w in wells:
-        hist = obs_df.loc[(obs_df["well"] == w) & (obs_df["days"] > 0.0) & (obs_df["days"] <= origin_days)].sort_values(
-            "days"
+        days_num = obs_df["days"].to_numpy(dtype=np.float64)
+        hist = (
+            obs_df.loc[(obs_df["well"] == w) & np.isfinite(days_num) & (days_num > 0.0) & (days_num <= origin_days)]
+            .sort_values("days", kind="mergesort")
+            .drop_duplicates(subset=["days"], keep="last")
         )
         trail = hist.tail(min(len(hist), 36))
-        pos_oil = trail.loc[trail["oil_rate_sm3d"] > 1e-3]
-        t_all = trail["days"].to_numpy(dtype=np.float64)
-        wc_all = np.clip(trail["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
+        oil_arr = trail["oil_rate_sm3d"].to_numpy(dtype=np.float64)
+        pos_oil = trail.loc[np.isfinite(oil_arr) & (oil_arr > 1e-3)]
+        oil_finite = oil_arr[np.isfinite(oil_arr)]
 
         if len(pos_oil) >= 4:
             t_o = pos_oil["days"].to_numpy(dtype=np.float64)
             log_q = np.log(pos_oil["oil_rate_sm3d"].to_numpy(dtype=np.float64))
             dt_o = t_o - t_o[0]
-            slope, intercept = np.polyfit(dt_o, log_q, 1)
-            slope = float(np.clip(slope, -0.02, 0.0))
-            o_pred = np.maximum(np.exp(intercept + slope * (target_days - t_o[0])), 0.0)
-        elif not trail.empty:
-            o_pred = np.full_like(target_days, float(max(trail["oil_rate_sm3d"].median(), 0.0)), dtype=np.float64)
+            if float(np.ptp(dt_o)) > 1e-9:
+                slope, intercept = np.polyfit(dt_o, log_q, 1)
+                if np.isfinite(slope) and np.isfinite(intercept):
+                    slope = float(np.clip(slope, -0.02, 0.0))
+                    exp_arg = np.clip(intercept + slope * (target_days - t_o[0]), -500.0, 50.0)
+                    o_pred = np.maximum(np.exp(exp_arg), 0.0)
+                else:
+                    o_pred = np.full_like(
+                        target_days,
+                        float(max(np.median(oil_finite), 0.0)) if oil_finite.size > 0 else 0.0,
+                        dtype=np.float64,
+                    )
+            else:
+                o_pred = np.full_like(
+                    target_days,
+                    float(max(np.median(oil_finite), 0.0)) if oil_finite.size > 0 else 0.0,
+                    dtype=np.float64,
+                )
+        elif oil_finite.size > 0:
+            o_pred = np.full_like(target_days, float(max(np.median(oil_finite), 0.0)), dtype=np.float64)
         else:
             o_pred = np.zeros_like(target_days, dtype=np.float64)
 
-        if len(t_all) >= 4:
+        wc_raw = trail["wc_frac"].to_numpy(dtype=np.float64)
+        wc_valid = trail.loc[np.isfinite(wc_raw)]
+        t_all = wc_valid["days"].to_numpy(dtype=np.float64)
+        wc_all = np.clip(wc_valid["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
+
+        if len(t_all) >= 4 and float(np.ptp(t_all)) > 1e-9:
             dt_w = t_all - t_all[0]
             wc_slope, wc_int = np.polyfit(dt_w, wc_all, 1)
-            wc_slope = float(np.clip(wc_slope, 0.0, 0.005))
-            wc_pred = np.clip(wc_int + wc_slope * (target_days - t_all[0]), 0.0, 1.0)
-        elif not trail.empty:
+            if np.isfinite(wc_slope) and np.isfinite(wc_int):
+                wc_slope = float(np.clip(wc_slope, 0.0, 0.005))
+                wc_pred = np.clip(wc_int + wc_slope * (target_days - t_all[0]), 0.0, 1.0)
+            else:
+                wc_pred = np.full_like(target_days, float(np.median(wc_all)), dtype=np.float64)
+        elif wc_all.size > 0:
             wc_pred = np.full_like(target_days, float(np.median(wc_all)), dtype=np.float64)
         else:
             wc_pred = np.zeros_like(target_days, dtype=np.float64)

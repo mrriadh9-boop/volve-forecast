@@ -133,27 +133,49 @@ def _enforce_calibrated_non_crossing(df: pd.DataFrame) -> pd.DataFrame:
     """Enforce strict non-crossing and physical bounds on raw and calibrated quantiles."""
     out = df.copy()
     o_raw = np.sort(
-        np.clip(out[["oil_P90_low", "oil_P50_mid", "oil_P10_high"]].to_numpy(dtype=np.float64), 0.0, None),
+        np.clip(
+            np.nan_to_num(
+                out[["oil_P90_low", "oil_P50_mid", "oil_P10_high"]].to_numpy(dtype=np.float64),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            ),
+            0.0,
+            None,
+        ),
         axis=1,
     )
     out["oil_P90_low"], out["oil_P50_mid"], out["oil_P10_high"] = o_raw[:, 0], o_raw[:, 1], o_raw[:, 2]
 
     w_raw = np.sort(
-        np.clip(out[["wc_P90_low", "wc_P50_mid", "wc_P10_high"]].to_numpy(dtype=np.float64), 0.0, 1.0),
+        np.clip(
+            np.nan_to_num(
+                out[["wc_P90_low", "wc_P50_mid", "wc_P10_high"]].to_numpy(dtype=np.float64),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            ),
+            0.0,
+            1.0,
+        ),
         axis=1,
     )
     out["wc_P90_low"], out["wc_P50_mid"], out["wc_P10_high"] = w_raw[:, 0], w_raw[:, 1], w_raw[:, 2]
 
     if "oil_P90_cal" in out.columns and "oil_P10_cal" in out.columns:
         o50 = out["oil_P50_mid"].to_numpy(dtype=np.float64)
-        o90 = np.clip(np.minimum(out["oil_P90_cal"].to_numpy(dtype=np.float64), o50), 0.0, None)
-        o10 = np.maximum(out["oil_P10_cal"].to_numpy(dtype=np.float64), o50)
+        o90_in = np.nan_to_num(out["oil_P90_cal"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        o10_in = np.nan_to_num(out["oil_P10_cal"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        o90 = np.clip(np.minimum(o90_in, o50), 0.0, None)
+        o10 = np.maximum(o10_in, o50)
         out["oil_P90_cal"], out["oil_P10_cal"] = o90, o10
 
     if "wc_P90_cal" in out.columns and "wc_P10_cal" in out.columns:
         w50 = out["wc_P50_mid"].to_numpy(dtype=np.float64)
-        w90 = np.clip(np.minimum(out["wc_P90_cal"].to_numpy(dtype=np.float64), w50), 0.0, 1.0)
-        w10 = np.clip(np.maximum(out["wc_P10_cal"].to_numpy(dtype=np.float64), w50), 0.0, 1.0)
+        w90_in = np.nan_to_num(out["wc_P90_cal"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        w10_in = np.nan_to_num(out["wc_P10_cal"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        w90 = np.clip(np.minimum(w90_in, w50), 0.0, 1.0)
+        w10 = np.clip(np.maximum(w10_in, w50), 0.0, 1.0)
         out["wc_P90_cal"], out["wc_P10_cal"] = w90, w10
     return out
 
@@ -512,9 +534,13 @@ def _build_multiday_features(
         days = gw["days"].to_numpy(dtype=np.float64)
         d_idx = pd.DatetimeIndex(_as_dt64_ns(gw["date"]).to_numpy())
         dates = d_idx.to_numpy()
-        oil = np.maximum(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
-        wc = np.clip(gw["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
-        liq = np.maximum(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
+        oil = np.maximum(
+            np.nan_to_num(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+        )
+        wc = np.clip(np.nan_to_num(gw["wc_frac"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0, 1.0)
+        liq = np.maximum(
+            np.nan_to_num(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+        )
         dt_arr = gw["dt_days"].to_numpy(dtype=np.float64)
         inj_cur_arr = _align_series_causal(inj_total, d_idx)
         inj_r3_arr = _align_series_causal(inj_roll3, d_idx)
@@ -592,9 +618,13 @@ def _build_multiday_sequences(
         d_idx = pd.DatetimeIndex(_as_dt64_ns(gw["date"]).to_numpy())
         d_ts = [pd.Timestamp(x) for x in d_idx.to_numpy()]
         d_days = gw["days"].to_numpy(dtype=np.float64)
-        oil = np.maximum(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
-        wc = np.clip(gw["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
-        liq = np.maximum(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
+        oil = np.maximum(
+            np.nan_to_num(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+        )
+        wc = np.clip(np.nan_to_num(gw["wc_frac"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0, 1.0)
+        liq = np.maximum(
+            np.nan_to_num(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+        )
         inj = _align_series_causal(inj_total, d_idx)
         log_age = np.log1p(np.maximum(d_days, 0.0) / 365.0)
         per_well_mat[w] = np.column_stack([oil, wc, liq, inj, log_age])
@@ -664,12 +694,13 @@ def _train_predict_multiday_torch(
         tr_m = np.ones(n_all, dtype=bool)
         va_m = np.ones(n_all, dtype=bool)
 
-    seq_tr_raw = np.asarray(X_seq_tr[tr_m], dtype=np.float64)
+    seq_tr_raw = np.nan_to_num(np.asarray(X_seq_tr[tr_m], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    seq_va_raw = np.nan_to_num(np.asarray(X_seq_tr[va_m], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     seq_mu = np.mean(seq_tr_raw, axis=(0, 1), keepdims=True)
     seq_sd = np.maximum(np.std(seq_tr_raw, axis=(0, 1), keepdims=True), 1e-6)
 
-    st_tr_np = np.asarray(X_stat_tr[tr_m], dtype=np.float64).copy()
-    st_va_np = np.asarray(X_stat_tr[va_m], dtype=np.float64).copy()
+    st_tr_np = np.nan_to_num(np.asarray(X_stat_tr[tr_m], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    st_va_np = np.nan_to_num(np.asarray(X_stat_tr[va_m], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     c_mu = np.mean(st_tr_np[:, n_wells_oh:], axis=0, keepdims=True) if st_tr_np.shape[1] > n_wells_oh else None
     c_sd = (
         np.maximum(np.std(st_tr_np[:, n_wells_oh:], axis=0, keepdims=True), 1e-6)
@@ -677,15 +708,22 @@ def _train_predict_multiday_torch(
         else None
     )
     if c_mu is not None and c_sd is not None:
-        st_tr_np[:, n_wells_oh:] = (st_tr_np[:, n_wells_oh:] - c_mu) / c_sd
-        st_va_np[:, n_wells_oh:] = (st_va_np[:, n_wells_oh:] - c_mu) / c_sd
+        st_tr_np[:, n_wells_oh:] = np.nan_to_num(
+            (st_tr_np[:, n_wells_oh:] - c_mu) / c_sd, nan=0.0, posinf=0.0, neginf=0.0
+        )
+        st_va_np[:, n_wells_oh:] = np.nan_to_num(
+            (st_va_np[:, n_wells_oh:] - c_mu) / c_sd, nan=0.0, posinf=0.0, neginf=0.0
+        )
 
-    xs_tr = torch.tensor(((seq_tr_raw - seq_mu) / seq_sd).astype(np.float32), device=device)
+    xs_tr = torch.tensor(
+        np.nan_to_num((seq_tr_raw - seq_mu) / seq_sd, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        device=device,
+    )
     st_tr = torch.tensor(st_tr_np.astype(np.float32), device=device)
     yt_tr = torch.tensor(np.asarray(y_tr[tr_m], dtype=np.float32).reshape(-1), device=device)
 
     xs_va = torch.tensor(
-        ((np.asarray(X_seq_tr[va_m], dtype=np.float64) - seq_mu) / seq_sd).astype(np.float32),
+        np.nan_to_num((seq_va_raw - seq_mu) / seq_sd, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
         device=device,
     )
     st_va = torch.tensor(st_va_np.astype(np.float32), device=device)
@@ -713,6 +751,7 @@ def _train_predict_multiday_torch(
     n_tr = int(xs_tr.shape[0])
     bs = max(2, int(batch_size))
     gen = torch.Generator(device=device).manual_seed(int(seed))
+    init_state: dict[str, torch.Tensor] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_val = float("inf")
     best_state: dict[str, torch.Tensor] | None = None
     bad_epochs = 0
@@ -721,6 +760,7 @@ def _train_predict_multiday_torch(
         for _ in range(max(int(max_epochs), 1)):
             model.train()
             perm = torch.randperm(n_tr, generator=gen, device=device)
+            non_finite_batch = False
             for start in range(0, n_tr, bs):
                 idx = perm[start : start + bs]
                 if is_conv and idx.numel() == 1 and start > 0:
@@ -728,14 +768,21 @@ def _train_predict_multiday_torch(
                 opt.zero_grad(set_to_none=True)
                 pred = model(xs_tr[idx], st_tr[idx])
                 loss = pinball_loss(pred, yt_tr[idx], qs).mean()
+                if not torch.isfinite(loss):
+                    non_finite_batch = True
+                    break
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
+            if non_finite_batch:
+                break
 
             model.eval()
             with torch.no_grad():
                 vpred = model(xs_va, st_va)
                 vloss = float(pinball_loss(vpred, yt_va, qs).mean().item())
+            if not np.isfinite(vloss):
+                break
             sched.step(vloss)
             if vloss < best_val - 1e-7:
                 best_val = vloss
@@ -746,19 +793,21 @@ def _train_predict_multiday_torch(
                 if bad_epochs >= int(patience):
                     break
 
-        if best_state is not None:
-            model.load_state_dict(best_state)
+        model.load_state_dict(best_state if best_state is not None else init_state)
         model.eval()
         outputs: list[np.ndarray] = []
         with torch.no_grad():
             for x_ev, s_ev in zip(X_seq_eval_list, X_stat_eval_list, strict=True):
+                x_ev_raw = np.nan_to_num(np.asarray(x_ev, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
                 xs_ev = torch.tensor(
-                    ((np.asarray(x_ev, dtype=np.float64) - seq_mu) / seq_sd).astype(np.float32),
+                    np.nan_to_num((x_ev_raw - seq_mu) / seq_sd, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
                     device=device,
                 )
-                s_np = np.asarray(s_ev, dtype=np.float64).copy()
+                s_np = np.nan_to_num(np.asarray(s_ev, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
                 if c_mu is not None and c_sd is not None:
-                    s_np[:, n_wells_oh:] = (s_np[:, n_wells_oh:] - c_mu) / c_sd
+                    s_np[:, n_wells_oh:] = np.nan_to_num(
+                        (s_np[:, n_wells_oh:] - c_mu) / c_sd, nan=0.0, posinf=0.0, neginf=0.0
+                    )
                 st_ev = torch.tensor(s_np.astype(np.float32), device=device)
                 outputs.append(model(xs_ev, st_ev).cpu().numpy())
     finally:
@@ -1052,12 +1101,12 @@ def _run_multiday_forecast(
             ob_ev: np.ndarray,
             wb_ev: np.ndarray,
         ) -> tuple[np.ndarray, np.ndarray]:
-            X_fit = df_fit[feat_cols].to_numpy(dtype=np.float64).copy()
-            X_ev = df_ev[feat_cols].to_numpy(dtype=np.float64).copy()
+            X_fit = np.nan_to_num(df_fit[feat_cols].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+            X_ev = np.nan_to_num(df_ev[feat_cols].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
             mu = np.mean(X_fit[:, 1:], axis=0, keepdims=True)
             sd = np.maximum(np.std(X_fit[:, 1:], axis=0, keepdims=True), 1e-6)
-            X_fit[:, 1:] = (X_fit[:, 1:] - mu) / sd
-            X_ev[:, 1:] = (X_ev[:, 1:] - mu) / sd
+            X_fit[:, 1:] = np.nan_to_num((X_fit[:, 1:] - mu) / sd, nan=0.0, posinf=0.0, neginf=0.0)
+            X_ev[:, 1:] = np.nan_to_num((X_ev[:, 1:] - mu) / sd, nan=0.0, posinf=0.0, neginf=0.0)
             min_leaf = max(5, min(20, len(df_fit) // 10))
             oq = np.zeros((len(df_ev), 3), dtype=np.float64)
             wq = np.zeros((len(df_ev), 3), dtype=np.float64)

@@ -824,3 +824,127 @@ def test_dynamic_oil_log_floor_and_stripper_well_mc():
     res_egg = _portfolio_mc_bands(egg_strip, oof_df=None, n_paths=500, seed=42)
     egg_expected = 0.4 * 100.0 / 1000.0
     assert abs(res_egg["mc_cum_oil_p50_ksm3"] - egg_expected) / egg_expected < 0.05
+
+
+def test_conformal_quantile_filters_non_finite_and_preserves_valid_math():
+    from volve.cqr import conformal_quantile
+
+    valid = np.array([0.1, 0.2, 0.3, 0.4, 0.5], dtype=np.float64)
+    dirty = np.array([0.1, np.nan, 0.2, np.inf, 0.3, -np.inf, 0.4, 0.5], dtype=np.float64)
+
+    q_valid = conformal_quantile(valid, 0.20)
+    q_dirty = conformal_quantile(dirty, 0.20)
+    assert np.isfinite(q_dirty)
+    assert q_dirty == pytest.approx(q_valid, rel=0.0, abs=0.0)
+    assert conformal_quantile(np.array([np.nan, np.inf, -np.inf]), 0.20) == 0.0
+
+
+def test_select_calendar_mc_method_guards_nan_scores_as_inf():
+    from volve.calendar_mc import select_calendar_mc_method
+
+    # NaN cov placed first alphabetically so unguarded min() would wrongly pick it.
+    df_nan_cov = pd.DataFrame(
+        [
+            {
+                "Uptime Method": "markov_turnaround",
+                "MC Cov 80 (%)": np.nan,
+                "MC Winkler (kSm3)": 50.0,
+                "Mean P50 Drift (%)": 0.5,
+            },
+            {
+                "Uptime Method": "moving_block_uptime",
+                "MC Cov 80 (%)": 76.0,
+                "MC Winkler (kSm3)": 95.0,
+                "Mean P50 Drift (%)": 0.5,
+            },
+        ]
+    )
+    assert select_calendar_mc_method(df_nan_cov) == "moving_block_uptime"
+
+    # Equal cov, NaN winkler placed first -> finite winkler must win.
+    df_nan_winkler = pd.DataFrame(
+        [
+            {
+                "Uptime Method": "markov_turnaround",
+                "MC Cov 80 (%)": 78.0,
+                "MC Winkler (kSm3)": np.nan,
+                "Mean P50 Drift (%)": 0.5,
+            },
+            {
+                "Uptime Method": "moving_block_uptime",
+                "MC Cov 80 (%)": 78.0,
+                "MC Winkler (kSm3)": 110.0,
+                "Mean P50 Drift (%)": 0.5,
+            },
+        ]
+    )
+    assert select_calendar_mc_method(df_nan_winkler) == "moving_block_uptime"
+
+    # All methods non-finite -> default_method fallback.
+    df_all_nan = pd.DataFrame(
+        [
+            {
+                "Uptime Method": "markov_turnaround",
+                "MC Cov 80 (%)": np.nan,
+                "MC Winkler (kSm3)": np.nan,
+                "Mean P50 Drift (%)": np.nan,
+            },
+            {
+                "Uptime Method": "moving_block_uptime",
+                "MC Cov 80 (%)": np.nan,
+                "MC Winkler (kSm3)": np.nan,
+                "Mean P50 Drift (%)": np.nan,
+            },
+        ]
+    )
+    assert select_calendar_mc_method(df_all_nan, default_method="moving_block_uptime") == "moving_block_uptime"
+
+
+def test_validate_calendar_mc_non_causal_excludes_full_window(monkeypatch: pytest.MonkeyPatch):
+    from volve import calendar_mc as cmc
+
+    oof_rt, oof_up, _ = _make_coupled_calendar_frames(seed=303)
+    observed_fit_ranges: list[tuple[pd.Timestamp, pd.Timestamp, set[pd.Timestamp], set[pd.Timestamp]]] = []
+
+    orig_fit_up = cmc.fit_uptime_stochastic_model
+    orig_fit_rt = cmc.fit_residual_correlation_model
+    orig_sim = cmc.simulate_coupled_calendar_oil
+
+    last_fit_up_dates: set[pd.Timestamp] = set()
+    last_fit_rt_dates: set[pd.Timestamp] = set()
+
+    def _spy_fit_up(df: pd.DataFrame, *args: object, **kwargs: object):
+        nonlocal last_fit_up_dates
+        last_fit_up_dates = set(pd.to_datetime(df["target_date"]))
+        return orig_fit_up(df, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_fit_rt(df: pd.DataFrame, *args: object, **kwargs: object):
+        nonlocal last_fit_rt_dates
+        last_fit_rt_dates = set(pd.to_datetime(df["target_date"]))
+        return orig_fit_rt(df, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_sim(win_df: pd.DataFrame, *args: object, **kwargs: object):
+        wd = pd.to_datetime(win_df["target_date"])
+        observed_fit_ranges.append((wd.min(), wd.max(), set(last_fit_up_dates), set(last_fit_rt_dates)))
+        return orig_sim(win_df, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cmc, "fit_uptime_stochastic_model", _spy_fit_up)
+    monkeypatch.setattr(cmc, "fit_residual_correlation_model", _spy_fit_rt)
+    monkeypatch.setattr(cmc, "simulate_coupled_calendar_oil", _spy_sim)
+
+    val_df, _ = cmc.validate_calendar_mc_calibration(
+        oof_up,
+        oof_rate_df=oof_rt,
+        window_days=(30,),
+        step_days=45,
+        n_sims=40,
+        seed=42,
+        uptime_methods=("moving_block_uptime",),
+        causal_only=False,
+    )
+    assert len(val_df) == 1
+    assert len(observed_fit_ranges) >= 2
+    for st, en, up_dates, rt_dates in observed_fit_ranges:
+        win_dates = set(pd.date_range(st, en, freq="D"))
+        assert win_dates.isdisjoint(up_dates), f"Non-causal uptime fit leaked dates inside [{st}, {en}]"
+        assert win_dates.isdisjoint(rt_dates), f"Non-causal rate fit leaked dates inside [{st}, {en}]"

@@ -946,3 +946,71 @@ class TestEclipseParserEdgeCases:
             dt.date(2005, 7, 26),
         ]
         assert info_edge["missing_includes"] == []
+
+
+# ===========================================================================
+# 4. backtest.py Edge Cases
+# ===========================================================================
+
+
+class TestBacktestEdgeCases:
+    """Tests for NaN horizon dropping and UTF-8 git subprocess handling in ``backtest.py``."""
+
+    def test_merge_horizon_benchmark_drops_nan_and_non_numeric_horizons(self) -> None:
+        from volve.backtest import merge_horizon_benchmark_df
+        from volve.config import PipelineConfig
+
+        cfg = PipelineConfig()
+        existing_dirty = pd.DataFrame(
+            {
+                "Horizon (days)": [7, np.nan, "bad", np.inf, 30],
+                "Scope": ["Continuous", "Continuous", "All 5 wells", "Continuous", "Continuous"],
+                "Oil Blend (%)": [10.0, 99.0, 88.0, 77.0, 15.0],
+            }
+        )
+        new_dirty = pd.DataFrame(
+            {
+                "Horizon (days)": [30, np.nan],
+                "Scope": ["Continuous", "Continuous"],
+                "Config": ["v3_h30", "bad"],
+                "Feature_Set": ["v3_crm_physics", "v1_baseline"],
+                "Oil Blend (%)": [12.5, 50.0],
+            }
+        )
+        merged = merge_horizon_benchmark_df(existing_dirty, new_dirty, cfg)
+        assert merged["Horizon (days)"].astype(int).tolist() == [7, 30]
+        assert merged.loc[merged["Horizon (days)"].astype(int) == 30, "Oil Blend (%)"].iloc[0] == pytest.approx(12.5)
+        assert merged["Config"].notna().all()
+        assert merged["Feature_Set"].notna().all()
+
+        # Preserves exact valid-input merge behavior.
+        existing_clean = existing_dirty.iloc[[0, 4]].reset_index(drop=True)
+        new_clean = new_dirty.iloc[[0]].reset_index(drop=True)
+        merged_clean = merge_horizon_benchmark_df(existing_clean, new_clean, cfg)
+        pd.testing.assert_frame_equal(merged, merged_clean)
+
+    def test_generate_summary_report_git_subprocess_uses_utf8(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import subprocess
+
+        from volve.backtest import generate_summary_report
+        from volve.config import PipelineConfig
+
+        captured_kwargs: dict[str, object] = {}
+
+        def _fake_check_output(cmd: list[str], **kwargs: object) -> str:
+            captured_kwargs.update(kwargs)
+            return "fix/sm³-guard\n"
+
+        monkeypatch.setattr(subprocess, "check_output", _fake_check_output)
+        cfg = PipelineConfig()
+        cfg.paths.root = tmp_path
+        cfg.paths.tables_dir = tmp_path / "tables"
+        cfg.paths.tables_dir.mkdir(parents=True, exist_ok=True)
+        out_md = tmp_path / "summary.md"
+
+        generate_summary_report(cfg, out_md)
+        assert captured_kwargs.get("encoding") == "utf-8"
+        text = out_md.read_text(encoding="utf-8")
+        assert "fix/sm³-guard" in text

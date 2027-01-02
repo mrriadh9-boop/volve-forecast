@@ -15,6 +15,7 @@ MC_SIGMA_CLIP_Z: float = 2.75  # max_sig_hi=0.909 (> Volve max 0.836), max_sig_l
 def conformal_quantile(scores: np.ndarray, alpha_eff: float) -> float:
     """Finite-sample conformal quantile (Romano et al., 2019)."""
     arr = np.asarray(scores, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
     n = len(arr)
     if n == 0:
         return 0.0
