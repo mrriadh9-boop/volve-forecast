@@ -1899,3 +1899,21 @@ def test_s3_norne_trailing_same_line_control_after_slash_caught(tmp_path: Path) 
     )
     with pytest.raises(ValueError, match="WCONPROD"):
         verify_deck_zero_leakage(tampered, "oracle_inj_bhp", ctrl, t_cut=dt.date(2005, 9, 1))
+
+
+def test_b1_dates_explicit_time_of_day_followed_by_tstep_fails_midnight_cutoff(tmp_path: Path) -> None:
+    """DATES 2 'JAN' 2005 12:00:00 / / + TSTEP 1 / reaches 2005-01-03 12:00:00 and fails Jan 3 midnight cutoff."""
+    from volve.opm_norne import _audit_pre_tcut_include
+
+    inc = tmp_path / "dates_noon_tstep.inc"
+    inc.write_text("DATES 2 'JAN' 2005 12:00:00 / /\nTSTEP 1 /\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="2005-01-03T12:00:00"):
+        _audit_pre_tcut_include(inc, t_cut_d=dt.date(2005, 1, 3), first_post_date=dt.date(2005, 1, 4))
+
+    deck = tmp_path / "DATES_NOON.DATA"
+    deck.write_text(
+        "RUNSPEC\nSTART 1 'JAN' 2005 /\nSCHEDULE\nDATES 2 'JAN' 2005 12:00:00 / /\nTSTEP 1 /\nEND\n",
+        encoding="utf-8",
+    )
+    info = parse_norne_schedule_dates_and_wells(deck, t_cut=dt.date(2005, 1, 3))
+    assert info["report_datetimes"] == [dt.datetime(2005, 1, 2, 12, 0), dt.datetime(2005, 1, 3, 12, 0)]

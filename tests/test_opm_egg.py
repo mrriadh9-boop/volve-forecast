@@ -976,3 +976,38 @@ def test_b2_egg_counterfactual_validates_carried_freeze_without_post_wconinje(tm
     assert rep_ok["max_block_total_sm3d"] == pytest.approx(80.0)
     assert rep_ok["min_rate_sm3d"] == pytest.approx(80.0)
     assert rep_ok["max_rate_sm3d"] == pytest.approx(80.0)
+
+
+def test_b2_egg_counterfactual_re_feeds_same_line_wconinje_after_tstep_slash(tmp_path):
+    """Same-line WCONINJE 999 Sm3/d after TSTEP 1 / must be re-fed and fail an 80 Sm3/d capacity check."""
+    from volve.opm_egg import verify_counterfactual_deck_causality
+
+    base = _write_minimal_base_deck(tmp_path / "BASE_TSTEP_SL.DATA")
+    inj_one = ("INJECT1",)
+    sched = generate_egg_injection_schedule(
+        total_days=180, step_days=10, change_interval_days=60, seed=3, injectors=inj_one
+    )
+    sched.loc[(sched["days"] > 70) & (sched["days"] <= 100), "INJECT1"] = 80.0
+    ref_deck = tmp_path / "ref_tstep_sl.DATA"
+    build_egg_realization_deck(
+        base, "PERM1_ECL.INC", ref_deck, sched, t_cut_days=100, frozen_post_tcut=True, injectors=inj_one
+    )
+    pre_part, post_part = ref_deck.read_text(encoding="utf-8").split(POST_TCUT_FORECAST_MARKER, 1)
+
+    smuggled_tstep = tmp_path / "cf_tstep_same_line_999.DATA"
+    smuggled_tstep.write_text(
+        pre_part
+        + POST_TCUT_FORECAST_MARKER
+        + "\nTSTEP 1 / WCONINJE 'INJECT1' 'WATER' 'OPEN' 'RATE' 999 1* 500 / /\n"
+        + post_part,
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match=r"999\.000 exceeds capacity 80\.000"):
+        verify_counterfactual_deck_causality(
+            smuggled_tstep,
+            ref_deck,
+            total_inj_cap_sm3d=80.0,
+            inj_max_sm3d=1000.0,
+            injectors=inj_one,
+            equality_total_inj=True,
+        )

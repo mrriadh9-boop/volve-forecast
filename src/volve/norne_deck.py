@@ -29,6 +29,7 @@ from volve.eclipse_parser import (
     find_unquoted_slash,
     format_eclipse_date,
     parse_eclipse_date,
+    parse_eclipse_datetime,
     read_single_record_with_trailing,
     resolve_include_path,
     split_keyword_line,
@@ -167,12 +168,11 @@ def parse_norne_schedule_dates_and_wells(
 
             if kw == "DATES":
                 for rec in scan.read_block(inline_rest)[0]:
-                    d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))
-                    if d is not None:
-                        cur_dt = dt.datetime.combine(d, dt.time.min)
-                        state["dates"].append(d)
+                    cur_dt = parse_eclipse_datetime(tokenize_record(rec, expand_value_repeats=True))
+                    if cur_dt is not None:
+                        state["dates"].append(cur_dt.date())
                         state["report_datetimes"].append(cur_dt)
-                        state["current_date"] = d
+                        state["current_date"] = cur_dt.date()
                         state["current_dt"] = cur_dt
                 continue
 
@@ -880,31 +880,27 @@ def _build_pre_tcut_schedule_lines(
                 recs, _ = scan.read_block(inline_rest)
                 kept_before: list[str] = []
                 for rec_txt in recs:
-                    d = parse_eclipse_date(tokenize_record(rec_txt, expand_value_repeats=True))
-                    if d is None:
+                    cur_dt = parse_eclipse_datetime(tokenize_record(rec_txt, expand_value_repeats=True))
+                    if cur_dt is None:
                         continue
-                    if (
-                        inject_rptrst_from_date is not None
-                        and not state["rptrst_injected"]
-                        and d >= inject_rptrst_from_date
-                    ):
+                    if rptrst_dt is not None and not state["rptrst_injected"] and cur_dt >= rptrst_dt:
                         if kept_before:
                             out_lines.extend(["DATES", *[f"  {r} /" for r in kept_before], "/"])
                             kept_before = []
                         out_lines.extend(["", "RPTRST", "  BASIC=2 /", ""])
                         state["rptrst_injected"] = True
-                    if truncate_at_tcut and d >= t_cut_d:
-                        if d == t_cut_d:
+                    if truncate_at_tcut and cur_dt >= t_cut_dt:
+                        if cur_dt == t_cut_dt:
                             kept_before.append(rec_txt)
-                            state["current_date"] = d
-                            state["current_dt"] = dt.datetime.combine(d, dt.time.min)
+                            state["current_date"] = cur_dt.date()
+                            state["current_dt"] = cur_dt
                         if kept_before:
                             out_lines.extend(["DATES", *[f"  {r} /" for r in kept_before], "/"])
                         state["stopped"] = True
                         return
                     kept_before.append(rec_txt)
-                    state["current_date"] = d
-                    state["current_dt"] = dt.datetime.combine(d, dt.time.min)
+                    state["current_date"] = cur_dt.date()
+                    state["current_dt"] = cur_dt
                 if kept_before:
                     out_lines.extend(["DATES", *[f"  {r} /" for r in kept_before], "/"])
                 continue
@@ -1241,18 +1237,22 @@ def _audit_pre_tcut_include(
             seen_any_date = True
             trailing_kws_after_last_date = []
             for rec in scan.read_block(inline_rest)[0]:
-                d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))
-                if d is None:
+                cur_dt = parse_eclipse_datetime(tokenize_record(rec, expand_value_repeats=True))
+                if cur_dt is None:
                     continue
-                current_dt = dt.datetime.combine(d, dt.time.min)
-                if t_cut_d is not None:
-                    if d > t_cut_d:
-                        raise ValueError(f"Post-T_cut date {d} (> {t_cut_d}) found in pre-T_cut include {inc_path}.")
-                    if d == t_cut_d:
+                current_dt = cur_dt
+                if t_cut_dt is not None:
+                    if cur_dt > t_cut_dt:
+                        raise ValueError(
+                            f"Post-T_cut date {cur_dt.isoformat()} (> {t_cut_dt.isoformat()}) "
+                            f"found in pre-T_cut include {inc_path}."
+                        )
+                    if cur_dt == t_cut_dt:
                         reached_tcut = True
-                elif first_post_date is not None and d >= first_post_date:
+                elif first_post_date is not None and cur_dt >= dt.datetime.combine(first_post_date, dt.time.min):
                     raise ValueError(
-                        f"Post-T_cut date {d} (>= {first_post_date}) found in pre-T_cut include {inc_path}."
+                        f"Post-T_cut date {cur_dt.isoformat()} (>= {first_post_date}) "
+                        f"found in pre-T_cut include {inc_path}."
                     )
             continue
         if kw == "TSTEP":

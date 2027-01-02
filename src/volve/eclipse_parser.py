@@ -398,6 +398,24 @@ def parse_eclipse_date(tokens: Sequence[str | None]) -> dt.date | None:
         return None
 
 
+def parse_eclipse_datetime(tokens: Sequence[str | None]) -> dt.datetime | None:
+    """Parse Eclipse ``DATES`` tokens including optional 4th ``HH:MM:SS`` time-of-day."""
+    d = parse_eclipse_date(tokens)
+    if d is None:
+        return None
+    clean = [t for t in tokens if t is not None]
+    if len(clean) >= 4:
+        m = re.fullmatch(r"(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?", str(clean[3]).strip())
+        if m is None:
+            return None
+        microsecond = int((m.group(4) or "0")[:6].ljust(6, "0"))
+        try:
+            return dt.datetime(d.year, d.month, d.day, int(m.group(1)), int(m.group(2)), int(m.group(3)), microsecond)
+        except ValueError:
+            return None
+    return dt.datetime.combine(d, dt.time.min)
+
+
 def _safe_float(token: str | None) -> float | None:
     if token is None:
         return None

@@ -938,6 +938,10 @@ def verify_counterfactual_deck_causality(
                                 f"for injector {w_name} in {p}."
                             )
                         active_rates[w_name] = rate_val
+        elif kw_pre == "DATES":
+            pre_scan.read_block(inline_pre)
+        elif kw_pre == "TSTEP":
+            pre_scan.read_single(inline_pre)
 
     n_blocks = 0
     max_block_total = 0.0
@@ -1011,6 +1015,8 @@ def verify_counterfactual_deck_causality(
                 validated_since_marker = True
             if kw == "DATES":
                 post_scan.read_block(inline_rest)
+            else:
+                post_scan.read_single(inline_rest)
 
     if not validated_since_marker:
         _validate_active_rates("Carried pre-T_cut")
