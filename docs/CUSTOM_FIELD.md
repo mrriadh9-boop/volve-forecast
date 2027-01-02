@@ -1,4 +1,4 @@
-# Bring Your Own Field Guide (`v1.0.0`)
+# Bring Your Own Field Guide
 
 [Docs Index](README.md) · [Results](RESULTS.md) · [Architecture](ARCHITECTURE.md) · [Decisions](DECISIONS.md)
 
@@ -46,7 +46,7 @@ Column matching is case-insensitive and can be overridden explicitly via CLI fla
 ### Optional Sensors, Cadence Detection & Pre-Cutoff Causality
 
 - **Missing optional sensors:** Missing `bhp`, `whp`, `wht`, `choke`, or `dp_choke` columns are filled with `NaN` without warnings; missing `on_stream_hrs` defaults to `24.0` on active (`oil > 0`) rows and `0.0` otherwise. Sensorless fields run without dropping rows.
-- **Cadence detection:** Median positive per-well date spacing is inferred from timestamps (`step_days <= 1.5` routes to `"daily"`; larger intervals such as 10-day or monthly reports route to `"multi_day"`).
+- **Cadence detection:** Median positive per-well date spacing is inferred from timestamps (`step_days <= 1.5` routes to `"daily"`; larger intervals such as 10-day or monthly reports route to `"multi_day"`). When `cutoff_date` is supplied, inference prefers strictly pre-cutoff spacings (`date < cutoff_date`) and falls back to all dates only if no positive pre-cutoff interval exists.
 - **Fail-fast validation:** Unparseable dates, empty producer tables, duplicate `(well, date)` keys, negative rates/volumes, or out-of-range `water_cut` (`< 0` or `> 1`) raise a clear `ValueError`.
 - **Pre-cutoff causality:** All scalers, CRMP/Koval/Gentil-WOR physics fits, feature-set selection, model training, and CQR + ACI warmup residuals are computed strictly before `cutoff_date`. Multi-day injector alignment uses backward-only forward-fill (`.ffill().fillna(0.0)`), never look-ahead backfill.
 

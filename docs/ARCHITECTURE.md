@@ -17,7 +17,7 @@ Module map for `src/volve/`. See [RESULTS.md](RESULTS.md) for benchmark results,
 ├── models/         # Cached checkpoints and scalers (gitignored)
 ├── CITATION.cff    # Citation metadata
 ├── LICENSE         # MIT License for source code
-└── pyproject.toml  # Package metadata (v1.0.0)
+└── pyproject.toml  # Package metadata
 ```
 
 ## Layers
