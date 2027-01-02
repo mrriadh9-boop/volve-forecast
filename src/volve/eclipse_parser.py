@@ -185,11 +185,29 @@ def read_single_record(
     return " ".join(buf).strip(), i
 
 
-def iter_records(lines: Sequence[str], start_idx: int):
+def iter_records(lines: Sequence[str], start_idx: int, inline_rest: str = ""):
     """Yield quote-aware slash-terminated records until an empty ``/`` terminator."""
     buf: list[str] = []
     i = start_idx
     n = len(lines)
+
+    if inline_rest:
+        raw = strip_eclipse_comment(inline_rest).strip()
+        if raw:
+            slash_idx = find_unquoted_slash(raw)
+            while slash_idx != -1:
+                before = raw[:slash_idx]
+                after = raw[slash_idx + 1 :]
+                chunk = (" ".join(buf) + " " + before).strip()
+                buf = []
+                if not chunk:
+                    return i
+                yield chunk
+                raw = after.strip()
+                slash_idx = find_unquoted_slash(raw)
+            if raw:
+                buf.append(raw)
+
     while i < n:
         raw = strip_eclipse_comment(lines[i]).strip()
         i += 1
@@ -211,19 +229,39 @@ def iter_records(lines: Sequence[str], start_idx: int):
     return i
 
 
-def tokenize_record(text: str) -> list[str | None]:
-    """Tokenize an Eclipse record preserving single-quoted strings and expanding ``N*`` defaults."""
-    raw_tokens = re.findall(r"'[^']*'|\S+", text)
+def tokenize_record(text: str, *, expand_value_repeats: bool = False) -> list[str | None]:
+    """Tokenize an Eclipse record preserving single-quoted strings and expanding defaults.
+
+    Always expands bare ``*`` and ``N*`` default tokens to ``None`` entries. When
+    ``expand_value_repeats=True``, also expands ``N*val`` (including quoted values such
+    as ``2*'OPEN'`` or ``2*'WELL A'``) without expanding quoted literals like ``'2*10'``.
+    Defaults to ``expand_value_repeats=False`` for backward compatibility and literal
+    path handling.
+    """
+    raw_tokens = re.findall(r"\d+\*'[^']*'|'[^']*'|\S+", text)
     out: list[str | None] = []
     for tok in raw_tokens:
-        if tok.startswith("'") and tok.endswith("'"):
+        if len(tok) >= 2 and tok.startswith("'") and tok.endswith("'"):
             out.append(tok[1:-1].strip())
+        elif tok == "*":
+            out.append(None)
         else:
-            m = re.fullmatch(r"(\d+)\*", tok)
-            if m:
-                out.extend([None] * int(m.group(1)))
-            else:
-                out.append(tok)
+            m_def = re.fullmatch(r"(\d+)\*", tok)
+            if m_def:
+                out.extend([None] * int(m_def.group(1)))
+                continue
+            if expand_value_repeats:
+                m_rep = re.fullmatch(r"(\d+)\*(.+)", tok)
+                if m_rep:
+                    cnt = int(m_rep.group(1))
+                    val_raw = m_rep.group(2)
+                    if len(val_raw) >= 2 and val_raw.startswith("'") and val_raw.endswith("'"):
+                        val = val_raw[1:-1].strip()
+                    else:
+                        val = val_raw
+                    out.extend([val] * cnt)
+                    continue
+            out.append(tok)
     return out
 
 
@@ -259,8 +297,13 @@ def parse_eclipse_date(tokens: Sequence[str | None]) -> dt.date | None:
 def _safe_float(token: str | None) -> float | None:
     if token is None:
         return None
+    s = str(token).strip()
+    if not s:
+        return None
+    if "d" in s or "D" in s:
+        s = re.sub(r"(?<=\d|\.)[dD](?=[+-]?\d)", "e", s)
     try:
-        val = float(token)
+        val = float(s)
         return val if math.isfinite(val) else None
     except (ValueError, TypeError):
         return None
@@ -295,13 +338,41 @@ def resolve_include_path(
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
-    target_lower = inc_clean.lower().lstrip("./")
+    norm_inc = inc_clean
+    while norm_inc.startswith("./"):
+        norm_inc = norm_inc[2:]
+    target_lower = norm_inc.lower()
     if not target_lower:
         return None
     for base in (current_file.parent, deck_root):
         if not base.is_dir():
             continue
-        for p in base.rglob("*"):
+        if norm_inc.startswith("../"):
+            cur = base.resolve()
+            matched = True
+            for part in norm_inc.split("/"):
+                if not part or part == ".":
+                    continue
+                if part == "..":
+                    cur = cur.parent
+                    continue
+                exact = cur / part
+                if exact.exists():
+                    cur = exact
+                    continue
+                if not cur.is_dir():
+                    matched = False
+                    break
+                part_low = part.lower()
+                hit = next((c for c in sorted(cur.iterdir()) if c.name.lower() == part_low), None)
+                if hit is None:
+                    matched = False
+                    break
+                cur = hit
+            if matched and cur.is_file():
+                return cur.resolve()
+            continue
+        for p in sorted(base.rglob("*")):
             if p.is_file() and str(p.relative_to(base)).replace("\\", "/").lower() == target_lower:
                 return p.resolve()
     return None

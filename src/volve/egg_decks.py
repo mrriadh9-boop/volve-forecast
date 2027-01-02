@@ -19,6 +19,8 @@ import pandas as pd
 from volve.eclipse_parser import (
     FORBIDDEN_POST_TCUT_KEYWORDS,
     POST_TCUT_FORECAST_MARKER,
+    _safe_float,
+    find_unquoted_slash,
     format_eclipse_date,
     iter_records,
     read_single_record,
@@ -351,7 +353,12 @@ def _format_perm_include_line(perm_include_path: Path | str, base_path: Path | N
 def _extract_inline_rest(raw_line: str) -> str:
     cleaned = strip_eclipse_comment(raw_line).strip()
     parts = cleaned.split(None, 1)
-    return parts[1] if len(parts) > 1 else ""
+    if not parts:
+        return ""
+    inline_rest = parts[1] if len(parts) > 1 else ""
+    if parts[0].endswith("/"):
+        inline_rest = "/" + (" " + inline_rest if inline_rest else "")
+    return inline_rest
 
 
 def _extract_existing_schedule_well_blocks(
@@ -437,9 +444,17 @@ def _format_summary_keyword_lines(keyword: str) -> list[str]:
 
 
 def _is_perm_include_target(line: str) -> bool:
-    """Return True if a GRID INCLUDE body line references a ``PERM*`` or ``mDARCY*`` file."""
-    cleaned = strip_eclipse_comment(line).strip().upper()
-    return ("PERM" in cleaned) or ("MDARCY" in cleaned)
+    """Return True if a GRID INCLUDE target basename references ``PERM*`` or ``mDARCY*``."""
+    cleaned = strip_eclipse_comment(line).strip()
+    if not cleaned:
+        return False
+    toks = tokenize_record(cleaned.rstrip("/").strip())
+    raw_target = str(toks[0]).strip() if toks and toks[0] is not None else cleaned
+    raw_target = raw_target.strip().strip("'").rstrip("/\\")
+    if not raw_target:
+        return False
+    basename = re.split(r"[/\\]", raw_target)[-1].upper()
+    return ("PERM" in basename) or ("MDARCY" in basename)
 
 
 def build_egg_realization_deck(
@@ -465,7 +480,7 @@ def build_egg_realization_deck(
     else:
         raise FileNotFoundError(f"Base Egg deck not found: {base_path}")
 
-    sched = schedule_df.copy().sort_values("days").reset_index(drop=True)
+    sched = schedule_df.copy().sort_values("days", kind="mergesort").reset_index(drop=True)
     if "days" not in sched.columns or "date" not in sched.columns:
         raise ValueError("schedule_df must contain 'days' and 'date' columns.")
     if sched.empty:
@@ -482,12 +497,13 @@ def build_egg_realization_deck(
     i_scan = 0
     n_raw = len(raw_lines)
     while i_scan < n_raw:
-        kw_s = _extract_keyword(raw_lines[i_scan])
+        raw_scan = raw_lines[i_scan]
+        kw_s = _extract_keyword(raw_scan)
         i_scan += 1
         if kw_s == "SCHEDULE":
             break
         if kw_s == "PATHS":
-            gen = iter_records(raw_lines, i_scan)
+            gen = iter_records(raw_lines, i_scan, inline_rest=_extract_inline_rest(raw_scan))
             try:
                 while True:
                     toks = tokenize_record(next(gen))
@@ -706,23 +722,27 @@ def verify_egg_deck_zero_leakage(
     post_lines = lines[marker_idx + 1 :]
     forbidden_found: list[tuple[int, str]] = []
     n_post_dates = 0
-    in_dates = False
     banned = set(_EGG_FORBIDDEN_POST_TCUT) if frozen_post_tcut else set(FORBIDDEN_POST_TCUT_KEYWORDS)
 
-    for rel_i, raw in enumerate(post_lines):
+    i = 0
+    n_post = len(post_lines)
+    while i < n_post:
+        raw = post_lines[i]
+        line_no = marker_idx + 2 + i
+        i += 1
         kw = _extract_keyword(raw)
         if kw == "DATES":
-            in_dates = True
-            continue
-        if in_dates:
-            stripped = strip_eclipse_comment(raw).strip()
-            if stripped == "/":
-                in_dates = False
-            elif stripped:
-                n_post_dates += 1
+            inline_rest = _extract_inline_rest(raw)
+            gen = iter_records(post_lines, i, inline_rest=inline_rest)
+            try:
+                while True:
+                    next(gen)
+                    n_post_dates += 1
+            except StopIteration as stop:
+                i = stop.value
             continue
         if kw in banned:
-            forbidden_found.append((marker_idx + 2 + rel_i, kw))
+            forbidden_found.append((line_no, kw))
 
     if forbidden_found:
         details = ", ".join(f"line {ln}: {kw}" for ln, kw in forbidden_found[:10])
@@ -738,24 +758,83 @@ def verify_egg_deck_zero_leakage(
     }
 
 
+def _is_pure_wconinje_tail(tail: Sequence[str]) -> bool:
+    """Return True iff ``tail`` contains solely a single closed ``WCONINJE`` block (plus blanks/comments)."""
+    n = len(tail)
+    i = 0
+    while i < n and not strip_eclipse_comment(tail[i]).strip():
+        i += 1
+    if i >= n:
+        return False
+    first_raw = tail[i]
+    if _extract_keyword(first_raw) != "WCONINJE":
+        return False
+    inline_rest = _extract_inline_rest(first_raw)
+
+    buf: list[str] = []
+    closed = False
+
+    def _consume_segment(seg: str) -> tuple[bool, bool, str]:
+        nonlocal buf
+        raw_seg = strip_eclipse_comment(seg).strip()
+        if not raw_seg:
+            return True, False, ""
+        slash_idx = find_unquoted_slash(raw_seg)
+        if slash_idx == -1 and not buf and re.fullmatch(r"[A-Z][A-Z0-9_]*", raw_seg.upper()):
+            return False, False, ""
+        while slash_idx != -1:
+            before = raw_seg[:slash_idx]
+            after = raw_seg[slash_idx + 1 :]
+            chunk = (" ".join(buf) + " " + before).strip()
+            buf = []
+            if not chunk:
+                return True, True, after.strip()
+            raw_seg = after.strip()
+            slash_idx = find_unquoted_slash(raw_seg)
+        if raw_seg:
+            buf.append(raw_seg)
+        return True, False, ""
+
+    i += 1
+    if inline_rest:
+        ok, closed, leftover = _consume_segment(inline_rest)
+        if not ok or (closed and leftover):
+            return False
+    while not closed and i < n:
+        ok, closed, leftover = _consume_segment(tail[i])
+        i += 1
+        if not ok or (closed and leftover):
+            return False
+    if not closed:
+        return False
+    while i < n:
+        if strip_eclipse_comment(tail[i]).strip():
+            return False
+        i += 1
+    return True
+
+
 def _strip_trailing_pre_marker_freeze(pre_lines: Sequence[str]) -> list[str]:
-    """Drop trailing WCONINJE block emitted after the last DATES block before POST_TCUT_FORECAST_MARKER."""
+    """Drop trailing pure ``WCONINJE`` block emitted after the last ``DATES`` block before marker."""
     lines = [ln.rstrip() for ln in pre_lines]
     while lines and not lines[-1].strip():
         lines.pop()
-    last_dates_slash = -1
-    in_dates = False
-    for idx, raw in enumerate(lines):
-        kw = _extract_keyword(raw)
-        if kw == "DATES":
-            in_dates = True
-        elif in_dates and strip_eclipse_comment(raw).strip() == "/":
-            last_dates_slash = idx
-            in_dates = False
-    if last_dates_slash >= 0 and last_dates_slash + 1 < len(lines):
-        tail = lines[last_dates_slash + 1 :]
-        if any(_extract_keyword(ln) == "WCONINJE" for ln in tail):
-            lines = lines[: last_dates_slash + 1]
+    last_dates_end = -1
+    idx = 0
+    n_lines = len(lines)
+    while idx < n_lines:
+        raw = lines[idx]
+        idx += 1
+        if _extract_keyword(raw) == "DATES":
+            gen = iter_records(lines, idx, inline_rest=_extract_inline_rest(raw))
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as stop:
+                idx = stop.value
+            last_dates_end = idx
+    if last_dates_end >= 0 and last_dates_end < len(lines) and _is_pure_wconinje_tail(lines[last_dates_end:]):
+        lines = lines[:last_dates_end]
     while lines and not lines[-1].strip():
         lines.pop()
     return lines
@@ -775,12 +854,12 @@ def build_egg_counterfactual_deck(
 ) -> Path:
     """Build an Eclipse ``.DATA`` deck with identical pre-``T_cut`` history and counterfactual post-``T_cut`` rates."""
     pre_sched = pre_tcut_schedule_df.loc[pre_tcut_schedule_df["days"] <= float(t_cut_days)].copy()
-    pre_sched = pre_sched.sort_values("days").reset_index(drop=True)
+    pre_sched = pre_sched.sort_values("days", kind="mergesort").reset_index(drop=True)
     if pre_sched.empty:
         raise ValueError(f"pre_tcut_schedule_df has no rows with days <= t_cut_days={t_cut_days}.")
 
     post_sched = post_tcut_rates_df.loc[post_tcut_rates_df["days"] > float(t_cut_days)].copy()
-    post_sched = post_sched.sort_values("days").reset_index(drop=True)
+    post_sched = post_sched.sort_values("days", kind="mergesort").reset_index(drop=True)
     if post_sched.empty:
         raise ValueError(f"post_tcut_rates_df has no rows with days > t_cut_days={t_cut_days}.")
     for inj in injectors:
@@ -870,22 +949,22 @@ def verify_counterfactual_deck_causality(
     j = 0
     n_pre = len(pre_lines)
     while j < n_pre:
-        kw_pre = _extract_keyword(pre_lines[j])
+        raw_pre = pre_lines[j]
+        kw_pre = _extract_keyword(raw_pre)
         j += 1
         if kw_pre == "WCONINJE":
-            while j < n_pre:
-                ln = pre_lines[j]
-                j += 1
-                cleaned = strip_eclipse_comment(ln).strip()
-                if not cleaned:
-                    continue
-                if cleaned == "/":
-                    break
-                toks = tokenize_record(cleaned)
-                if len(toks) >= 5 and toks[0] is not None and toks[4] is not None:
-                    w_name = str(toks[0]).strip().upper()
-                    if w_name in inj_set:
-                        active_rates[w_name] = float(toks[4])
+            gen = iter_records(pre_lines, j, inline_rest=_extract_inline_rest(raw_pre))
+            try:
+                while True:
+                    toks = tokenize_record(next(gen), expand_value_repeats=True)
+                    if len(toks) >= 5 and toks[0] is not None:
+                        rate_val = _safe_float(toks[4])
+                        if rate_val is not None:
+                            w_name = str(toks[0]).strip().upper()
+                            if w_name in inj_set:
+                                active_rates[w_name] = rate_val
+            except StopIteration as stop:
+                j = stop.value
     n_blocks = 0
     max_block_total = 0.0
     min_rate_seen = float("inf")
@@ -902,28 +981,26 @@ def verify_counterfactual_deck_causality(
         if kw == "WCONINJE":
             n_blocks += 1
             block_rates: dict[str, float] = {}
-            while i < n_post:
-                ln = post_lines[i]
-                i += 1
-                cleaned = strip_eclipse_comment(ln).strip()
-                if not cleaned:
-                    continue
-                if cleaned == "/":
-                    break
-                toks = tokenize_record(cleaned)
-                if len(toks) >= 5 and toks[0] is not None and toks[4] is not None:
-                    w_name = str(toks[0]).strip().upper()
-                    rate = float(toks[4])
-                    if w_name in inj_set:
-                        if rate < float(inj_min_sm3d) - float(tol) or rate > float(inj_max_sm3d) + float(tol):
-                            raise AssertionError(
-                                f"Post-T_cut injector {w_name} rate {rate:.3f} outside bounds "
-                                f"[{inj_min_sm3d}, {inj_max_sm3d}] (tol={tol})."
-                            )
-                        block_rates[w_name] = rate
-                        active_rates[w_name] = rate
-                        min_rate_seen = min(min_rate_seen, rate)
-                        max_rate_seen = max(max_rate_seen, rate)
+            gen = iter_records(post_lines, i, inline_rest=_extract_inline_rest(raw))
+            try:
+                while True:
+                    toks = tokenize_record(next(gen), expand_value_repeats=True)
+                    if len(toks) >= 5 and toks[0] is not None:
+                        rate = _safe_float(toks[4])
+                        if rate is not None:
+                            w_name = str(toks[0]).strip().upper()
+                            if w_name in inj_set:
+                                if rate < float(inj_min_sm3d) - float(tol) or rate > float(inj_max_sm3d) + float(tol):
+                                    raise AssertionError(
+                                        f"Post-T_cut injector {w_name} rate {rate:.3f} outside bounds "
+                                        f"[{inj_min_sm3d}, {inj_max_sm3d}] (tol={tol})."
+                                    )
+                                block_rates[w_name] = rate
+                                active_rates[w_name] = rate
+                                min_rate_seen = min(min_rate_seen, rate)
+                                max_rate_seen = max(max_rate_seen, rate)
+            except StopIteration as stop:
+                i = stop.value
             if block_rates:
                 tot_rate = float(sum(active_rates.values()))
                 max_block_total = max(max_block_total, tot_rate)
@@ -971,7 +1048,7 @@ def evaluate_egg_counterfactual_policies(
 
     def _compute_totals(df: pd.DataFrame) -> dict[str, float]:
         days, _ = _summary_days_and_dates(df)
-        order = np.argsort(days)
+        order = np.argsort(days, kind="mergesort")
         d = days[order]
         dt_arr = np.zeros_like(d, dtype=np.float64)
         if len(d) > 1:
@@ -1029,8 +1106,13 @@ def evaluate_egg_counterfactual_policies(
     rows: list[dict[str, Any]] = []
     for name, df in policy_summaries.items():
         cur = _compute_totals(df)
+        if not np.isfinite(cur["pre_oil_ksm3"]) or not np.isfinite(base_t["pre_oil_ksm3"]):
+            raise AssertionError(
+                f"Pre-T_cut cumulative oil conservation violated for policy {name!r}: "
+                f"non-finite pre-T_cut cumulative oil (policy={cur['pre_oil_ksm3']}, baseline={base_t['pre_oil_ksm3']})."
+            )
         drift = abs(cur["pre_oil_ksm3"] - base_t["pre_oil_ksm3"])
-        if drift > 1e-3:
+        if not np.isfinite(drift) or drift > 1e-3:
             raise AssertionError(
                 f"Pre-T_cut cumulative oil conservation violated for policy {name!r}: "
                 f"drift={drift:.6f} kSm3 > 1e-3 kSm3."
