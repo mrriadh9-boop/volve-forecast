@@ -758,6 +758,32 @@ def verify_egg_deck_zero_leakage(
     }
 
 
+_WCONINJE_VALID_FLUIDS = frozenset({"WATER", "GAS", "OIL", "STEAM", "SOLVENT", "WAT"})
+_WCONINJE_VALID_STATUSES = frozenset({"OPEN", "STOP", "SHUT", "AUTO"})
+_WCONINJE_VALID_MODES = frozenset({"RATE", "RESV", "BHP", "THP", "GRUP"})
+
+
+def _is_valid_wconinje_record(chunk: str) -> bool:
+    """Return True iff ``chunk`` is a demonstrably pure, quoted-well ``WCONINJE`` data record."""
+    rec = chunk.strip()
+    if not rec:
+        return False
+    # Require a properly closed non-empty single-quoted well name so unquoted keyword-led
+    # records (e.g. ``WCONPROD 'P1' 'SHUT'``, ``WELOPEN ...``, ``INCLUDE ...``) never pass.
+    if re.match(r"^'[^']+'(?:\s|$)", rec) is None:
+        return False
+    toks = tokenize_record(rec, expand_value_repeats=True)
+    if len(toks) < 2 or not toks[0] or toks[1] is None:
+        return False
+    if str(toks[1]).upper() not in _WCONINJE_VALID_FLUIDS:
+        return False
+    if len(toks) > 2 and toks[2] is not None and str(toks[2]).upper() not in _WCONINJE_VALID_STATUSES:
+        return False
+    if len(toks) > 3 and toks[3] is not None and str(toks[3]).upper() not in _WCONINJE_VALID_MODES:
+        return False
+    return all(num_tok is None or _safe_float(num_tok) is not None for num_tok in toks[4:])
+
+
 def _is_pure_wconinje_tail(tail: Sequence[str]) -> bool:
     """Return True iff ``tail`` contains solely a single closed ``WCONINJE`` block (plus blanks/comments)."""
     n = len(tail)
@@ -773,14 +799,15 @@ def _is_pure_wconinje_tail(tail: Sequence[str]) -> bool:
 
     buf: list[str] = []
     closed = False
+    n_records = 0
 
     def _consume_segment(seg: str) -> tuple[bool, bool, str]:
-        nonlocal buf
+        nonlocal buf, n_records
         raw_seg = strip_eclipse_comment(seg).strip()
         if not raw_seg:
             return True, False, ""
         slash_idx = find_unquoted_slash(raw_seg)
-        if slash_idx == -1 and not buf and re.fullmatch(r"[A-Z][A-Z0-9_]*", raw_seg.upper()):
+        if not buf and not raw_seg.startswith("'") and not raw_seg.startswith("/"):
             return False, False, ""
         while slash_idx != -1:
             before = raw_seg[:slash_idx]
@@ -789,7 +816,12 @@ def _is_pure_wconinje_tail(tail: Sequence[str]) -> bool:
             buf = []
             if not chunk:
                 return True, True, after.strip()
+            if not _is_valid_wconinje_record(chunk):
+                return False, False, ""
+            n_records += 1
             raw_seg = after.strip()
+            if raw_seg and not raw_seg.startswith("'") and not raw_seg.startswith("/"):
+                return False, False, ""
             slash_idx = find_unquoted_slash(raw_seg)
         if raw_seg:
             buf.append(raw_seg)
@@ -805,7 +837,7 @@ def _is_pure_wconinje_tail(tail: Sequence[str]) -> bool:
         i += 1
         if not ok or (closed and leftover):
             return False
-    if not closed:
+    if not closed or n_records == 0:
         return False
     while i < n:
         if strip_eclipse_comment(tail[i]).strip():
@@ -958,11 +990,15 @@ def verify_counterfactual_deck_causality(
                 while True:
                     toks = tokenize_record(next(gen), expand_value_repeats=True)
                     if len(toks) >= 5 and toks[0] is not None:
-                        rate_val = _safe_float(toks[4])
-                        if rate_val is not None:
-                            w_name = str(toks[0]).strip().upper()
-                            if w_name in inj_set:
-                                active_rates[w_name] = rate_val
+                        w_name = str(toks[0]).strip().upper()
+                        if w_name in inj_set and toks[4] is not None:
+                            rate_val = _safe_float(toks[4])
+                            if rate_val is None:
+                                raise AssertionError(
+                                    f"Invalid or non-finite pre-T_cut WCONINJE rate {toks[4]!r} "
+                                    f"for injector {w_name} in {p}."
+                                )
+                            active_rates[w_name] = rate_val
             except StopIteration as stop:
                 j = stop.value
     n_blocks = 0
@@ -986,19 +1022,23 @@ def verify_counterfactual_deck_causality(
                 while True:
                     toks = tokenize_record(next(gen), expand_value_repeats=True)
                     if len(toks) >= 5 and toks[0] is not None:
-                        rate = _safe_float(toks[4])
-                        if rate is not None:
-                            w_name = str(toks[0]).strip().upper()
-                            if w_name in inj_set:
-                                if rate < float(inj_min_sm3d) - float(tol) or rate > float(inj_max_sm3d) + float(tol):
-                                    raise AssertionError(
-                                        f"Post-T_cut injector {w_name} rate {rate:.3f} outside bounds "
-                                        f"[{inj_min_sm3d}, {inj_max_sm3d}] (tol={tol})."
-                                    )
-                                block_rates[w_name] = rate
-                                active_rates[w_name] = rate
-                                min_rate_seen = min(min_rate_seen, rate)
-                                max_rate_seen = max(max_rate_seen, rate)
+                        w_name = str(toks[0]).strip().upper()
+                        if w_name in inj_set and toks[4] is not None:
+                            rate = _safe_float(toks[4])
+                            if rate is None:
+                                raise AssertionError(
+                                    f"Invalid or non-finite post-T_cut WCONINJE rate {toks[4]!r} "
+                                    f"for injector {w_name} in {p}."
+                                )
+                            if rate < float(inj_min_sm3d) - float(tol) or rate > float(inj_max_sm3d) + float(tol):
+                                raise AssertionError(
+                                    f"Post-T_cut injector {w_name} rate {rate:.3f} outside bounds "
+                                    f"[{inj_min_sm3d}, {inj_max_sm3d}] (tol={tol})."
+                                )
+                            block_rates[w_name] = rate
+                            active_rates[w_name] = rate
+                            min_rate_seen = min(min_rate_seen, rate)
+                            max_rate_seen = max(max_rate_seen, rate)
             except StopIteration as stop:
                 i = stop.value
             if block_rates:

@@ -620,7 +620,55 @@ def test_egg_strip_trailing_pre_marker_freeze_pure_wconinje_only(tmp_path):
     ]
     assert _strip_trailing_pre_marker_freeze(unclosed) == unclosed
 
-    # End-to-end: smuggling WCONPROD + WCONINJE before marker MUST fail verify_counterfactual_deck_causality.
+    # Unclosed WCONINJE followed by inline keyword records MUST NOT be stripped.
+    for inline_kw_tail in (
+        ["WCONPROD 'P1' 'SHUT' / /"],
+        ["WELOPEN 'PROD1' 'SHUT' / /"],
+        ["WCONHIST 'PROD1' 'OPEN' 'ORAT' 500 / /"],
+        ["INCLUDE 'evil.inc' /", "/"],
+        ["INCLUDE 'evil.inc' / /"],
+    ):
+        mixed_inline = [
+            "DATES 1 'MAR' 2010 / /",
+            "WCONINJE",
+            "  'INJECT1' 'WATER' 'OPEN' 'RATE' 80.000 1* 500.0 /",
+            *inline_kw_tail,
+        ]
+        assert _strip_trailing_pre_marker_freeze(mixed_inline) == mixed_inline
+
+    # Same-line keyword smuggling after a valid WCONINJE record MUST NOT be stripped.
+    same_line_smuggle = [
+        "DATES 1 'MAR' 2010 / /",
+        "WCONINJE",
+        "  'INJECT1' 'WATER' 'OPEN' 'RATE' 80.000 1* 500.0 / WCONPROD 'P1' 'SHUT' / /",
+    ]
+    assert _strip_trailing_pre_marker_freeze(same_line_smuggle) == same_line_smuggle
+
+    # Positive: valid inline WCONINJE and valid quoted well names (even matching keyword names) ARE stripped.
+    inline_pure = [
+        "DATES 1 'MAR' 2010 / /",
+        "WCONINJE 'INJECT1' 'WATER' 'OPEN' 'RATE' 80.000 1* 500.0 / /",
+    ]
+    assert _strip_trailing_pre_marker_freeze(inline_pure) == ["DATES 1 'MAR' 2010 / /"]
+
+    quoted_kw_well = [
+        "DATES 1 'MAR' 2010 / /",
+        "WCONINJE",
+        "  'WCONPROD' 'WATER' 'OPEN' 'RATE' 80.000 1* 500.0 /",
+        "/",
+    ]
+    assert _strip_trailing_pre_marker_freeze(quoted_kw_well) == ["DATES 1 'MAR' 2010 / /"]
+
+    multiline_rec = [
+        "DATES 1 'MAR' 2010 / /",
+        "WCONINJE",
+        "  'INJECT1' 'WATER' 'OPEN'",
+        "  'RATE' 80.000 1* 500.0 /",
+        "/",
+    ]
+    assert _strip_trailing_pre_marker_freeze(multiline_rec) == ["DATES 1 'MAR' 2010 / /"]
+
+    # End-to-end: smuggling WCONPROD + WCONINJE or unclosed WCONINJE + inline WCONPROD MUST fail causality check.
     base = _write_minimal_base_deck(tmp_path / "BASE_MIX.DATA")
     inj_sub = ("INJECT1", "INJECT2")
     sched = generate_egg_injection_schedule(
@@ -642,6 +690,22 @@ def test_egg_strip_trailing_pre_marker_freeze_pure_wconinje_only(tmp_path):
     )
     with pytest.raises(AssertionError, match="Pre-T_cut deck mismatch"):
         verify_counterfactual_deck_causality(smuggled, ref_deck, total_inj_cap_sm3d=240.0, injectors=inj_sub)
+
+    unclosed_inline_smuggle = tmp_path / "unclosed_inline_smuggle.DATA"
+    ref_pre_part, ref_post_part = ref_txt.split(POST_TCUT_FORECAST_MARKER, 1)
+    idx_last_slash = ref_pre_part.rfind("\n/")
+    assert idx_last_slash != -1
+    unclosed_pre = (
+        ref_pre_part[:idx_last_slash] + "\nWCONPROD 'PROD1' 'SHUT' / /\n" + ref_pre_part[idx_last_slash + 2 :]
+    )
+    unclosed_inline_smuggle.write_text(
+        unclosed_pre + POST_TCUT_FORECAST_MARKER + ref_post_part,
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="Pre-T_cut deck mismatch"):
+        verify_counterfactual_deck_causality(
+            unclosed_inline_smuggle, ref_deck, total_inj_cap_sm3d=240.0, injectors=inj_sub
+        )
 
 
 def test_egg_counterfactual_verifier_inline_and_repeat_wconinje(tmp_path):
@@ -679,6 +743,67 @@ def test_egg_counterfactual_verifier_inline_and_repeat_wconinje(tmp_path):
     # Exceeding cap with repeat syntax MUST still fail.
     with pytest.raises(AssertionError, match="exceeds capacity"):
         verify_counterfactual_deck_causality(cf_ok, ref_deck, total_inj_cap_sm3d=150.0, injectors=inj_sub)
+
+
+def test_egg_counterfactual_verifier_rejects_malformed_and_nonfinite_explicit_rates(tmp_path):
+    """verify_counterfactual_deck_causality fails closed on invalid/non-finite explicit WCONINJE rates."""
+    from volve.opm_egg import verify_counterfactual_deck_causality
+
+    base = _write_minimal_base_deck(tmp_path / "BASE_BAD_RATE.DATA")
+    inj_one = ("INJECT1",)
+    sched = generate_egg_injection_schedule(
+        total_days=180, step_days=10, change_interval_days=60, seed=3, injectors=inj_one
+    )
+    sched.loc[(sched["days"] > 70) & (sched["days"] <= 100), "INJECT1"] = 80.0
+    ref_deck = tmp_path / "ref_one.DATA"
+    build_egg_realization_deck(
+        base, "PERM1_ECL.INC", ref_deck, sched, t_cut_days=100, frozen_post_tcut=True, injectors=inj_one
+    )
+    ref_txt = ref_deck.read_text(encoding="utf-8")
+
+    # Post-marker multiline explicit invalid/non-finite rate MUST fail closed even with equality_total_inj=True.
+    for bad_tok in ("inf", "-inf", "NaN", "BAD", "1D+999", "2*inf", "2*1D+999"):
+        cf_bad = tmp_path / f"cf_post_bad_{bad_tok.replace('+', 'p').replace('*', 'x')}.DATA"
+        cf_bad.write_text(
+            ref_txt.replace(
+                POST_TCUT_FORECAST_MARKER,
+                POST_TCUT_FORECAST_MARKER + f"\nWCONINJE\n  'INJECT1' 'WATER' 'OPEN' 'RATE' {bad_tok} 1* 500 /\n/",
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(AssertionError, match="Invalid or non-finite post-T_cut WCONINJE rate"):
+            verify_counterfactual_deck_causality(
+                cf_bad, ref_deck, total_inj_cap_sm3d=80.0, injectors=inj_one, equality_total_inj=True
+            )
+
+    # Pre-marker invalid explicit rate (carried into active_rates) MUST also fail closed.
+    pre_part, post_part = ref_txt.split(POST_TCUT_FORECAST_MARKER, 1)
+    for bad_tok in ("inf", "-inf", "NaN", "BAD", "1D+999"):
+        bad_pre = pre_part.replace("'RATE' 80.000", f"'RATE' {bad_tok}", 1)
+        assert bad_pre != pre_part
+        bad_ref = tmp_path / f"ref_pre_bad_{bad_tok.replace('+', 'p')}.DATA"
+        bad_ref.write_text(bad_pre + POST_TCUT_FORECAST_MARKER + post_part, encoding="utf-8")
+        with pytest.raises(AssertionError, match="Invalid or non-finite pre-T_cut WCONINJE rate"):
+            verify_counterfactual_deck_causality(
+                bad_ref, bad_ref, total_inj_cap_sm3d=80.0, injectors=inj_one, equality_total_inj=True
+            )
+
+    # Valid default/other-mode (BHP control with defaulted 1* rate) + finite Fortran value still passes.
+    cf_bhp = tmp_path / "cf_bhp_default_rate.DATA"
+    cf_bhp.write_text(
+        ref_txt.replace(
+            POST_TCUT_FORECAST_MARKER,
+            POST_TCUT_FORECAST_MARKER
+            + "\nWCONINJE\n  'INJECT1' 'WATER' 'OPEN' 'BHP' 1* 1* 450.0 /\n/"
+            + "\nWCONINJE\n  'INJECT1' 'WATER' 'OPEN' 'RATE' 8.0D+01 1* 500.0 /\n/",
+        ),
+        encoding="utf-8",
+    )
+    rep_ok = verify_counterfactual_deck_causality(
+        cf_bhp, ref_deck, total_inj_cap_sm3d=80.0, injectors=inj_one, equality_total_inj=True
+    )
+    assert rep_ok["ok"] is True
+    assert rep_ok["max_block_total_sm3d"] == pytest.approx(80.0)
 
 
 def test_egg_counterfactual_eval_stable_mergesort_and_rejects_nonfinite_drift():
