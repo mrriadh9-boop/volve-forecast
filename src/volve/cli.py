@@ -156,7 +156,7 @@ def _run_forecast_cli(argv: list[str]) -> None:
         bhp_col=args.bhp_col,
         excluded_producers=tuple(args.exclude_well or ()),
     )
-    dataset = load_field_csv(args.csv, injectors_csv=args.injectors_csv, schema=schema)
+    dataset = load_field_csv(args.csv, injectors_csv=args.injectors_csv, schema=schema, cutoff_date=args.cutoff)
     cfg = FieldForecastConfig(
         cutoff_date=args.cutoff,
         val_start=args.val_start,
@@ -274,7 +274,7 @@ def _run_optimize_cli(argv: list[str]) -> None:
         water_inj_col=args.inj_col,
         role_col=args.role_col,
     )
-    dataset = load_field_csv(args.csv, injectors_csv=args.injectors_csv, schema=schema)
+    dataset = load_field_csv(args.csv, injectors_csv=args.injectors_csv, schema=schema, cutoff_date=args.cutoff)
     cfg = OptimizationConfig(
         horizon_days=int(args.horizon),
         step_days=float(dataset.step_days),

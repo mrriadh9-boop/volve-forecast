@@ -304,6 +304,7 @@ def predict_chronos3_rolling(
     keep_final_step_only: bool = True,
     freq: str | None = None,
     min_context_steps: int = 3,
+    seed: int = 42,
 ) -> pd.DataFrame:
     """Run strictly zero-future-leakage rolling forecasts with ``Chronos3Pipeline.predict_df``.
 
@@ -325,6 +326,8 @@ def predict_chronos3_rolling(
     q_list = sorted(float(q) for q in quantiles)
     if len(q_list) != 3:
         raise ValueError(f"Expected 3 quantile levels (e.g. (0.1, 0.5, 0.9)), got {q_list}.")
+
+    from volve.config import seed_everything
 
     step_offset = pd.tseries.frequencies.to_offset(freq) if freq is not None else None
     pipe = pipeline if pipeline is not None else load_chronos3_pipeline(model_id=model_id, device=device)
@@ -361,6 +364,7 @@ def predict_chronos3_rolling(
             continue
 
         # Strictly NO future_df passed to Chronos3Pipeline.predict_df.
+        seed_everything(int(seed), deterministic=True)
         raw_oil = pipe.predict_df(
             ctx_oil,
             prediction_length=int(horizon_steps),

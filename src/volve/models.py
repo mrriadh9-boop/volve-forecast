@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
+import tempfile
 import time
 import warnings
 from collections.abc import Sequence
@@ -529,6 +531,11 @@ def train_torch_model(
                         .item()
                     )
 
+            if not np.isfinite(vloss):
+                bad_epochs += 1
+                if bad_epochs >= es_pat:
+                    break
+                continue
             sched.step(vloss)
             if vloss < best_val:
                 best_val = vloss
@@ -582,24 +589,15 @@ def predict_torch_model(
                 dout = model(dx, ds)
             empty = np.empty((0, *dout.shape[1:]), dtype=np.float32)
         return empty, 0.0
-    is_conv = any(isinstance(mod, nn.Conv1d) for mod in model.modules())
-    use_cudnn_toggle = bool(is_conv and device.type == "cuda" and torch.cuda.is_available())
-    prev_det = torch.backends.cudnn.deterministic if use_cudnn_toggle else None
     preds = []
     t0 = time.perf_counter()
-    try:
-        if use_cudnn_toggle:
-            torch.backends.cudnn.deterministic = False
-        with torch.no_grad():
-            for i in range(0, len(X_seq), batch_size):
-                bx = torch.from_numpy(np.ascontiguousarray(X_seq[i : i + batch_size], dtype=np.float32)).to(device)
-                bs = torch.from_numpy(np.ascontiguousarray(static_all[i : i + batch_size], dtype=np.float32)).to(device)
-                preds.append(model(bx, bs).float().cpu().numpy())
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-    finally:
-        if use_cudnn_toggle and prev_det is not None:
-            torch.backends.cudnn.deterministic = prev_det
+    with torch.no_grad():
+        for i in range(0, len(X_seq), batch_size):
+            bx = torch.from_numpy(np.ascontiguousarray(X_seq[i : i + batch_size], dtype=np.float32)).to(device)
+            bs = torch.from_numpy(np.ascontiguousarray(static_all[i : i + batch_size], dtype=np.float32)).to(device)
+            preds.append(model(bx, bs).float().cpu().numpy())
+    if device.type == "cuda":
+        torch.cuda.synchronize()
     latency_ms = (time.perf_counter() - t0) * 1000.0
     return np.concatenate(preds, axis=0), latency_ms
 
@@ -609,14 +607,31 @@ def save_torch_checkpoint(
     path: Path | str,
     metadata: dict[str, Any] | None = None,
 ) -> None:
-    """Save PyTorch checkpoint with class name, constructor kwargs, and metadata."""
+    """Save PyTorch checkpoint atomically with class name, constructor kwargs, and metadata."""
     payload = {
         "arch": model.__class__.__name__,
         "init_kwargs": getattr(model, "init_kwargs", {}),
         "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
         "metadata": metadata or {},
     }
-    torch.save(payload, Path(path))
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=p.parent,
+            prefix=f".{p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, p)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_torch_checkpoint(
@@ -721,7 +736,24 @@ class PooledQuantileHistGBR:
         return preds, (time.perf_counter() - t0) * 1000.0
 
     def save(self, path: Path | str) -> None:
-        joblib.dump(self, Path(path))
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=p.parent,
+                prefix=f".{p.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+            joblib.dump(self, tmp_path)
+            os.replace(tmp_path, p)
+        except BaseException:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def load(path: Path | str) -> PooledQuantileHistGBR:
@@ -739,7 +771,7 @@ class PeakAnchoredArpsBaseline:
         self.params = {}
         act = prod_df[(prod_df["DATEPRD"] < cutoff_ts) & (prod_df["oil_24h"].notna()) & (prod_df["oil_24h"] > 0)].copy()
         for well, grp in act.groupby("NPD_WELL_BORE_NAME"):
-            w = grp.sort_values("DATEPRD").reset_index(drop=True)
+            w = grp.drop_duplicates("DATEPRD").sort_values("DATEPRD").reset_index(drop=True)
             if len(w) < 30:
                 self.params[well] = (w["DATEPRD"].iloc[-1], float(w["oil_24h"].median()), 0.0)
                 continue
@@ -1029,7 +1061,10 @@ def blend_quantile_predictions(
     blends target 1 (water cut) independently.
     """
     w_oil = np.asarray(weights, dtype=np.float64)
-    w_oil = w_oil / w_oil.sum()
+    w_oil_sum = float(w_oil.sum())
+    if not np.isfinite(w_oil_sum) or w_oil_sum <= 0.0:
+        raise ValueError(f"weights must have a finite positive sum, got {w_oil_sum!r}.")
+    w_oil = w_oil / w_oil_sum
     if wc_weights is None:
         blended = np.zeros_like(preds_list[0], dtype=np.float64)
         for arr, wi in zip(preds_list, w_oil, strict=True):
@@ -1037,7 +1072,10 @@ def blend_quantile_predictions(
                 blended += wi * np.asarray(arr, dtype=np.float64)
     else:
         w_wc = np.asarray(wc_weights, dtype=np.float64)
-        w_wc = w_wc / w_wc.sum()
+        w_wc_sum = float(w_wc.sum())
+        if not np.isfinite(w_wc_sum) or w_wc_sum <= 0.0:
+            raise ValueError(f"wc_weights must have a finite positive sum, got {w_wc_sum!r}.")
+        w_wc = w_wc / w_wc_sum
         if len(w_wc) != len(preds_list):
             raise ValueError(f"wc_weights length ({len(w_wc)}) must match preds_list ({len(preds_list)}).")
         blended = np.zeros_like(preds_list[0], dtype=np.float64)

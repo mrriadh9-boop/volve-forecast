@@ -487,3 +487,23 @@ def test_egg_notebooks_branch_main_and_valid_json():
         assert 'GIT_BRANCH = "main"' in source_text, f'Missing GIT_BRANCH = "main" in {nb_name}'
         for stale_branch in ("feat/v090-egg-benchmark", "feat/v100-counterfactual-opt"):
             assert stale_branch not in nb_text, f"Stale branch {stale_branch!r} found in {nb_name}"
+
+
+def test_predict_chronos3_rolling_seed_reproducibility():
+    class _StochasticMock(_MockChronos3Pipeline):
+        def predict_df(self, df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs):
+            out = super().predict_df(
+                df, prediction_length, quantile_levels, id_column, timestamp_column, target, **kwargs
+            )
+            jitter = np.random.uniform(0.0, 0.05, size=len(out))
+            for q in quantile_levels:
+                out[str(q)] = out[str(q)] + jitter
+            return out
+
+    panel = _sample_panel()
+    origin = pd.Timestamp("2020-02-10")
+    p1 = predict_chronos3_rolling(panel, origins=[origin], horizon_steps=3, pipeline=_StochasticMock(), seed=123)
+    p2 = predict_chronos3_rolling(panel, origins=[origin], horizon_steps=3, pipeline=_StochasticMock(), seed=123)
+    p3 = predict_chronos3_rolling(panel, origins=[origin], horizon_steps=3, pipeline=_StochasticMock(), seed=456)
+    pd.testing.assert_frame_equal(p1, p2)
+    assert not np.allclose(p1["oil_P50"].to_numpy(), p3["oil_P50"].to_numpy())

@@ -196,6 +196,8 @@ def _resolve_col(
 
 def _check_non_negative(series: pd.Series, label: str) -> None:
     vals = series.to_numpy(dtype=np.float64)
+    if bool(np.isinf(vals).any()):
+        raise ValueError(f"Non-finite (Inf) value(s) detected in '{label}' (count={int(np.isinf(vals).sum())}).")
     neg = np.isfinite(vals) & (vals < 0.0)
     if bool(neg.any()):
         min_val = float(np.nanmin(vals))
@@ -300,6 +302,7 @@ def load_field_csv(
     producers_csv: Path | str,
     injectors_csv: Path | str | None = None,
     schema: FieldSchema | None = None,
+    cutoff_date: str | pd.Timestamp | None = None,
 ) -> FieldDataset:
     """Load and validate a generic waterflood field CSV dataset (daily or multi-day cadence).
 
@@ -414,10 +417,18 @@ def load_field_csv(
     elif wi_in_all is not None:
         wi_clean = wi_in_all.fillna(0.0)
         oil_clean = oil_all.fillna(0.0)
-        well_max_wi = wi_clean.groupby(wells_all).transform("max")
-        well_max_oil = oil_clean.groupby(wells_all).transform("max")
+        if cutoff_date is not None:
+            cutoff_ts = pd.Timestamp(cutoff_date)
+            pre_mask = dates_all < cutoff_ts
+            pre_wi_by_well = wi_clean.loc[pre_mask].groupby(wells_all.loc[pre_mask]).max()
+            pre_oil_by_well = oil_clean.loc[pre_mask].groupby(wells_all.loc[pre_mask]).max()
+            well_max_wi = wells_all.map(pre_wi_by_well).fillna(0.0)
+            well_max_oil = wells_all.map(pre_oil_by_well).fillna(0.0)
+        else:
+            well_max_wi = wi_clean.groupby(wells_all).transform("max")
+            well_max_oil = oil_clean.groupby(wells_all).transform("max")
         pure_inj_well = (well_max_wi > 0.0) & (well_max_oil <= 0.0)
-        inj_mask = pure_inj_well | ((wi_clean > 0.0) & (oil_clean <= 0.0))
+        inj_mask = (pure_inj_well & (oil_clean <= 0.0)) | ((wi_clean > 0.0) & (oil_clean <= 0.0))
         prod_mask = ~inj_mask
         if bool(inj_mask.any()):
             inj_dates = dates_all.loc[inj_mask]
@@ -527,33 +538,35 @@ def load_field_csv(
         oil_24h = np.where(is_active_arr == 1.0, (bore_oil_vol / np.maximum(on_hrs_arr, 1e-6)) * 24.0, np.nan)
         wat_24h = np.where(
             (is_active_arr == 1.0) & np.isfinite(bore_wat_vol),
-            (np.nan_to_num(bore_wat_vol, nan=0.0) / np.maximum(on_hrs_arr, 1e-6)) * 24.0,
+            (np.nan_to_num(bore_wat_vol, nan=0.0, posinf=0.0, neginf=0.0) / np.maximum(on_hrs_arr, 1e-6)) * 24.0,
             np.nan,
         )
     else:
         # Rate basis: convert active 24h rate to booked daily volume via ON_STREAM_HRS / 24.
-        oil_24h = np.where(is_active_arr == 1.0, np.maximum(np.nan_to_num(oil_raw_arr, nan=0.0), 0.0), np.nan)
+        oil_24h = np.where(
+            is_active_arr == 1.0, np.maximum(np.nan_to_num(oil_raw_arr, nan=0.0, posinf=0.0, neginf=0.0), 0.0), np.nan
+        )
         wat_24h = np.where(
             (is_active_arr == 1.0) & np.isfinite(wat_raw_arr),
-            np.maximum(np.nan_to_num(wat_raw_arr, nan=0.0), 0.0),
+            np.maximum(np.nan_to_num(wat_raw_arr, nan=0.0, posinf=0.0, neginf=0.0), 0.0),
             np.nan,
         )
         bore_oil_vol = np.where(
             is_active_arr == 1.0,
-            np.maximum(np.nan_to_num(oil_raw_arr, nan=0.0), 0.0) * (on_hrs_arr / 24.0),
+            np.maximum(np.nan_to_num(oil_raw_arr, nan=0.0, posinf=0.0, neginf=0.0), 0.0) * (on_hrs_arr / 24.0),
             0.0,
         )
         bore_wat_vol = np.where(
             is_active_arr == 1.0,
             np.where(
                 np.isfinite(wat_raw_arr),
-                np.maximum(np.nan_to_num(wat_raw_arr, nan=0.0), 0.0) * (on_hrs_arr / 24.0),
+                np.maximum(np.nan_to_num(wat_raw_arr, nan=0.0, posinf=0.0, neginf=0.0), 0.0) * (on_hrs_arr / 24.0),
                 np.nan,
             ),
             0.0,
         )
 
-    tot_liq_24h = oil_24h + np.nan_to_num(wat_24h, nan=0.0)
+    tot_liq_24h = oil_24h + np.nan_to_num(wat_24h, nan=0.0, posinf=0.0, neginf=0.0)
     wc_computed = np.where(
         (is_active_arr == 1.0) & np.isfinite(wat_24h) & (tot_liq_24h > 0.0),
         np.clip(wat_24h / np.maximum(tot_liq_24h, 1e-12), 0.0, 1.0),
@@ -623,12 +636,16 @@ def load_field_csv(
         else:
             o_rate = np.where(
                 g["is_active"].to_numpy(dtype=np.float64) == 1.0,
-                np.maximum(np.nan_to_num(g["oil_24h"].to_numpy(dtype=np.float64), nan=0.0), 0.0),
+                np.maximum(
+                    np.nan_to_num(g["oil_24h"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+                ),
                 0.0,
             )
             w_rate = np.where(
                 g["is_active"].to_numpy(dtype=np.float64) == 1.0,
-                np.maximum(np.nan_to_num(g["wat_24h"].to_numpy(dtype=np.float64), nan=0.0), 0.0),
+                np.maximum(
+                    np.nan_to_num(g["wat_24h"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+                ),
                 0.0,
             )
         liq_rate = o_rate + w_rate

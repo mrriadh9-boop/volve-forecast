@@ -745,3 +745,68 @@ def test_b14_seq_len_lte_lag_tolerance_retains_early_rows() -> None:
     )
     assert not ds_cal.meta.empty
     assert ds_cal.meta["target_date"].min() == expected_first
+
+
+def test_roleless_unified_csv_cutoff_blocks_post_cutoff_conversion_leak(tmp_path: Path) -> None:
+    dates = pd.date_range("2022-01-01", periods=10, freq="D")
+    cutoff = "2022-01-06"
+    p1 = pd.DataFrame(
+        {"date": dates.strftime("%Y-%m-%d"), "well": "P1", "oil_rate": 200.0, "water_rate": 50.0, "water_inj_rate": 0.0}
+    )
+    # Well W-CONV is shut-in (0 oil, 0 wi) pre-cutoff and begins injecting post-cutoff.
+    w_conv = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "well": "W-CONV",
+            "oil_rate": 0.0,
+            "water_rate": 0.0,
+            "water_inj_rate": [0.0] * 5 + [600.0] * 5,
+        }
+    )
+    # Well INJ-TO-PROD injects pre-cutoff (with a shut-in day) and converts to oil producer post-cutoff.
+    inj_to_prod = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "well": "INJ-TO-PROD",
+            "oil_rate": [0.0] * 5 + [180.0] * 5,
+            "water_rate": [0.0] * 5 + [20.0] * 5,
+            "water_inj_rate": [500.0, 500.0, 0.0, 500.0, 500.0] + [0.0] * 5,
+        }
+    )
+    p = tmp_path / "unified_conversion.csv"
+    pd.concat([p1, w_conv, inj_to_prod], ignore_index=True).to_csv(p, index=False)
+
+    ds = load_field_csv(p, cutoff_date=cutoff)
+    cutoff_ts = pd.Timestamp(cutoff)
+
+    # Pre-cutoff rows of W-CONV must NOT leak into inj_panel_df because injection only starts post-cutoff.
+    w_conv_inj_pre = ds.inj_panel_df[(ds.inj_panel_df["well"] == "W-CONV") & (ds.inj_panel_df["date"] < cutoff_ts)]
+    assert w_conv_inj_pre.empty
+    w_conv_inj_post = ds.inj_panel_df[(ds.inj_panel_df["well"] == "W-CONV") & (ds.inj_panel_df["date"] >= cutoff_ts)]
+    assert len(w_conv_inj_post) == 5
+
+    # Pre-cutoff shut-in day of INJ-TO-PROD stays in inj_panel_df; post-cutoff oil days go to prod_df.
+    itp_inj_pre = ds.inj_panel_df[(ds.inj_panel_df["well"] == "INJ-TO-PROD") & (ds.inj_panel_df["date"] < cutoff_ts)]
+    assert len(itp_inj_pre) == 5
+    itp_prod_post = ds.prod_df[
+        (ds.prod_df["NPD_WELL_BORE_NAME"] == "INJ-TO-PROD") & (ds.prod_df["DATEPRD"] >= cutoff_ts)
+    ]
+    assert len(itp_prod_post) == 5
+
+
+@pytest.mark.parametrize("col", ["oil_rate", "water_rate", "water_inj_rate"])
+def test_load_field_csv_rejects_inf_values(tmp_path: Path, col: str) -> None:
+    df = pd.DataFrame(
+        {
+            "date": ["2022-01-01", "2022-01-02"],
+            "well": ["P1", "P1"],
+            "oil_rate": [100.0, 95.0],
+            "water_rate": [20.0, 22.0],
+            "water_inj_rate": [0.0, 0.0],
+        }
+    )
+    df.loc[1, col] = np.inf
+    p = tmp_path / f"inf_{col}.csv"
+    df.to_csv(p, index=False)
+    with pytest.raises(ValueError, match="Inf"):
+        load_field_csv(p)
