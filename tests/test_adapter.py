@@ -991,6 +991,112 @@ def test_multiday_gru_end_to_end_future_conversion_invariance(tmp_path: Path) ->
         np.testing.assert_allclose(sub_c[col].to_numpy(), sub_p[col].to_numpy(), rtol=0.0, atol=1e-10)
 
 
+def test_variable_cadence_volume_basis_future_spacing_invariance(tmp_path: Path) -> None:
+    """Changing post-cutoff spacing/cadence on volume-basis CSV must not alter pre-cutoff rates or first blind P50."""
+    # 31 pre-cutoff steps every 5 days (2020-01-01 .. 2020-05-30) + first blind date 2020-06-04.
+    base_dates = pd.date_range("2020-01-01", "2020-06-04", freq="5D")
+    assert base_dates[-1] == pd.Timestamp("2020-06-04")
+    cutoff_date = "2020-06-04"
+    val_start = "2020-04-20"
+
+    # Clean post-cutoff (2020-06-09 onward): 15 steps at 5-day spacing.
+    post_clean = pd.date_range("2020-06-09", periods=15, freq="5D")
+    # Perturbed post-cutoff (2020-06-09 onward): 45 steps at 10-day spacing (shifts full-series median from 5d to 10d).
+    post_pert = pd.date_range("2020-06-09", periods=45, freq="10D")
+
+    def _build_volume_frames(post_dates: pd.DatetimeIndex) -> tuple[pd.DataFrame, pd.DataFrame]:
+        all_dates = base_dates.append(post_dates)
+        dt_arr = np.full(len(all_dates), 5.0, dtype=np.float64)
+        dt_arr[1:] = np.diff(all_dates.to_numpy()).astype("timedelta64[s]").astype(np.float64) / 86400.0
+        t_days = (all_dates - all_dates[0]).days.to_numpy(dtype=np.float64)
+
+        prod_parts: list[pd.DataFrame] = []
+        for idx, (well, q0, wc0) in enumerate((("M-1", 600.0, 0.12), ("M-2", 420.0, 0.22))):
+            # Separate per-channel RNGs so prefix rows <= 2020-06-04 are bit-for-bit identical regardless of tail len.
+            noise_oil = np.random.default_rng(100 + idx).normal(0.0, q0 * 0.02, size=len(all_dates))
+            noise_wc = np.random.default_rng(200 + idx).normal(0.0, 0.01, size=len(all_dates))
+            oil_rate = np.maximum(q0 * np.exp(-0.0012 * t_days) + noise_oil, 20.0)
+            wc = np.clip(wc0 + 0.0004 * t_days + noise_wc, 0.05, 0.90)
+            wat_rate = oil_rate * wc / (1.0 - wc)
+            prod_parts.append(
+                pd.DataFrame(
+                    {
+                        "date": all_dates.strftime("%Y-%m-%d"),
+                        "well": well,
+                        "bore_oil_vol": oil_rate * dt_arr,
+                        "bore_wat_vol": wat_rate * dt_arr,
+                    }
+                )
+            )
+        i_rng = np.random.default_rng(300)
+        wi_rate = np.maximum(900.0 + i_rng.normal(0.0, 20.0, size=len(all_dates)), 100.0)
+        inj_df = pd.DataFrame(
+            {
+                "date": all_dates.strftime("%Y-%m-%d"),
+                "well": "MI-1",
+                "bore_wi_vol": wi_rate * dt_arr,
+            }
+        )
+        return pd.concat(prod_parts, ignore_index=True), inj_df
+
+    p_clean_df, i_clean_df = _build_volume_frames(post_clean)
+    p_pert_df, i_pert_df = _build_volume_frames(post_pert)
+
+    p_c, i_c = tmp_path / "vol_p_clean.csv", tmp_path / "vol_i_clean.csv"
+    p_p, i_p = tmp_path / "vol_p_pert.csv", tmp_path / "vol_i_pert.csv"
+    p_clean_df.to_csv(p_c, index=False)
+    i_clean_df.to_csv(i_c, index=False)
+    p_pert_df.to_csv(p_p, index=False)
+    i_pert_df.to_csv(i_p, index=False)
+
+    # 1. Loader with explicit cutoff_date infers step_days strictly from pre-cutoff rows and preserves row-0 rates.
+    ds_c_cut = load_field_csv(p_c, injectors_csv=i_c, cutoff_date=cutoff_date)
+    ds_p_cut = load_field_csv(p_p, injectors_csv=i_p, cutoff_date=cutoff_date)
+    assert ds_c_cut.cadence == ds_p_cut.cadence == "multi_day"
+    assert ds_c_cut.step_days == pytest.approx(5.0)
+    assert ds_p_cut.step_days == pytest.approx(5.0)
+    cut_ts = pd.Timestamp(cutoff_date)
+    pd.testing.assert_frame_equal(
+        ds_c_cut.obs_panel_df.loc[ds_c_cut.obs_panel_df["date"] < cut_ts].reset_index(drop=True),
+        ds_p_cut.obs_panel_df.loc[ds_p_cut.obs_panel_df["date"] < cut_ts].reset_index(drop=True),
+    )
+    pd.testing.assert_frame_equal(
+        ds_c_cut.inj_panel_df.loc[ds_c_cut.inj_panel_df["date"] < cut_ts].reset_index(drop=True),
+        ds_p_cut.inj_panel_df.loc[ds_p_cut.inj_panel_df["date"] < cut_ts].reset_index(drop=True),
+    )
+
+    # 2. End-to-end forecast invariance on first blind date (2020-06-04), both WITH and WITHOUT loader cutoff_date.
+    cfg = FieldForecastConfig(
+        val_start=val_start,
+        cutoff_date=cutoff_date,
+        horizon_days=15,
+        seq_len=6,
+        model_family="blend_all",
+        ensemble_seeds=(42,),
+        max_epochs=2,
+        device="cpu",
+        smoke=True,
+    )
+    for load_co in (cutoff_date, None):
+        ds_c = load_field_csv(p_c, injectors_csv=i_c, cutoff_date=load_co)
+        ds_p = load_field_csv(p_p, injectors_csv=i_p, cutoff_date=load_co)
+        res_c = run_field_forecast(ds_c, config=cfg)
+        res_p = run_field_forecast(ds_p, config=cfg)
+
+        assert res_c.cadence == res_p.cadence == "multi_day"
+        assert res_c.step_days == pytest.approx(5.0)
+        assert res_p.step_days == pytest.approx(5.0)
+        first_dt = res_c.predictions_df["target_date"].min()
+        assert first_dt == cut_ts
+        sub_c = res_c.predictions_df.loc[res_c.predictions_df["target_date"] == first_dt].sort_values("well")
+        sub_p = res_p.predictions_df.loc[res_p.predictions_df["target_date"] == first_dt].sort_values("well")
+        assert sub_c["well"].tolist() == sub_p["well"].tolist() == ["M-1", "M-2"]
+        np.testing.assert_allclose(
+            sub_c["oil_P50_mid"].to_numpy(), sub_p["oil_P50_mid"].to_numpy(), rtol=0.0, atol=1e-10
+        )
+        np.testing.assert_allclose(sub_c["wc_P50_mid"].to_numpy(), sub_p["wc_P50_mid"].to_numpy(), rtol=0.0, atol=1e-10)
+
+
 def test_multiday_torch_sanitizes_non_finite_and_aborts_non_finite_val_loss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

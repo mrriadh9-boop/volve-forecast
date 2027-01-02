@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,13 @@ import torch
 import torch.nn as nn
 from sklearn.ensemble import HistGradientBoostingRegressor
 
-from volve.adapter_io import FieldDataset, _as_dt64_ns
+from volve.adapter_io import (
+    FieldDataset,
+    _as_dt64_ns,
+    _build_obs_panel_df,
+    _compute_backward_dt_days,
+    _infer_cadence,
+)
 from volve.calibration import (
     MC_LOG_CLIP_HI,
     MC_LOG_CLIP_LO,
@@ -192,8 +198,8 @@ def _resolve_splits(
             raise ValueError(
                 f"Insufficient dates before cutoff_date={cut_ts.strftime('%Y-%m-%d')} (found {len(pre_dates)})."
             )
-        # Target ~15% of total timeline (≈20% of a 75% pre-cutoff window).
-        target_len = max(1, int(round(0.15 * len(u_dates))))
+        # Target ~20% of pre-cutoff window (≈15% of total timeline for a 75% split) without peeking post-cutoff.
+        target_len = max(1, int(round(0.20 * len(pre_dates))))
         v_idx = max(1, len(pre_dates) - target_len)
         val_ts = pre_dates[v_idx]
     else:
@@ -1008,15 +1014,7 @@ def _run_multiday_forecast(
         raise ValueError(f"No pre-cutoff producer observations found before cutoff_date={cutoff_date}.")
     all_wells = list(dataset.producers)
 
-    pre_diffs: list[np.ndarray] = []
-    for _, grp in pre_obs_df.sort_values(["well", "date"]).groupby("well", sort=False):
-        d_np = _as_dt64_ns(grp["date"]).to_numpy()
-        if len(d_np) >= 2:
-            dt_d = np.diff(d_np).astype("timedelta64[s]").astype(np.float64) / 86400.0
-            pos = dt_d[dt_d > 1e-6]
-            if pos.size > 0:
-                pre_diffs.append(pos)
-    step_days = float(np.median(np.concatenate(pre_diffs))) if pre_diffs else float(dataset.step_days)
+    step_days = float(dataset.step_days)
     horizon_steps = max(1, int(round(cfg.horizon_days / max(step_days, 1e-6))))
     eff_horizon_days = int(round(horizon_steps * step_days))
     lookback_steps = max(2, min(int(cfg.seq_len), 12))
@@ -1277,6 +1275,65 @@ def _run_multiday_forecast(
 # ---------------------------------------------------------------------------
 
 
+def _realign_dataset_cadence_pre_cutoff(dataset: FieldDataset, cutoff_date: str) -> FieldDataset:
+    """Re-infer cadence/step_days strictly from pre-cutoff rows and rebuild panels if shifted."""
+    cadence, step_days = _infer_cadence(
+        dataset.prod_df["NPD_WELL_BORE_NAME"],
+        dataset.prod_df["DATEPRD"],
+        cutoff_date=cutoff_date,
+    )
+    if cadence == dataset.cadence and np.isclose(step_days, float(dataset.step_days), rtol=0.0, atol=1e-12):
+        return dataset
+
+    all_min_date = pd.to_datetime(dataset.prod_df["DATEPRD"]).min()
+    if not dataset.inj_panel_df.empty:
+        all_min_date = min(all_min_date, pd.to_datetime(dataset.inj_panel_df["date"]).min())
+
+    default_basis = dataset.schema.input_basis if dataset.schema.input_basis in {"rate", "volume"} else "rate"
+    oil_basis = str(dataset.obs_panel_df.attrs.get("oil_basis", default_basis))
+    obs_panel_df = _build_obs_panel_df(
+        dataset.prod_df,
+        all_min_date=all_min_date,
+        cadence=cadence,
+        step_days=step_days,
+        oil_basis=oil_basis,
+    )
+
+    inj_panel_df = dataset.inj_panel_df
+    if not dataset.inj_panel_df.empty:
+        wi_basis = str(dataset.inj_panel_df.attrs.get("wi_basis", default_basis))
+        inj_parts: list[pd.DataFrame] = []
+        for iw, grp in dataset.inj_panel_df.groupby("well", sort=True):
+            gi = grp.sort_values("date").reset_index(drop=True)
+            old_rate = gi["winj_rate_sm3d"].to_numpy(dtype=np.float64)
+            old_dt = np.maximum(gi["dt_days"].to_numpy(dtype=np.float64), 1e-6)
+            raw_wi = old_rate * old_dt if (dataset.cadence == "multi_day" and wi_basis == "volume") else old_rate
+            dt_i = _compute_backward_dt_days(gi["date"], fallback_step=step_days)
+            wi_rate = raw_wi / np.maximum(dt_i, 1e-6) if (cadence == "multi_day" and wi_basis == "volume") else raw_wi
+            inj_parts.append(
+                pd.DataFrame(
+                    {
+                        "well": str(iw),
+                        "date": gi["date"].to_numpy(),
+                        "days": gi["days"].to_numpy(dtype=np.float64),
+                        "dt_days": dt_i,
+                        "winj_rate_sm3d": np.maximum(wi_rate, 0.0),
+                    }
+                )
+            )
+        inj_panel_df = pd.concat(inj_parts, ignore_index=True)
+        inj_panel_df["date"] = _as_dt64_ns(inj_panel_df["date"])
+        inj_panel_df.attrs["wi_basis"] = wi_basis
+
+    return replace(
+        dataset,
+        obs_panel_df=obs_panel_df,
+        inj_panel_df=inj_panel_df,
+        cadence=cadence,
+        step_days=step_days,
+    )
+
+
 def run_field_forecast(
     dataset: FieldDataset,
     config: FieldForecastConfig | None = None,
@@ -1291,6 +1348,7 @@ def run_field_forecast(
         cutoff_date=cfg.cutoff_date,
         val_start=cfg.val_start,
     )
+    dataset = _realign_dataset_cadence_pre_cutoff(dataset, cutoff_date)
 
     if dataset.cadence == "daily":
         (

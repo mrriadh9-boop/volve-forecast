@@ -212,17 +212,38 @@ def _check_no_duplicates(wells: pd.Series, dates: pd.Series, label: str) -> None
         raise ValueError(f"Duplicate (well, date) row(s) detected in {label} (count={int(dup_mask.sum())}): {sample}.")
 
 
-def _infer_cadence(wells: pd.Series, dates: pd.Series) -> tuple[Literal["daily", "multi_day"], float]:
-    """Infer sampling cadence from median positive per-well date step in days."""
-    tmp = pd.DataFrame({"well": wells.astype(str).str.strip(), "date": dates}).sort_values(["well", "date"])
+def _infer_cadence(
+    wells: pd.Series,
+    dates: pd.Series,
+    cutoff_date: str | pd.Timestamp | None = None,
+) -> tuple[Literal["daily", "multi_day"], float]:
+    """Infer sampling cadence from median positive per-well date step in days.
+
+    When ``cutoff_date`` is provided, restricts inference strictly to pre-cutoff rows
+    (``dates < cutoff_date``), falling back to full dates only if fewer than 2 pre-cutoff
+    dates exist per well.
+    """
+
+    def _collect_diffs(w_s: pd.Series, d_s: pd.Series) -> list[np.ndarray]:
+        tmp = pd.DataFrame({"well": w_s.astype(str).str.strip(), "date": d_s}).sort_values(["well", "date"])
+        out: list[np.ndarray] = []
+        for _, grp in tmp.groupby("well", sort=False):
+            d = grp["date"].to_numpy()
+            if len(d) >= 2:
+                dt_days = np.diff(d).astype("timedelta64[s]").astype(np.float64) / 86400.0
+                pos = dt_days[dt_days > 1e-6]
+                if pos.size > 0:
+                    out.append(pos)
+        return out
+
     diffs: list[np.ndarray] = []
-    for _, grp in tmp.groupby("well", sort=False):
-        d = grp["date"].to_numpy()
-        if len(d) >= 2:
-            dt_days = np.diff(d).astype("timedelta64[s]").astype(np.float64) / 86400.0
-            pos = dt_days[dt_days > 1e-6]
-            if pos.size > 0:
-                diffs.append(pos)
+    if cutoff_date is not None:
+        cutoff_ts = pd.Timestamp(cutoff_date)
+        pre_mask = _as_dt64_ns(dates) < cutoff_ts
+        if bool(pre_mask.any()):
+            diffs = _collect_diffs(wells.loc[pre_mask], dates.loc[pre_mask])
+    if not diffs:
+        diffs = _collect_diffs(wells, dates)
     if not diffs:
         return "daily", 1.0
     all_pos = np.concatenate(diffs)
@@ -250,6 +271,74 @@ def _compute_backward_dt_days(dates: pd.Series, fallback_step: float) -> np.ndar
         diffs = np.diff(d).astype("timedelta64[s]").astype(np.float64) / 86400.0
         dt_arr[1:] = np.where(diffs > 1e-6, diffs, float(fallback_step))
     return dt_arr
+
+
+def _build_obs_panel_df(
+    prod_df: pd.DataFrame,
+    all_min_date: pd.Timestamp,
+    cadence: Literal["daily", "multi_day"],
+    step_days: float,
+    oil_basis: str,
+) -> pd.DataFrame:
+    """Build canonical producer panel (`obs_panel_df`) using strictly backward interval lengths."""
+    obs_panel_parts: list[pd.DataFrame] = []
+    for w_name, grp in prod_df.groupby("NPD_WELL_BORE_NAME", sort=True):
+        g = grp.sort_values("DATEPRD").reset_index(drop=True)
+        dt_arr = _compute_backward_dt_days(g["DATEPRD"], fallback_step=step_days)
+        days_arr = (g["DATEPRD"] - all_min_date).dt.total_seconds().to_numpy(dtype=np.float64) / 86400.0
+        if cadence == "multi_day" and oil_basis == "volume":
+            o_rate = np.maximum(g["BORE_OIL_VOL"].fillna(0.0).to_numpy(dtype=np.float64), 0.0) / np.maximum(
+                dt_arr, 1e-6
+            )
+            w_rate = np.maximum(g["BORE_WAT_VOL"].fillna(0.0).to_numpy(dtype=np.float64), 0.0) / np.maximum(
+                dt_arr, 1e-6
+            )
+        else:
+            o_rate = np.where(
+                g["is_active"].to_numpy(dtype=np.float64) == 1.0,
+                np.maximum(
+                    np.nan_to_num(g["oil_24h"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+                ),
+                0.0,
+            )
+            w_rate = np.where(
+                g["is_active"].to_numpy(dtype=np.float64) == 1.0,
+                np.maximum(
+                    np.nan_to_num(g["wat_24h"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+                ),
+                0.0,
+            )
+        liq_rate = o_rate + w_rate
+        wc_p = np.where(
+            np.isfinite(g["water_cut"].to_numpy(dtype=np.float64)),
+            np.clip(g["water_cut"].to_numpy(dtype=np.float64), 0.0, 1.0),
+            np.where(liq_rate > 1e-9, np.clip(w_rate / np.maximum(liq_rate, 1e-9), 0.0, 1.0), 0.0),
+        )
+        obs_panel_parts.append(
+            pd.DataFrame(
+                {
+                    "well": str(w_name),
+                    "date": g["DATEPRD"].to_numpy(),
+                    "days": days_arr,
+                    "dt_days": dt_arr,
+                    "oil_rate_sm3d": o_rate,
+                    "wat_rate_sm3d": w_rate,
+                    "liq_rate_sm3d": liq_rate,
+                    "wc_frac": wc_p,
+                    "is_active": g["is_active"].to_numpy(dtype=np.float64),
+                    "on_stream_hrs": g["ON_STREAM_HRS"].to_numpy(dtype=np.float64),
+                }
+            )
+        )
+    obs_panel_df = (
+        pd.concat(obs_panel_parts, ignore_index=True)
+        if obs_panel_parts
+        else pd.DataFrame(columns=_EMPTY_OBS_PANEL_COLS)
+    )
+    if not obs_panel_df.empty:
+        obs_panel_df["date"] = _as_dt64_ns(obs_panel_df["date"])
+    obs_panel_df.attrs["oil_basis"] = oil_basis
+    return obs_panel_df
 
 
 def _read_csv_checked(path: Path | str, label: str) -> pd.DataFrame:
@@ -507,7 +596,7 @@ def load_field_csv(
     if len(p_dates) == 0:
         raise ValueError("Producer table is empty after applying excluded_producers.")
 
-    cadence, step_days = _infer_cadence(p_wells, p_dates)
+    cadence, step_days = _infer_cadence(p_wells, p_dates, cutoff_date=cutoff_date)
     oil_basis = _detect_basis(cfg.input_basis, oil_c)
 
     # Default missing on-stream hours to 24h on active (oil > 0) rows and 0h otherwise.
@@ -645,62 +734,13 @@ def load_field_csv(
         all_max_date = max(all_max_date, inj_rows_df["DATEPRD"].max())
 
     # Build canonical producer panel (`obs_panel_df`) for multi-day cadence.
-    obs_panel_parts: list[pd.DataFrame] = []
-    for w_name, grp in prod_df.groupby("NPD_WELL_BORE_NAME", sort=True):
-        g = grp.sort_values("DATEPRD").reset_index(drop=True)
-        dt_arr = _compute_backward_dt_days(g["DATEPRD"], fallback_step=step_days)
-        days_arr = (g["DATEPRD"] - all_min_date).dt.total_seconds().to_numpy(dtype=np.float64) / 86400.0
-        if cadence == "multi_day" and oil_basis == "volume":
-            o_rate = np.maximum(g["BORE_OIL_VOL"].fillna(0.0).to_numpy(dtype=np.float64), 0.0) / np.maximum(
-                dt_arr, 1e-6
-            )
-            w_rate = np.maximum(g["BORE_WAT_VOL"].fillna(0.0).to_numpy(dtype=np.float64), 0.0) / np.maximum(
-                dt_arr, 1e-6
-            )
-        else:
-            o_rate = np.where(
-                g["is_active"].to_numpy(dtype=np.float64) == 1.0,
-                np.maximum(
-                    np.nan_to_num(g["oil_24h"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
-                ),
-                0.0,
-            )
-            w_rate = np.where(
-                g["is_active"].to_numpy(dtype=np.float64) == 1.0,
-                np.maximum(
-                    np.nan_to_num(g["wat_24h"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0
-                ),
-                0.0,
-            )
-        liq_rate = o_rate + w_rate
-        wc_p = np.where(
-            np.isfinite(g["water_cut"].to_numpy(dtype=np.float64)),
-            np.clip(g["water_cut"].to_numpy(dtype=np.float64), 0.0, 1.0),
-            np.where(liq_rate > 1e-9, np.clip(w_rate / np.maximum(liq_rate, 1e-9), 0.0, 1.0), 0.0),
-        )
-        obs_panel_parts.append(
-            pd.DataFrame(
-                {
-                    "well": str(w_name),
-                    "date": g["DATEPRD"].to_numpy(),
-                    "days": days_arr,
-                    "dt_days": dt_arr,
-                    "oil_rate_sm3d": o_rate,
-                    "wat_rate_sm3d": w_rate,
-                    "liq_rate_sm3d": liq_rate,
-                    "wc_frac": wc_p,
-                    "is_active": g["is_active"].to_numpy(dtype=np.float64),
-                    "on_stream_hrs": g["ON_STREAM_HRS"].to_numpy(dtype=np.float64),
-                }
-            )
-        )
-    obs_panel_df = (
-        pd.concat(obs_panel_parts, ignore_index=True)
-        if obs_panel_parts
-        else pd.DataFrame(columns=_EMPTY_OBS_PANEL_COLS)
+    obs_panel_df = _build_obs_panel_df(
+        prod_df,
+        all_min_date=all_min_date,
+        cadence=cadence,
+        step_days=step_days,
+        oil_basis=oil_basis,
     )
-    if not obs_panel_df.empty:
-        obs_panel_df["date"] = _as_dt64_ns(obs_panel_df["date"])
 
     # Build injector daily & panel tables (graceful zero-injection fallback when absent).
     full_cal = pd.date_range(all_min_date, all_max_date, freq="D")
@@ -752,6 +792,7 @@ def load_field_csv(
             )
         inj_panel_df = pd.concat(inj_panel_parts, ignore_index=True)
         inj_panel_df["date"] = _as_dt64_ns(inj_panel_df["date"])
+        inj_panel_df.attrs["wi_basis"] = str(inj_rows_df["_wi_basis"].iloc[0])
     else:
         injectors = ()
         has_injectors = False
