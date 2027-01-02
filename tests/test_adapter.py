@@ -795,7 +795,8 @@ def test_roleless_unified_csv_cutoff_blocks_post_cutoff_conversion_leak(tmp_path
 
 
 @pytest.mark.parametrize("col", ["oil_rate", "water_rate", "water_inj_rate"])
-def test_load_field_csv_rejects_inf_values(tmp_path: Path, col: str) -> None:
+@pytest.mark.parametrize("bad_val", [np.inf, -np.inf])
+def test_load_field_csv_rejects_inf_values(tmp_path: Path, col: str, bad_val: float) -> None:
     df = pd.DataFrame(
         {
             "date": ["2022-01-01", "2022-01-02"],
@@ -805,8 +806,455 @@ def test_load_field_csv_rejects_inf_values(tmp_path: Path, col: str) -> None:
             "water_inj_rate": [0.0, 0.0],
         }
     )
-    df.loc[1, col] = np.inf
-    p = tmp_path / f"inf_{col}.csv"
+    df.loc[1, col] = bad_val
+    p = tmp_path / f"inf_{col}_{'pos' if bad_val > 0 else 'neg'}.csv"
     df.to_csv(p, index=False)
     with pytest.raises(ValueError, match="Inf"):
         load_field_csv(p)
+
+
+@pytest.mark.parametrize("bad_wc", [np.inf, -np.inf])
+def test_load_field_csv_rejects_inf_water_cut(tmp_path: Path, bad_wc: float) -> None:
+    p = tmp_path / f"inf_wc_{'pos' if bad_wc > 0 else 'neg'}.csv"
+    pd.DataFrame(
+        {
+            "date": ["2022-01-01", "2022-01-02"],
+            "well": ["P1", "P1"],
+            "oil_rate": [100.0, 95.0],
+            "water_cut": [0.2, bad_wc],
+        }
+    ).to_csv(p, index=False)
+    with pytest.raises(ValueError, match="Inf"):
+        load_field_csv(p)
+
+
+def test_roleless_unified_csv_pure_injector_leading_shutins(tmp_path: Path) -> None:
+    """Pure injector with leading zero-rate shut-in rows must stay in inj_panel_df, never prod_df."""
+    dates = pd.date_range("2022-01-01", periods=80, freq="D")
+    p1 = pd.DataFrame(
+        {"date": dates.strftime("%Y-%m-%d"), "well": "P1", "oil_rate": 250.0, "water_rate": 60.0, "water_inj_rate": 0.0}
+    )
+    i1 = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "well": "I1",
+            "oil_rate": 0.0,
+            "water_rate": 0.0,
+            "water_inj_rate": [0.0] * 5 + [500.0] * 75,
+        }
+    )
+    p = tmp_path / "leading_shutin_inj.csv"
+    pd.concat([p1, i1], ignore_index=True).to_csv(p, index=False)
+
+    for cutoff in (None, "2022-03-01"):
+        ds = load_field_csv(p, cutoff_date=cutoff)
+        assert ds.producers == ("P1",)
+        assert ds.injectors == ("I1",)
+        assert "I1" not in set(ds.prod_df["NPD_WELL_BORE_NAME"])
+        i1_rows = ds.inj_panel_df.loc[ds.inj_panel_df["well"] == "I1", "winj_rate_sm3d"]
+        assert len(i1_rows) == 80
+        assert int((i1_rows == 0.0).sum()) == 5
+
+
+def test_roleless_unified_csv_no_cutoff_future_perturbation_invariance(tmp_path: Path) -> None:
+    """Without cutoff_date, post-active injector->producer conversion must not alter pre-cutoff rows."""
+    dates = pd.date_range("2022-01-01", periods=10, freq="D")
+    cutoff_ts = pd.Timestamp("2022-01-06")
+
+    def _build_df(future_convert: bool) -> pd.DataFrame:
+        p1 = pd.DataFrame(
+            {
+                "date": dates.strftime("%Y-%m-%d"),
+                "well": "P1",
+                "oil_rate": 200.0,
+                "water_rate": 50.0,
+                "water_inj_rate": 0.0,
+            }
+        )
+        # Pre-cutoff injector (with leading + mid shut-ins) that optionally converts to producer post-cutoff.
+        inj_to_prod = pd.DataFrame(
+            {
+                "date": dates.strftime("%Y-%m-%d"),
+                "well": "INJ-TO-PROD",
+                "oil_rate": [0.0] * 5 + ([180.0] * 5 if future_convert else [0.0] * 5),
+                "water_rate": [0.0] * 5 + ([20.0] * 5 if future_convert else [0.0] * 5),
+                "water_inj_rate": [0.0, 500.0, 0.0, 500.0, 500.0] + ([0.0] * 5 if future_convert else [500.0] * 5),
+            }
+        )
+        return pd.concat([p1, inj_to_prod], ignore_index=True)
+
+    df_clean = _build_df(future_convert=False)
+    df_pert = _build_df(future_convert=True)
+    df_pert_shuf = df_pert.sample(frac=1.0, random_state=7).reset_index(drop=True)
+
+    p_clean = tmp_path / "clean.csv"
+    p_pert = tmp_path / "pert.csv"
+    p_shuf = tmp_path / "pert_shuf.csv"
+    df_clean.to_csv(p_clean, index=False)
+    df_pert.to_csv(p_pert, index=False)
+    df_pert_shuf.to_csv(p_shuf, index=False)
+
+    ds_clean = load_field_csv(p_clean)
+    ds_pert = load_field_csv(p_pert)
+    ds_shuf = load_field_csv(p_shuf)
+
+    # Shuffled row order must produce identical partitioning.
+    pd.testing.assert_frame_equal(ds_pert.prod_df, ds_shuf.prod_df)
+    pd.testing.assert_frame_equal(ds_pert.inj_panel_df, ds_shuf.inj_panel_df)
+
+    # Pre-cutoff rows must be bit-for-bit invariant to post-cutoff conversion even with cutoff_date=None.
+    pd.testing.assert_frame_equal(
+        ds_clean.prod_df.loc[ds_clean.prod_df["DATEPRD"] < cutoff_ts].reset_index(drop=True),
+        ds_pert.prod_df.loc[ds_pert.prod_df["DATEPRD"] < cutoff_ts].reset_index(drop=True),
+    )
+    pd.testing.assert_frame_equal(
+        ds_clean.inj_panel_df.loc[ds_clean.inj_panel_df["date"] < cutoff_ts].reset_index(drop=True),
+        ds_pert.inj_panel_df.loc[ds_pert.inj_panel_df["date"] < cutoff_ts].reset_index(drop=True),
+    )
+    # Leading and mid shut-ins of INJ-TO-PROD stay injector pre-cutoff; post-cutoff oil goes to prod_df.
+    itp_pre = ds_pert.inj_panel_df[
+        (ds_pert.inj_panel_df["well"] == "INJ-TO-PROD") & (ds_pert.inj_panel_df["date"] < cutoff_ts)
+    ]
+    assert len(itp_pre) == 5
+    itp_prod_post = ds_pert.prod_df[
+        (ds_pert.prod_df["NPD_WELL_BORE_NAME"] == "INJ-TO-PROD") & (ds_pert.prod_df["DATEPRD"] >= cutoff_ts)
+    ]
+    assert len(itp_prod_post) == 5
+
+
+def test_multiday_gru_end_to_end_future_conversion_invariance(tmp_path: Path) -> None:
+    """Post-cutoff injector->producer conversion must not alter pre-existing wells' first blind GRU forecast."""
+    prod_df, inj_df = _make_multiday_field_frames(n_steps=70, step_days=10, with_injectors=True, seed=31)
+    cutoff_date = "2021-06-01"
+    val_start = "2021-02-01"
+    cutoff_ts = pd.Timestamp(cutoff_date)
+
+    # Unified roleless CSV: pre-cutoff producers M-1, M-2 plus injector I-CONV (named lexicographically before M-1).
+    prod_uni = prod_df.copy()
+    prod_uni["water_inj_rate"] = 0.0
+    inj_base = inj_df.copy()
+    inj_base["well"] = "I-CONV"
+    inj_base["oil_rate"] = 0.0
+    inj_base["water_rate"] = 0.0
+    inj_base = inj_base[["date", "well", "oil_rate", "water_rate", "water_inj_rate"]]
+
+    df_clean = pd.concat([prod_uni, inj_base], ignore_index=True)
+
+    # Post-cutoff conversion: I-CONV stops injecting and becomes an oil producer strictly at date >= cutoff_date.
+    inj_conv = inj_base.copy()
+    post_m = pd.to_datetime(inj_conv["date"]) >= cutoff_ts
+    inj_conv.loc[post_m, "oil_rate"] = 320.0
+    inj_conv.loc[post_m, "water_rate"] = 80.0
+    inj_conv.loc[post_m, "water_inj_rate"] = 0.0
+    df_conv = pd.concat([prod_uni, inj_conv], ignore_index=True)
+
+    p_clean = tmp_path / "md_clean.csv"
+    p_conv = tmp_path / "md_conv.csv"
+    df_clean.to_csv(p_clean, index=False)
+    df_conv.to_csv(p_conv, index=False)
+
+    cfg = FieldForecastConfig(
+        val_start=val_start,
+        cutoff_date=cutoff_date,
+        horizon_days=30,
+        seq_len=10,
+        model_family="gru",
+        ensemble_seeds=(42,),
+        max_epochs=2,
+        device="cpu",
+        smoke=True,
+    )
+    ds_clean = load_field_csv(p_clean, cutoff_date=cutoff_date)
+    ds_conv = load_field_csv(p_conv, cutoff_date=cutoff_date)
+    assert "I-CONV" not in ds_clean.producers
+    assert "I-CONV" in ds_conv.producers
+
+    res_clean = run_field_forecast(ds_clean, config=cfg)
+    res_conv = run_field_forecast(ds_conv, config=cfg)
+
+    first_dt = res_clean.predictions_df["target_date"].min()
+    sub_c = res_clean.predictions_df.loc[res_clean.predictions_df["target_date"] == first_dt].sort_values("well")
+    sub_p = res_conv.predictions_df.loc[res_conv.predictions_df["target_date"] == first_dt].sort_values("well")
+    assert sub_c["well"].tolist() == sub_p["well"].tolist() == ["M-1", "M-2"]
+    for col in (
+        "oil_P90_low",
+        "oil_P50_mid",
+        "oil_P10_high",
+        "oil_P90_cal",
+        "oil_P10_cal",
+        "wc_P90_low",
+        "wc_P50_mid",
+        "wc_P10_high",
+        "wc_P90_cal",
+        "wc_P10_cal",
+    ):
+        np.testing.assert_allclose(sub_c[col].to_numpy(), sub_p[col].to_numpy(), rtol=0.0, atol=1e-10)
+
+
+def test_variable_cadence_volume_basis_future_spacing_invariance(tmp_path: Path) -> None:
+    """Changing post-cutoff spacing/cadence on volume-basis CSV must not alter pre-cutoff rates or first blind P50."""
+    # 31 pre-cutoff steps every 5 days (2020-01-01 .. 2020-05-30) + first blind date 2020-06-04.
+    base_dates = pd.date_range("2020-01-01", "2020-06-04", freq="5D")
+    assert base_dates[-1] == pd.Timestamp("2020-06-04")
+    cutoff_date = "2020-06-04"
+    val_start = "2020-04-20"
+
+    # Clean post-cutoff (2020-06-09 onward): 15 steps at 5-day spacing.
+    post_clean = pd.date_range("2020-06-09", periods=15, freq="5D")
+    # Perturbed post-cutoff (2020-06-09 onward): 45 steps at 10-day spacing (shifts full-series median from 5d to 10d).
+    post_pert = pd.date_range("2020-06-09", periods=45, freq="10D")
+
+    def _build_volume_frames(post_dates: pd.DatetimeIndex) -> tuple[pd.DataFrame, pd.DataFrame]:
+        all_dates = base_dates.append(post_dates)
+        dt_arr = np.full(len(all_dates), 5.0, dtype=np.float64)
+        dt_arr[1:] = np.diff(all_dates.to_numpy()).astype("timedelta64[s]").astype(np.float64) / 86400.0
+        t_days = (all_dates - all_dates[0]).days.to_numpy(dtype=np.float64)
+
+        prod_parts: list[pd.DataFrame] = []
+        for idx, (well, q0, wc0) in enumerate((("M-1", 600.0, 0.12), ("M-2", 420.0, 0.22))):
+            # Separate per-channel RNGs so prefix rows <= 2020-06-04 are bit-for-bit identical regardless of tail len.
+            noise_oil = np.random.default_rng(100 + idx).normal(0.0, q0 * 0.02, size=len(all_dates))
+            noise_wc = np.random.default_rng(200 + idx).normal(0.0, 0.01, size=len(all_dates))
+            oil_rate = np.maximum(q0 * np.exp(-0.0012 * t_days) + noise_oil, 20.0)
+            wc = np.clip(wc0 + 0.0004 * t_days + noise_wc, 0.05, 0.90)
+            wat_rate = oil_rate * wc / (1.0 - wc)
+            prod_parts.append(
+                pd.DataFrame(
+                    {
+                        "date": all_dates.strftime("%Y-%m-%d"),
+                        "well": well,
+                        "bore_oil_vol": oil_rate * dt_arr,
+                        "bore_wat_vol": wat_rate * dt_arr,
+                    }
+                )
+            )
+        i_rng = np.random.default_rng(300)
+        wi_rate = np.maximum(900.0 + i_rng.normal(0.0, 20.0, size=len(all_dates)), 100.0)
+        inj_df = pd.DataFrame(
+            {
+                "date": all_dates.strftime("%Y-%m-%d"),
+                "well": "MI-1",
+                "bore_wi_vol": wi_rate * dt_arr,
+            }
+        )
+        return pd.concat(prod_parts, ignore_index=True), inj_df
+
+    p_clean_df, i_clean_df = _build_volume_frames(post_clean)
+    p_pert_df, i_pert_df = _build_volume_frames(post_pert)
+
+    p_c, i_c = tmp_path / "vol_p_clean.csv", tmp_path / "vol_i_clean.csv"
+    p_p, i_p = tmp_path / "vol_p_pert.csv", tmp_path / "vol_i_pert.csv"
+    p_clean_df.to_csv(p_c, index=False)
+    i_clean_df.to_csv(i_c, index=False)
+    p_pert_df.to_csv(p_p, index=False)
+    i_pert_df.to_csv(i_p, index=False)
+
+    # 1. Loader with explicit cutoff_date infers step_days strictly from pre-cutoff rows and preserves row-0 rates.
+    ds_c_cut = load_field_csv(p_c, injectors_csv=i_c, cutoff_date=cutoff_date)
+    ds_p_cut = load_field_csv(p_p, injectors_csv=i_p, cutoff_date=cutoff_date)
+    assert ds_c_cut.cadence == ds_p_cut.cadence == "multi_day"
+    assert ds_c_cut.step_days == pytest.approx(5.0)
+    assert ds_p_cut.step_days == pytest.approx(5.0)
+    cut_ts = pd.Timestamp(cutoff_date)
+    pd.testing.assert_frame_equal(
+        ds_c_cut.obs_panel_df.loc[ds_c_cut.obs_panel_df["date"] < cut_ts].reset_index(drop=True),
+        ds_p_cut.obs_panel_df.loc[ds_p_cut.obs_panel_df["date"] < cut_ts].reset_index(drop=True),
+    )
+    pd.testing.assert_frame_equal(
+        ds_c_cut.inj_panel_df.loc[ds_c_cut.inj_panel_df["date"] < cut_ts].reset_index(drop=True),
+        ds_p_cut.inj_panel_df.loc[ds_p_cut.inj_panel_df["date"] < cut_ts].reset_index(drop=True),
+    )
+
+    # 2. End-to-end forecast invariance on first blind date (2020-06-04), both WITH and WITHOUT loader cutoff_date.
+    cfg = FieldForecastConfig(
+        val_start=val_start,
+        cutoff_date=cutoff_date,
+        horizon_days=15,
+        seq_len=6,
+        model_family="blend_all",
+        ensemble_seeds=(42,),
+        max_epochs=2,
+        device="cpu",
+        smoke=True,
+    )
+    for load_co in (cutoff_date, None):
+        ds_c = load_field_csv(p_c, injectors_csv=i_c, cutoff_date=load_co)
+        ds_p = load_field_csv(p_p, injectors_csv=i_p, cutoff_date=load_co)
+        res_c = run_field_forecast(ds_c, config=cfg)
+        res_p = run_field_forecast(ds_p, config=cfg)
+
+        assert res_c.cadence == res_p.cadence == "multi_day"
+        assert res_c.step_days == pytest.approx(5.0)
+        assert res_p.step_days == pytest.approx(5.0)
+        first_dt = res_c.predictions_df["target_date"].min()
+        assert first_dt == cut_ts
+        sub_c = res_c.predictions_df.loc[res_c.predictions_df["target_date"] == first_dt].sort_values("well")
+        sub_p = res_p.predictions_df.loc[res_p.predictions_df["target_date"] == first_dt].sort_values("well")
+        assert sub_c["well"].tolist() == sub_p["well"].tolist() == ["M-1", "M-2"]
+        np.testing.assert_allclose(
+            sub_c["oil_P50_mid"].to_numpy(), sub_p["oil_P50_mid"].to_numpy(), rtol=0.0, atol=1e-10
+        )
+        np.testing.assert_allclose(sub_c["wc_P50_mid"].to_numpy(), sub_p["wc_P50_mid"].to_numpy(), rtol=0.0, atol=1e-10)
+
+
+def test_multiday_torch_sanitizes_non_finite_and_aborts_non_finite_val_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    from volve import adapter_forecast as af
+    from volve.models import SingleTargetQuantileGRU
+
+    rng = np.random.default_rng(17)
+    n_tr = 30
+    x_seq = rng.normal(size=(n_tr, 6, 5))
+    x_stat = np.zeros((n_tr, 6), dtype=np.float64)
+    x_stat[:, 0] = 1.0
+    x_stat[:, 2:] = rng.normal(size=(n_tr, 4))
+    y = rng.normal(size=n_tr)
+    dates = pd.date_range("2021-01-01", periods=n_tr, freq="10D").to_numpy()
+    x_ev = rng.normal(size=(5, 6, 5))
+    s_ev = np.zeros((5, 6), dtype=np.float64)
+    s_ev[:, 0] = 1.0
+    s_ev[:, 2:] = rng.normal(size=(5, 4))
+
+    # 1. Non-finite inputs (NaN, +Inf, -Inf) in sequence/static features sanitize cleanly to finite outputs.
+    x_seq_dirty = x_seq.copy()
+    x_seq_dirty[0, 0, 0] = np.nan
+    x_seq_dirty[1, 2, 1] = np.inf
+    x_seq_dirty[2, 3, 2] = -np.inf
+    x_stat_dirty = x_stat.copy()
+    x_stat_dirty[0, 2] = np.inf
+    x_stat_dirty[1, 3] = -np.inf
+    x_stat_dirty[2, 4] = np.nan
+    x_ev_dirty = x_ev.copy()
+    x_ev_dirty[0, 0, 0] = np.inf
+    x_ev_dirty[1, 1, 1] = -np.inf
+    x_ev_dirty[2, 2, 2] = np.nan
+
+    (out_dirty,) = af._train_predict_multiday_torch(
+        SingleTargetQuantileGRU,
+        x_seq_dirty,
+        x_stat_dirty,
+        y,
+        dates,
+        [x_ev_dirty],
+        [s_ev],
+        n_wells_oh=2,
+        seed=42,
+        max_epochs=3,
+        device=torch.device("cpu"),
+    )
+    assert out_dirty.shape == (5, 3)
+    assert np.isfinite(out_dirty).all()
+
+    # 2. Non-finite validation loss fails explicitly without stepping LR scheduler or running extra epochs.
+    y_nan_val = y.copy()
+    y_nan_val[-3:] = np.nan  # strictly in chronological validation tail
+    sched_calls: list[float] = []
+    orig_step = torch.optim.lr_scheduler.ReduceLROnPlateau.step
+
+    def _spy_step(
+        self: torch.optim.lr_scheduler.ReduceLROnPlateau, metrics: float, *args: object, **kwargs: object
+    ) -> None:
+        sched_calls.append(float(metrics))
+        orig_step(self, metrics, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(torch.optim.lr_scheduler.ReduceLROnPlateau, "step", _spy_step)
+    val_eval_count = 0
+    orig_pinball = af.pinball_loss
+
+    def _spy_pinball(pred: torch.Tensor, target: torch.Tensor, qs: torch.Tensor) -> torch.Tensor:
+        nonlocal val_eval_count
+        if not torch.is_grad_enabled():
+            val_eval_count += 1
+        return orig_pinball(pred, target, qs)
+
+    monkeypatch.setattr(af, "pinball_loss", _spy_pinball)
+
+    with pytest.raises(ValueError, match="Non-finite validation loss"):
+        af._train_predict_multiday_torch(
+            SingleTargetQuantileGRU,
+            x_seq,
+            x_stat,
+            y_nan_val,
+            dates,
+            [x_ev],
+            [s_ev],
+            n_wells_oh=2,
+            seed=42,
+            max_epochs=8,
+            device=torch.device("cpu"),
+        )
+    assert val_eval_count == 1
+    assert sched_calls == []
+
+    # 3. Non-finite training loss also fails explicitly before validation or scheduler step.
+    val_eval_count = 0
+    y_nan_tr = y.copy()
+    y_nan_tr[0] = np.nan
+    with pytest.raises(ValueError, match="Non-finite training loss"):
+        af._train_predict_multiday_torch(
+            SingleTargetQuantileGRU,
+            x_seq,
+            x_stat,
+            y_nan_tr,
+            dates,
+            [x_ev],
+            [s_ev],
+            n_wells_oh=2,
+            seed=42,
+            max_epochs=8,
+            device=torch.device("cpu"),
+        )
+    assert val_eval_count == 0
+    assert sched_calls == []
+
+    # 4. Valid training remains untouched and responds to opposite targets.
+    (out_pos,) = af._train_predict_multiday_torch(
+        SingleTargetQuantileGRU,
+        x_seq,
+        x_stat,
+        np.full(n_tr, 2.0, dtype=np.float64),
+        dates,
+        [x_ev],
+        [s_ev],
+        n_wells_oh=2,
+        seed=42,
+        max_epochs=3,
+        device=torch.device("cpu"),
+    )
+    (out_neg,) = af._train_predict_multiday_torch(
+        SingleTargetQuantileGRU,
+        x_seq,
+        x_stat,
+        np.full(n_tr, -2.0, dtype=np.float64),
+        dates,
+        [x_ev],
+        [s_ev],
+        n_wells_oh=2,
+        seed=42,
+        max_epochs=3,
+        device=torch.device("cpu"),
+    )
+    assert np.isfinite(out_pos).all() and np.isfinite(out_neg).all()
+    assert not np.allclose(out_pos, out_neg)
+
+    # 5. _enforce_calibrated_non_crossing sanitizes NaN/+Inf/-Inf to finite physical bounds.
+    bad_df = pd.DataFrame(
+        {
+            "oil_P90_low": [np.nan, -np.inf],
+            "oil_P50_mid": [100.0, np.inf],
+            "oil_P10_high": [np.inf, 120.0],
+            "oil_P90_cal": [-np.inf, np.nan],
+            "oil_P10_cal": [np.nan, np.inf],
+            "wc_P90_low": [np.nan, -np.inf],
+            "wc_P50_mid": [0.4, np.inf],
+            "wc_P10_high": [np.inf, 0.8],
+            "wc_P90_cal": [np.nan, -np.inf],
+            "wc_P10_cal": [np.inf, np.nan],
+        }
+    )
+    clean_df = af._enforce_calibrated_non_crossing(bad_df)
+    assert np.isfinite(clean_df.to_numpy(dtype=np.float64)).all()
+    _assert_non_crossing(clean_df)

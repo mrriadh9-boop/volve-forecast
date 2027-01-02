@@ -209,3 +209,182 @@ def test_tcn_trainer_handles_batch_size_remainder_one():
     )
     assert out.shape == (5, 3)
     assert np.isfinite(out).all()
+
+
+def test_egg_mode1_open_loop_future_injector_perturbation_and_unsorted_fw_days():
+    from volve.egg_mode1 import _fit_predict_crmp_koval_open_loop
+
+    ds = generate_synthetic_egg_dataset(n_prior=3, total_days=900, step_days=10, t_cut_days=600, seed=61)
+    obs_df = ds["obs_df"]
+    inj_clean = ds["inj_df"]
+    t_cut = float(ds["t_cut_days"])
+    blind_days = np.array(sorted(obs_df.loc[obs_df["days"] > t_cut, "days"].unique()), dtype=np.float64)
+
+    # Perturb post-t_cut injection rates and add a strictly post-t_cut-only injector well.
+    inj_pert = inj_clean.copy()
+    post_m = inj_pert["days"] > t_cut
+    inj_pert.loc[post_m, "winj_rate_sm3d"] = inj_pert.loc[post_m, "winj_rate_sm3d"] * 10.0 + 5000.0
+    post_only = inj_clean.loc[post_m & (inj_clean["well"] == inj_clean["well"].iloc[0])].copy()
+    post_only["well"] = "INJ_POST_ONLY"
+    post_only["winj_rate_sm3d"] = 9999.0
+    inj_pert = pd.concat([inj_pert, post_only], ignore_index=True)
+
+    fc_clean = _fit_predict_crmp_koval_open_loop(obs_df, inj_clean, t_cut, blind_days)
+    fc_pert = _fit_predict_crmp_koval_open_loop(obs_df, inj_pert, t_cut, blind_days)
+
+    pd.testing.assert_frame_equal(fc_clean, fc_pert, rtol=0.0, atol=0.0)
+    assert np.isfinite(fc_pert["oil_P50"].to_numpy()).all()
+    assert np.isfinite(fc_pert["wc_P50"].to_numpy()).all()
+
+    # Non-30d-aligned t_cut_days where t_cut_days > fut_bins[0]*30+15 (e.g. obs stops at 600, t_cut_days=650).
+    # Verify exact sorted-interpolation reference values and prove unsorted np.interp would diverge materially.
+    obs_gap = obs_df.loc[(obs_df["days"] <= 600.0) | (obs_df["days"] > 650.0)].copy()
+    inj_gap = inj_clean.loc[(inj_clean["days"] <= 600.0) | (inj_clean["days"] > 650.0)].copy()
+    blind_gap = np.array(sorted(obs_gap.loc[obs_gap["days"] > 650.0, "days"].unique()), dtype=np.float64)
+    fc_gap = _fit_predict_crmp_koval_open_loop(obs_gap, inj_gap, 650.0, blind_gap)
+    assert not fc_gap.empty
+    assert np.isfinite(fc_gap["oil_P50"].to_numpy()).all()
+    assert (fc_gap["oil_P50"] >= 0.0).all()
+    assert fc_gap["wc_P50"].between(0.0, 1.0).all()
+
+    # Reconstruct exact CRMP+Koval monthly simulation knots for the gap case to verify sorted vs unsorted interp.
+    from volve.norne_open_loop import MonthlyCRMPKovalModel
+
+    obs_m_g, inj_m_g, cutoff_ts_g, bin_to_ts_g, step_d_g = _panel_to_monthly_crmp_inputs(obs_gap, inj_gap, 650.0)
+    ref_model = MonthlyCRMPKovalModel(min_crm_active_months=4, min_koval_active_months=3)
+    ref_model.fit(obs_m_g, inj_m_g, eval_wells=EGG_PRODUCERS, fit_cutoff=cutoff_ts_g)
+    inj_pre_g = inj_gap.loc[(inj_gap["days"] > 0.0) & (inj_gap["days"] <= 650.0)]
+    trail_g = inj_pre_g.loc[(inj_pre_g["days"] > 620.0) & (inj_pre_g["days"] <= 650.0)]
+    if trail_g.empty:
+        trail_g = inj_pre_g
+    frozen_g = {
+        w: float(trail_g.loc[trail_g["well"] == w, "winj_rate_sm3d"].mean()) for w in sorted(inj_pre_g["well"].unique())
+    }
+    last_b = max(bin_to_ts_g)
+    max_fb = int(np.floor((float(np.max(blind_gap)) - step_d_g + 1e-9) / 30.0))
+    fut_bins_g = list(range(last_b + 1, max(max_fb + 1, last_b + 2)))
+    fut_inj_g, fut_obs_g = [], []
+    for b in fut_bins_g:
+        ts_b = bin_to_ts_g[last_b] + pd.DateOffset(months=int(b - last_b))
+        row_i = {"bin_id": b, "month_start": ts_b, **{f"tot_inj_rate::{w}": v for w, v in frozen_g.items()}}
+        fut_inj_g.append(row_i)
+        for w in EGG_PRODUCERS:
+            fut_obs_g.append(
+                {
+                    "well": w,
+                    "bin_id": b,
+                    "month_start": ts_b,
+                    "days_in_period": 30.0,
+                    "liq_rate_obs": np.nan,
+                    "oil_rate_obs": np.nan,
+                    "water_rate_obs": np.nan,
+                    "wc_obs": np.nan,
+                }
+            )
+    fc_raw_g = ref_model.predict_open_loop(
+        pd.concat([obs_m_g, pd.DataFrame(fut_obs_g)], ignore_index=True),
+        pd.concat([inj_m_g, pd.DataFrame(fut_inj_g)], ignore_index=True),
+        eval_wells=EGG_PRODUCERS,
+        t_cut=cutoff_ts_g,
+        frozen_inj=True,
+    )
+    max_unsorted_err = 0.0
+    for w in EGG_PRODUCERS:
+        fw_w = fc_raw_g.loc[fc_raw_g["well"] == w].sort_values("month_start")
+        w_pre = obs_gap.loc[(obs_gap["well"] == w) & (obs_gap["days"] > 0.0) & (obs_gap["days"] <= 650.0)].sort_values(
+            "days"
+        )
+        w_tr = w_pre.loc[w_pre["days"] > 620.0]
+        if w_tr.empty:
+            w_tr = w_pre.tail(1)
+        anc_o = float(w_tr["oil_rate_sm3d"].mean())
+        anc_w = float(w_tr["wc_frac"].mean())
+        fw_days_raw = np.concatenate(
+            [[650.0], np.array([float(b * 30.0 + 15.0) for b in fut_bins_g[: len(fw_w)]], dtype=np.float64)]
+        )
+        assert fw_days_raw[0] > fw_days_raw[1], "Expected unsorted knot order before mergesort."
+        o_vals_raw = np.concatenate([[anc_o], fw_w["oil_rate_sim"].fillna(0.0).to_numpy(dtype=np.float64)])
+        wc_vals_raw = np.concatenate([[anc_w], fw_w["wc_sim"].fillna(0.0).to_numpy(dtype=np.float64)])
+        ord_g = np.argsort(fw_days_raw, kind="mergesort")
+        ref_o = np.maximum(np.interp(blind_gap, fw_days_raw[ord_g], o_vals_raw[ord_g]), 0.0)
+        ref_wc = np.clip(np.interp(blind_gap, fw_days_raw[ord_g], wc_vals_raw[ord_g]), 0.0, 1.0)
+        unsorted_o = np.maximum(np.interp(blind_gap, fw_days_raw, o_vals_raw), 0.0)
+        max_unsorted_err = max(max_unsorted_err, float(np.max(np.abs(ref_o - unsorted_o))))
+
+        got_w = fc_gap.loc[fc_gap["well"] == w].sort_values("days")
+        np.testing.assert_allclose(got_w["oil_P50"].to_numpy(), ref_o, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(got_w["wc_P50"].to_numpy(), ref_wc, rtol=1e-12, atol=1e-12)
+    assert max_unsorted_err > 10.0, f"Expected unsorted interpolation divergence > 10 Sm3/d, got {max_unsorted_err}"
+
+
+def test_egg_mode1_arps_dca_finite_dedup_polyfit_and_exp_overflow_guard():
+    from volve.egg_mode1 import _fit_predict_arps_dca
+
+    # 1. Valid clean exponential decline matches analytical log-linear math exactly.
+    t_clean = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], dtype=np.float64)
+    q0, d_rate = 500.0, -0.005
+    obs_valid = pd.DataFrame(
+        {
+            "well": ["PROD1"] * len(t_clean),
+            "days": t_clean,
+            "date": pd.Timestamp("2011-01-01") + pd.to_timedelta(t_clean, unit="D"),
+            "oil_rate_sm3d": q0 * np.exp(d_rate * (t_clean - t_clean[0])),
+            "wc_frac": np.clip(0.10 + 0.002 * (t_clean - t_clean[0]), 0.0, 1.0),
+        }
+    )
+    targ = np.array([70.0, 100.0], dtype=np.float64)
+    out_valid = _fit_predict_arps_dca(obs_valid, origin_days=60.0, target_days=targ, wells=("PROD1",))
+    expected_q = q0 * np.exp(d_rate * (targ - t_clean[0]))
+    np.testing.assert_allclose(out_valid["oil_P50"].to_numpy(), expected_q, rtol=1e-10, atol=1e-10)
+
+    # 2. Duplicate timestamps + NaN/Inf values do not raise RankWarning/LinAlgError or emit NaN/Inf.
+    obs_dirty = pd.DataFrame(
+        {
+            "well": ["PROD1"] * 7,
+            "days": [10.0, 10.0, 10.0, 10.0, 20.0, 30.0, 40.0],
+            "date": pd.Timestamp("2011-01-01") + pd.to_timedelta([10, 10, 10, 10, 20, 30, 40], unit="D"),
+            "oil_rate_sm3d": [100.0, np.inf, np.nan, 200.0, 180.0, -np.inf, 160.0],
+            "wc_frac": [0.2, np.nan, np.inf, 0.25, 0.30, np.nan, 0.35],
+        }
+    )
+    out_dirty = _fit_predict_arps_dca(obs_dirty, origin_days=40.0, target_days=targ, wells=("PROD1",))
+    assert np.isfinite(out_dirty["oil_P50"].to_numpy()).all()
+    assert (out_dirty["oil_P50"] >= 0.0).all()
+    assert np.isfinite(out_dirty["wc_P50"].to_numpy()).all()
+    assert out_dirty["wc_P50"].between(0.0, 1.0).all()
+
+    # 3. Large finite rate (1e23) preserves exact finite parity (no arbitrary clip at exp(50)).
+    obs_large = pd.DataFrame(
+        {
+            "well": ["PROD1"] * len(t_clean),
+            "days": t_clean,
+            "date": pd.Timestamp("2011-01-01") + pd.to_timedelta(t_clean, unit="D"),
+            "oil_rate_sm3d": np.full(len(t_clean), 1e23, dtype=np.float64),
+            "wc_frac": np.full(len(t_clean), 0.25, dtype=np.float64),
+        }
+    )
+    out_large = _fit_predict_arps_dca(obs_large, origin_days=60.0, target_days=targ, wells=("PROD1",))
+    np.testing.assert_allclose(out_large["oil_P50"].to_numpy(), np.full(len(targ), 1e23), rtol=1e-10, atol=0.0)
+
+    # 4. Normal float64 underflow is preserved (exp(-1000) -> 0.0) while actual float64 overflow (>709.78) is capped.
+    t_late = np.array([40000.0, 40010.0, 40020.0, 40030.0], dtype=np.float64)
+    obs_overflow = pd.DataFrame(
+        {
+            "well": ["PROD1"] * 4,
+            "days": t_late,
+            "date": pd.Timestamp("2011-01-01") + pd.to_timedelta(t_late, unit="D"),
+            "oil_rate_sm3d": 500.0 * np.exp(-0.02 * (t_late - t_late[0])),
+            "wc_frac": [0.2, 0.22, 0.24, 0.26],
+        }
+    )
+    # target_days=0.0 -> exp_arg ~ +806 > log(finfo.max); target_days=90000.0 -> exp_arg ~ -994 -> underflows to 0.0
+    out_ovf = _fit_predict_arps_dca(
+        obs_overflow,
+        origin_days=40030.0,
+        target_days=np.array([0.0, 90000.0], dtype=np.float64),
+        wells=("PROD1",),
+    )
+    vals_ovf = out_ovf["oil_P50"].to_numpy()
+    assert np.isfinite(vals_ovf).all()
+    assert np.isclose(vals_ovf[0], float(np.exp(np.log(np.finfo(np.float64).max))), rtol=1e-12, atol=0.0)
+    assert vals_ovf[1] == 0.0

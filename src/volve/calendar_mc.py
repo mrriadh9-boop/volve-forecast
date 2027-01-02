@@ -708,15 +708,15 @@ def select_calendar_mc_method(val_df: pd.DataFrame, default_method: str = "movin
         return default_method
     scores: dict[str, tuple[int, float, float]] = {}
     for meth, g in val_df.groupby("Uptime Method"):
+        cov_err = float(np.mean(np.abs(g["MC Cov 80 (%)"].to_numpy(dtype=np.float64) - 80.0)))
+        winkler = float(np.mean(g["MC Winkler (kSm3)"].to_numpy(dtype=np.float64)))
+        if not (np.isfinite(cov_err) and np.isfinite(winkler)):
+            continue
         drift_ok = 0
         if "Mean P50 Drift (%)" in g.columns:
             mean_abs_drift = float(np.mean(np.abs(g["Mean P50 Drift (%)"].to_numpy(dtype=np.float64))))
-            drift_ok = 0 if mean_abs_drift <= 2.5 else 1
-        scores[str(meth)] = (
-            drift_ok,
-            float(np.mean(np.abs(g["MC Cov 80 (%)"].to_numpy(dtype=np.float64) - 80.0))),
-            float(np.mean(g["MC Winkler (kSm3)"].to_numpy(dtype=np.float64))),
-        )
+            drift_ok = 0 if (np.isfinite(mean_abs_drift) and mean_abs_drift <= 2.5) else 1
+        scores[str(meth)] = (drift_ok, cov_err, winkler)
     return min(scores, key=lambda k: scores[k]) if scores else default_method
 
 
@@ -784,8 +784,15 @@ def validate_calendar_mc_calibration(
                     assert fit_up["target_date"].max() < st
                     assert fit_rt["target_date"].max() < st
                 else:
-                    fit_up = up_hist.loc[up_hist["target_date"] != st] if len(up_hist) > 40 else up_hist
-                    fit_rt = rate_src.loc[rate_src["target_date"] != st] if len(rate_src) > 40 else rate_src
+                    fit_up = up_hist.loc[(up_hist["target_date"] < st) | (up_hist["target_date"] > en)]
+                    fit_rt = rate_src.loc[(rate_src["target_date"] < st) | (rate_src["target_date"] > en)]
+                    if (
+                        len(fit_up) < 40
+                        or int(fit_up["target_date"].nunique()) < 30
+                        or len(fit_rt) < 40
+                        or int(fit_rt["target_date"].nunique()) < 30
+                    ):
+                        continue
 
                 um = fit_uptime_stochastic_model(
                     fit_up,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,13 @@ import torch
 import torch.nn as nn
 from sklearn.ensemble import HistGradientBoostingRegressor
 
-from volve.adapter_io import FieldDataset, _as_dt64_ns
+from volve.adapter_io import (
+    FieldDataset,
+    _as_dt64_ns,
+    _build_obs_panel_df,
+    _compute_backward_dt_days,
+    _infer_cadence,
+)
 from volve.calibration import (
     MC_LOG_CLIP_HI,
     MC_LOG_CLIP_LO,
@@ -129,31 +135,36 @@ class FieldForecastResult:
     output_dir: Path | None = None
 
 
+def _finite_zero(arr: Any) -> np.ndarray:
+    """Convert array-like values to float64 with NaN and ±Inf replaced by 0.0."""
+    return np.nan_to_num(np.asarray(arr, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def _enforce_calibrated_non_crossing(df: pd.DataFrame) -> pd.DataFrame:
     """Enforce strict non-crossing and physical bounds on raw and calibrated quantiles."""
     out = df.copy()
     o_raw = np.sort(
-        np.clip(out[["oil_P90_low", "oil_P50_mid", "oil_P10_high"]].to_numpy(dtype=np.float64), 0.0, None),
+        np.clip(_finite_zero(out[["oil_P90_low", "oil_P50_mid", "oil_P10_high"]].to_numpy()), 0.0, None),
         axis=1,
     )
     out["oil_P90_low"], out["oil_P50_mid"], out["oil_P10_high"] = o_raw[:, 0], o_raw[:, 1], o_raw[:, 2]
 
     w_raw = np.sort(
-        np.clip(out[["wc_P90_low", "wc_P50_mid", "wc_P10_high"]].to_numpy(dtype=np.float64), 0.0, 1.0),
+        np.clip(_finite_zero(out[["wc_P90_low", "wc_P50_mid", "wc_P10_high"]].to_numpy()), 0.0, 1.0),
         axis=1,
     )
     out["wc_P90_low"], out["wc_P50_mid"], out["wc_P10_high"] = w_raw[:, 0], w_raw[:, 1], w_raw[:, 2]
 
     if "oil_P90_cal" in out.columns and "oil_P10_cal" in out.columns:
         o50 = out["oil_P50_mid"].to_numpy(dtype=np.float64)
-        o90 = np.clip(np.minimum(out["oil_P90_cal"].to_numpy(dtype=np.float64), o50), 0.0, None)
-        o10 = np.maximum(out["oil_P10_cal"].to_numpy(dtype=np.float64), o50)
+        o90 = np.clip(np.minimum(_finite_zero(out["oil_P90_cal"].to_numpy()), o50), 0.0, None)
+        o10 = np.maximum(_finite_zero(out["oil_P10_cal"].to_numpy()), o50)
         out["oil_P90_cal"], out["oil_P10_cal"] = o90, o10
 
     if "wc_P90_cal" in out.columns and "wc_P10_cal" in out.columns:
         w50 = out["wc_P50_mid"].to_numpy(dtype=np.float64)
-        w90 = np.clip(np.minimum(out["wc_P90_cal"].to_numpy(dtype=np.float64), w50), 0.0, 1.0)
-        w10 = np.clip(np.maximum(out["wc_P10_cal"].to_numpy(dtype=np.float64), w50), 0.0, 1.0)
+        w90 = np.clip(np.minimum(_finite_zero(out["wc_P90_cal"].to_numpy()), w50), 0.0, 1.0)
+        w10 = np.clip(np.maximum(_finite_zero(out["wc_P10_cal"].to_numpy()), w50), 0.0, 1.0)
         out["wc_P90_cal"], out["wc_P10_cal"] = w90, w10
     return out
 
@@ -187,8 +198,8 @@ def _resolve_splits(
             raise ValueError(
                 f"Insufficient dates before cutoff_date={cut_ts.strftime('%Y-%m-%d')} (found {len(pre_dates)})."
             )
-        # Target ~15% of total timeline (≈20% of a 75% pre-cutoff window).
-        target_len = max(1, int(round(0.15 * len(u_dates))))
+        # Target ~20% of pre-cutoff window (≈15% of total timeline for a 75% split) without peeking post-cutoff.
+        target_len = max(1, int(round(0.20 * len(pre_dates))))
         v_idx = max(1, len(pre_dates) - target_len)
         val_ts = pre_dates[v_idx]
     else:
@@ -487,6 +498,7 @@ def _build_multiday_features(
     horizon_steps: int,
     lookback_steps: int,
     wells: Sequence[str],
+    encode_wells: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """Build strictly causal step-level features and H-step targets from multi-day panels."""
     if not inj_panel_df.empty:
@@ -503,8 +515,13 @@ def _build_multiday_features(
         inj_roll3 = pd.Series(dtype=np.float64)
         inj_roll6 = pd.Series(dtype=np.float64)
 
+    enc_wells = list(wells) if encode_wells is None else list(encode_wells)
+    well_to_idx = {str(w): i for i, w in enumerate(enc_wells)}
+    unknown_well_idx = len(enc_wells)
+
     rows: list[dict[str, Any]] = []
-    for wi, w in enumerate(wells):
+    for w in wells:
+        wi = well_to_idx.get(str(w), unknown_well_idx)
         gw = obs_panel_df.loc[obs_panel_df["well"] == w].sort_values("date").reset_index(drop=True)
         n = len(gw)
         if n <= horizon_steps:
@@ -512,9 +529,9 @@ def _build_multiday_features(
         days = gw["days"].to_numpy(dtype=np.float64)
         d_idx = pd.DatetimeIndex(_as_dt64_ns(gw["date"]).to_numpy())
         dates = d_idx.to_numpy()
-        oil = np.maximum(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
-        wc = np.clip(gw["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
-        liq = np.maximum(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
+        oil = np.maximum(_finite_zero(gw["oil_rate_sm3d"].to_numpy()), 0.0)
+        wc = np.clip(_finite_zero(gw["wc_frac"].to_numpy()), 0.0, 1.0)
+        liq = np.maximum(_finite_zero(gw["liq_rate_sm3d"].to_numpy()), 0.0)
         dt_arr = gw["dt_days"].to_numpy(dtype=np.float64)
         inj_cur_arr = _align_series_causal(inj_total, d_idx)
         inj_r3_arr = _align_series_causal(inj_roll3, d_idx)
@@ -571,6 +588,7 @@ def _build_multiday_sequences(
     meta_df: pd.DataFrame,
     seq_len: int,
     wells: Sequence[str],
+    encode_wells: Sequence[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build causal 3D sequences `(N, seq_len, 5)` and static `(N, W + 4)` for multi-day cadence."""
     if not inj_panel_df.empty:
@@ -583,8 +601,9 @@ def _build_multiday_sequences(
     else:
         inj_total = pd.Series(dtype=np.float64)
 
-    n_wells = len(wells)
-    well_to_oh = {w: i for i, w in enumerate(wells)}
+    enc_wells = list(wells) if encode_wells is None else list(encode_wells)
+    n_wells = len(enc_wells)
+    well_to_oh = {str(w): i for i, w in enumerate(enc_wells)}
     per_well_mat: dict[str, np.ndarray] = {}
     per_well_idx: dict[str, dict[pd.Timestamp, int]] = {}
     for w in wells:
@@ -592,9 +611,9 @@ def _build_multiday_sequences(
         d_idx = pd.DatetimeIndex(_as_dt64_ns(gw["date"]).to_numpy())
         d_ts = [pd.Timestamp(x) for x in d_idx.to_numpy()]
         d_days = gw["days"].to_numpy(dtype=np.float64)
-        oil = np.maximum(gw["oil_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
-        wc = np.clip(gw["wc_frac"].to_numpy(dtype=np.float64), 0.0, 1.0)
-        liq = np.maximum(gw["liq_rate_sm3d"].to_numpy(dtype=np.float64), 0.0)
+        oil = np.maximum(_finite_zero(gw["oil_rate_sm3d"].to_numpy()), 0.0)
+        wc = np.clip(_finite_zero(gw["wc_frac"].to_numpy()), 0.0, 1.0)
+        liq = np.maximum(_finite_zero(gw["liq_rate_sm3d"].to_numpy()), 0.0)
         inj = _align_series_causal(inj_total, d_idx)
         log_age = np.log1p(np.maximum(d_days, 0.0) / 365.0)
         per_well_mat[w] = np.column_stack([oil, wc, liq, inj, log_age])
@@ -619,7 +638,9 @@ def _build_multiday_sequences(
             x_seq[r_i, :pad_n] = mat[0]
             x_seq[r_i, pad_n:] = mat[0 : end_i + 1]
         s0 = max(0, end_i - 3 + 1)
-        x_stat[r_i, well_to_oh[w]] = 1.0
+        oh_idx = well_to_oh.get(w)
+        if oh_idx is not None:
+            x_stat[r_i, oh_idx] = 1.0
         x_stat[r_i, n_wells] = mat[end_i, 0]
         x_stat[r_i, n_wells + 1] = mat[end_i, 1]
         x_stat[r_i, n_wells + 2] = float(np.mean(mat[s0 : end_i + 1, 2]))
@@ -664,12 +685,13 @@ def _train_predict_multiday_torch(
         tr_m = np.ones(n_all, dtype=bool)
         va_m = np.ones(n_all, dtype=bool)
 
-    seq_tr_raw = np.asarray(X_seq_tr[tr_m], dtype=np.float64)
+    seq_tr_raw = _finite_zero(X_seq_tr[tr_m])
+    seq_va_raw = _finite_zero(X_seq_tr[va_m])
     seq_mu = np.mean(seq_tr_raw, axis=(0, 1), keepdims=True)
     seq_sd = np.maximum(np.std(seq_tr_raw, axis=(0, 1), keepdims=True), 1e-6)
 
-    st_tr_np = np.asarray(X_stat_tr[tr_m], dtype=np.float64).copy()
-    st_va_np = np.asarray(X_stat_tr[va_m], dtype=np.float64).copy()
+    st_tr_np = _finite_zero(X_stat_tr[tr_m])
+    st_va_np = _finite_zero(X_stat_tr[va_m])
     c_mu = np.mean(st_tr_np[:, n_wells_oh:], axis=0, keepdims=True) if st_tr_np.shape[1] > n_wells_oh else None
     c_sd = (
         np.maximum(np.std(st_tr_np[:, n_wells_oh:], axis=0, keepdims=True), 1e-6)
@@ -677,17 +699,14 @@ def _train_predict_multiday_torch(
         else None
     )
     if c_mu is not None and c_sd is not None:
-        st_tr_np[:, n_wells_oh:] = (st_tr_np[:, n_wells_oh:] - c_mu) / c_sd
-        st_va_np[:, n_wells_oh:] = (st_va_np[:, n_wells_oh:] - c_mu) / c_sd
+        st_tr_np[:, n_wells_oh:] = _finite_zero((st_tr_np[:, n_wells_oh:] - c_mu) / c_sd)
+        st_va_np[:, n_wells_oh:] = _finite_zero((st_va_np[:, n_wells_oh:] - c_mu) / c_sd)
 
-    xs_tr = torch.tensor(((seq_tr_raw - seq_mu) / seq_sd).astype(np.float32), device=device)
+    xs_tr = torch.tensor(_finite_zero((seq_tr_raw - seq_mu) / seq_sd).astype(np.float32), device=device)
     st_tr = torch.tensor(st_tr_np.astype(np.float32), device=device)
     yt_tr = torch.tensor(np.asarray(y_tr[tr_m], dtype=np.float32).reshape(-1), device=device)
 
-    xs_va = torch.tensor(
-        ((np.asarray(X_seq_tr[va_m], dtype=np.float64) - seq_mu) / seq_sd).astype(np.float32),
-        device=device,
-    )
+    xs_va = torch.tensor(_finite_zero((seq_va_raw - seq_mu) / seq_sd).astype(np.float32), device=device)
     st_va = torch.tensor(st_va_np.astype(np.float32), device=device)
     yt_va = torch.tensor(np.asarray(y_tr[va_m], dtype=np.float32).reshape(-1), device=device)
 
@@ -718,7 +737,7 @@ def _train_predict_multiday_torch(
     bad_epochs = 0
 
     try:
-        for _ in range(max(int(max_epochs), 1)):
+        for epoch in range(max(int(max_epochs), 1)):
             model.train()
             perm = torch.randperm(n_tr, generator=gen, device=device)
             for start in range(0, n_tr, bs):
@@ -728,6 +747,10 @@ def _train_predict_multiday_torch(
                 opt.zero_grad(set_to_none=True)
                 pred = model(xs_tr[idx], st_tr[idx])
                 loss = pinball_loss(pred, yt_tr[idx], qs).mean()
+                if not torch.isfinite(loss):
+                    raise ValueError(
+                        f"Non-finite training loss ({float(loss.item())!r}) encountered at epoch {epoch + 1}."
+                    )
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
@@ -736,6 +759,8 @@ def _train_predict_multiday_torch(
             with torch.no_grad():
                 vpred = model(xs_va, st_va)
                 vloss = float(pinball_loss(vpred, yt_va, qs).mean().item())
+            if not np.isfinite(vloss):
+                raise ValueError(f"Non-finite validation loss ({vloss!r}) encountered at epoch {epoch + 1}.")
             sched.step(vloss)
             if vloss < best_val - 1e-7:
                 best_val = vloss
@@ -753,12 +778,12 @@ def _train_predict_multiday_torch(
         with torch.no_grad():
             for x_ev, s_ev in zip(X_seq_eval_list, X_stat_eval_list, strict=True):
                 xs_ev = torch.tensor(
-                    ((np.asarray(x_ev, dtype=np.float64) - seq_mu) / seq_sd).astype(np.float32),
+                    _finite_zero((_finite_zero(x_ev) - seq_mu) / seq_sd).astype(np.float32),
                     device=device,
                 )
-                s_np = np.asarray(s_ev, dtype=np.float64).copy()
+                s_np = _finite_zero(s_ev)
                 if c_mu is not None and c_sd is not None:
-                    s_np[:, n_wells_oh:] = (s_np[:, n_wells_oh:] - c_mu) / c_sd
+                    s_np[:, n_wells_oh:] = _finite_zero((s_np[:, n_wells_oh:] - c_mu) / c_sd)
                 st_ev = torch.tensor(s_np.astype(np.float32), device=device)
                 outputs.append(model(xs_ev, st_ev).cpu().numpy())
     finally:
@@ -982,11 +1007,17 @@ def _run_multiday_forecast(
     cutoff_ts = pd.Timestamp(cutoff_date)
     val_start_ts = pd.Timestamp(val_start)
 
+    obs_dates = _as_dt64_ns(dataset.obs_panel_df["date"])
+    pre_obs_df = dataset.obs_panel_df.loc[obs_dates < cutoff_ts]
+    pre_wells = sorted(pre_obs_df["well"].astype(str).unique().tolist())
+    if not pre_wells:
+        raise ValueError(f"No pre-cutoff producer observations found before cutoff_date={cutoff_date}.")
+    all_wells = list(dataset.producers)
+
     step_days = float(dataset.step_days)
     horizon_steps = max(1, int(round(cfg.horizon_days / max(step_days, 1e-6))))
     eff_horizon_days = int(round(horizon_steps * step_days))
     lookback_steps = max(2, min(int(cfg.seq_len), 12))
-    wells = list(dataset.producers)
     feat_cols = list(_MULTIDAY_TAB_COLS)
 
     panel_df = _build_multiday_features(
@@ -994,7 +1025,8 @@ def _run_multiday_forecast(
         dataset.inj_panel_df,
         horizon_steps=horizon_steps,
         lookback_steps=lookback_steps,
-        wells=wells,
+        wells=all_wells,
+        encode_wells=pre_wells,
     )
     td = pd.to_datetime(panel_df["target_date"])
     tr_mask = (td < val_start_ts).to_numpy()
@@ -1052,12 +1084,12 @@ def _run_multiday_forecast(
             ob_ev: np.ndarray,
             wb_ev: np.ndarray,
         ) -> tuple[np.ndarray, np.ndarray]:
-            X_fit = df_fit[feat_cols].to_numpy(dtype=np.float64).copy()
-            X_ev = df_ev[feat_cols].to_numpy(dtype=np.float64).copy()
+            X_fit = _finite_zero(df_fit[feat_cols].to_numpy())
+            X_ev = _finite_zero(df_ev[feat_cols].to_numpy())
             mu = np.mean(X_fit[:, 1:], axis=0, keepdims=True)
             sd = np.maximum(np.std(X_fit[:, 1:], axis=0, keepdims=True), 1e-6)
-            X_fit[:, 1:] = (X_fit[:, 1:] - mu) / sd
-            X_ev[:, 1:] = (X_ev[:, 1:] - mu) / sd
+            X_fit[:, 1:] = _finite_zero((X_fit[:, 1:] - mu) / sd)
+            X_ev[:, 1:] = _finite_zero((X_ev[:, 1:] - mu) / sd)
             min_leaf = max(5, min(20, len(df_fit) // 10))
             oq = np.zeros((len(df_ev), 3), dtype=np.float64)
             wq = np.zeros((len(df_ev), 3), dtype=np.float64)
@@ -1100,18 +1132,33 @@ def _run_multiday_forecast(
 
     if wg > 0.0 or wt > 0.0:
         x_seq_tr, x_stat_tr = _build_multiday_sequences(
-            dataset.obs_panel_df, dataset.inj_panel_df, tr_df, seq_len=lookback_steps, wells=wells
+            dataset.obs_panel_df,
+            dataset.inj_panel_df,
+            tr_df,
+            seq_len=lookback_steps,
+            wells=all_wells,
+            encode_wells=pre_wells,
         )
         x_seq_va, x_stat_va = _build_multiday_sequences(
-            dataset.obs_panel_df, dataset.inj_panel_df, va_df, seq_len=lookback_steps, wells=wells
+            dataset.obs_panel_df,
+            dataset.inj_panel_df,
+            va_df,
+            seq_len=lookback_steps,
+            wells=all_wells,
+            encode_wells=pre_wells,
         )
         x_seq_te, x_stat_te = _build_multiday_sequences(
-            dataset.obs_panel_df, dataset.inj_panel_df, te_df, seq_len=lookback_steps, wells=wells
+            dataset.obs_panel_df,
+            dataset.inj_panel_df,
+            te_df,
+            seq_len=lookback_steps,
+            wells=all_wells,
+            encode_wells=pre_wells,
         )
         o_scale = max(float(np.std(y_do_tr)), 1.0)
         y_do_tr_s = y_do_tr / o_scale
         dates_tr = tr_df["target_date"].to_numpy()
-        n_w_oh = len(wells)
+        n_w_oh = len(pre_wells)
 
         for fam_w, model_cls in ((wg, SingleTargetQuantileGRU), (wt, SingleTargetQuantileTCN)):
             if fam_w <= 0.0:
@@ -1228,6 +1275,65 @@ def _run_multiday_forecast(
 # ---------------------------------------------------------------------------
 
 
+def _realign_dataset_cadence_pre_cutoff(dataset: FieldDataset, cutoff_date: str) -> FieldDataset:
+    """Re-infer cadence/step_days strictly from pre-cutoff rows and rebuild panels if shifted."""
+    cadence, step_days = _infer_cadence(
+        dataset.prod_df["NPD_WELL_BORE_NAME"],
+        dataset.prod_df["DATEPRD"],
+        cutoff_date=cutoff_date,
+    )
+    if cadence == dataset.cadence and np.isclose(step_days, float(dataset.step_days), rtol=0.0, atol=1e-12):
+        return dataset
+
+    all_min_date = pd.to_datetime(dataset.prod_df["DATEPRD"]).min()
+    if not dataset.inj_panel_df.empty:
+        all_min_date = min(all_min_date, pd.to_datetime(dataset.inj_panel_df["date"]).min())
+
+    default_basis = dataset.schema.input_basis if dataset.schema.input_basis in {"rate", "volume"} else "rate"
+    oil_basis = str(dataset.obs_panel_df.attrs.get("oil_basis", default_basis))
+    obs_panel_df = _build_obs_panel_df(
+        dataset.prod_df,
+        all_min_date=all_min_date,
+        cadence=cadence,
+        step_days=step_days,
+        oil_basis=oil_basis,
+    )
+
+    inj_panel_df = dataset.inj_panel_df
+    if not dataset.inj_panel_df.empty:
+        wi_basis = str(dataset.inj_panel_df.attrs.get("wi_basis", default_basis))
+        inj_parts: list[pd.DataFrame] = []
+        for iw, grp in dataset.inj_panel_df.groupby("well", sort=True):
+            gi = grp.sort_values("date").reset_index(drop=True)
+            old_rate = gi["winj_rate_sm3d"].to_numpy(dtype=np.float64)
+            old_dt = np.maximum(gi["dt_days"].to_numpy(dtype=np.float64), 1e-6)
+            raw_wi = old_rate * old_dt if (dataset.cadence == "multi_day" and wi_basis == "volume") else old_rate
+            dt_i = _compute_backward_dt_days(gi["date"], fallback_step=step_days)
+            wi_rate = raw_wi / np.maximum(dt_i, 1e-6) if (cadence == "multi_day" and wi_basis == "volume") else raw_wi
+            inj_parts.append(
+                pd.DataFrame(
+                    {
+                        "well": str(iw),
+                        "date": gi["date"].to_numpy(),
+                        "days": gi["days"].to_numpy(dtype=np.float64),
+                        "dt_days": dt_i,
+                        "winj_rate_sm3d": np.maximum(wi_rate, 0.0),
+                    }
+                )
+            )
+        inj_panel_df = pd.concat(inj_parts, ignore_index=True)
+        inj_panel_df["date"] = _as_dt64_ns(inj_panel_df["date"])
+        inj_panel_df.attrs["wi_basis"] = wi_basis
+
+    return replace(
+        dataset,
+        obs_panel_df=obs_panel_df,
+        inj_panel_df=inj_panel_df,
+        cadence=cadence,
+        step_days=step_days,
+    )
+
+
 def run_field_forecast(
     dataset: FieldDataset,
     config: FieldForecastConfig | None = None,
@@ -1242,6 +1348,7 @@ def run_field_forecast(
         cutoff_date=cfg.cutoff_date,
         val_start=cfg.val_start,
     )
+    dataset = _realign_dataset_cadence_pre_cutoff(dataset, cutoff_date)
 
     if dataset.cadence == "daily":
         (
