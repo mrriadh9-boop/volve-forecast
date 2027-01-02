@@ -860,3 +860,132 @@ def test_optimize_field_dataset_auto_cutoff(tmp_path: Path) -> None:
     assert len(res.optimal_schedule_df) == 1
     assert not res.connectivity_df.empty
     assert len(res.member_outcomes_df) == 4
+
+
+# ---------------------------------------------------------------------------
+# Config Validation, Fit Validation, Unfitted Behavior & Zero Injection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"horizon_days": 0}, "horizon_days"),
+        ({"step_days": 0.0}, "step_days"),
+        ({"step_days": -5.0}, "step_days"),
+        ({"n_control_blocks": 0}, "n_control_blocks"),
+        ({"inj_min_sm3d": -1.0}, "inj_min_sm3d"),
+        ({"inj_min_sm3d": 50.0, "inj_max_sm3d": 50.0}, "inj_min_sm3d"),
+        ({"inj_min_sm3d": 60.0, "inj_max_sm3d": 50.0}, "inj_min_sm3d"),
+        ({"total_inj_cap_sm3d": -10.0}, "total_inj_cap_sm3d"),
+        ({"max_ramp_sm3d": -1.0}, "max_ramp_sm3d"),
+        ({"water_cost_ratio": -0.1}, "water_cost_ratio"),
+        ({"risk_aversion": -0.01}, "risk_aversion"),
+        ({"risk_aversion": 1.01}, "risk_aversion"),
+        ({"cvar_alpha": 0.0}, "cvar_alpha"),
+        ({"cvar_alpha": 1.5}, "cvar_alpha"),
+        ({"n_bootstrap": 0}, "n_bootstrap"),
+        ({"l2_f_reg": -1e-4}, "l2_f_reg"),
+    ],
+)
+def test_optimization_config_validation_rejects_invalid_fields(kwargs: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        OptimizationConfig(**kwargs)  # type: ignore[arg-type]
+
+
+def test_surrogate_fit_and_unfitted_validation() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+
+    # Unfitted simulate_schedule raises RuntimeError
+    unfitted = WaterfloodSurrogateEnsemble()
+    with pytest.raises(RuntimeError, match="must be fitted"):
+        unfitted.simulate_schedule(np.zeros((1, 2)), np.array([10.0]))
+
+    # Empty obs / inj rejected
+    with pytest.raises(ValueError, match="obs_panel_df is empty"):
+        WaterfloodSurrogateEnsemble().fit(obs_df.iloc[:0], inj_df, cutoff=1080)
+    with pytest.raises(ValueError, match="inj_panel_df is empty"):
+        WaterfloodSurrogateEnsemble().fit(obs_df, inj_df.iloc[:0], cutoff=1080)
+
+    # Zero pre-cutoff rows (numeric and string cutoffs)
+    with pytest.raises(ValueError, match="Zero producer rows"):
+        WaterfloodSurrogateEnsemble().fit(obs_df, inj_df, cutoff=-10)
+    with pytest.raises(ValueError, match="Zero injector rows"):
+        WaterfloodSurrogateEnsemble().fit(obs_df, inj_df.loc[inj_df["days"] > 1080], cutoff=1080)
+    with pytest.raises(ValueError, match="Zero producer rows"):
+        WaterfloodSurrogateEnsemble().fit(obs_df, inj_df, cutoff="1990-01-01")
+    cut_str = pd.Timestamp(obs_df.loc[obs_df["days"] == 1080, "date"].iloc[0]).strftime("%Y-%m-%d")
+    with pytest.raises(ValueError, match="Zero injector rows"):
+        WaterfloodSurrogateEnsemble().fit(obs_df, inj_df.loc[inj_df["days"] > 1080], cutoff=cut_str)
+
+    # Fewer than 4 pre-cutoff steps rejected
+    obs_short = obs_df.loc[obs_df["days"] <= 30].copy()
+    inj_short = inj_df.loc[inj_df["days"] <= 30].copy()
+    with pytest.raises(ValueError, match="At least 4 pre-cutoff time steps"):
+        WaterfloodSurrogateEnsemble().fit(obs_short, inj_short, cutoff=30)
+
+    # Fitted simulate_schedule input checks
+    cfg = OptimizationConfig(horizon_days=120, step_days=10.0, n_bootstrap=2, seed=42)
+    ens = WaterfloodSurrogateEnsemble().fit(obs_df, inj_df, cutoff=1080, config=cfg)
+    with pytest.raises(ValueError, match="fractional_flow_model"):
+        ens.simulate_schedule(np.full((2, 2), 80.0), np.array([10.0, 10.0]), fractional_flow_model="bad")
+    with pytest.raises(ValueError, match="Expected inj_rates_matrix shape"):
+        ens.simulate_schedule(np.full((2, 3), 80.0), np.array([10.0, 10.0]))
+    with pytest.raises(ValueError, match="Step count mismatch"):
+        ens.simulate_schedule(np.full((2, 2), 80.0), np.array([10.0]))
+
+    # Invalid per-injector inj_bounds rejected
+    bad_bounds_cfg = OptimizationConfig(
+        horizon_days=120,
+        step_days=10.0,
+        n_bootstrap=2,
+        inj_bounds={"I1": (90.0, 50.0)},
+    )
+    with pytest.raises(ValueError, match="Invalid inj_bounds"):
+        optimize_waterflood_allocation(obs_df, inj_df, cutoff=1080, config=bad_bounds_cfg, surrogate=ens)
+
+    # optimize_field_dataset rejects FieldDataset without injectors
+    from types import SimpleNamespace
+
+    from volve.optimize import optimize_field_dataset
+
+    no_inj_ds = SimpleNamespace(has_injectors=False, inj_panel_df=pd.DataFrame())
+    with pytest.raises(ValueError, match="no positive injector data"):
+        optimize_field_dataset(no_inj_ds)
+
+
+def test_zero_injection_history_and_schedule() -> None:
+    obs_df, inj_df, _sched, _conn = _make_asymmetric_toy_twin()
+    inj_zero = inj_df.copy()
+    inj_zero["winj_rate_sm3d"] = 0.0
+
+    cfg = OptimizationConfig(
+        horizon_days=120,
+        step_days=10.0,
+        inj_min_sm3d=0.0,
+        inj_max_sm3d=100.0,
+        total_inj_cap_sm3d=0.0,
+        n_bootstrap=3,
+        seed=42,
+    )
+    ens = WaterfloodSurrogateEnsemble().fit(obs_df, inj_zero, cutoff=1080, config=cfg)
+    assert ens.is_fitted
+    assert all(v == 0.0 for v in ens.frozen_inj_rates.values())
+    # When cumulative allocated injection is zero, Koval falls back to produced-liquid throughput
+    assert not np.any(ens._use_alloc)
+
+    dt_steps = np.full(6, 10.0, dtype=np.float64)
+    zero_mat = np.zeros((6, len(ens.injectors)), dtype=np.float64)
+    for ff_mode in ("gentil_wor", "koval"):
+        sim = ens.simulate_schedule(zero_mat, dt_steps, fractional_flow_model=ff_mode)
+        assert np.all(np.isfinite(sim["cum_oil_ksm3"])) and np.all(sim["cum_oil_ksm3"] >= 0.0)
+        assert np.all(np.isfinite(sim["cum_wat_ksm3"])) and np.all(sim["cum_wat_ksm3"] >= 0.0)
+        liq_traj = sim["oil_traj"] + sim["wat_traj"]
+        # With zero injection drive, total liquid rate must monotonically decline by CRMP decay
+        assert np.all(np.diff(liq_traj, axis=1) <= 1e-10)
+
+    res = optimize_waterflood_allocation(obs_df, inj_zero, cutoff=1080, config=cfg, surrogate=ens)
+    rates = res.optimal_schedule_df[list(res.injectors)].to_numpy(dtype=np.float64)
+    np.testing.assert_allclose(rates, 0.0, atol=1e-10)
+    assert np.isfinite(res.surrogate_summary["optimized_oil_mean_ksm3"])
+    assert np.isfinite(res.surrogate_summary["delta_oil_pct"])
