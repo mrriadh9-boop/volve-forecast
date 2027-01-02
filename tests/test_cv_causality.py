@@ -21,6 +21,7 @@ from volve.cv_folds import (
 )
 from volve.data import build_field_water_injection, prepare_producer_daily
 from volve.features import HorizonDataset, build_horizon_dataset
+from volve.physics import build_per_injector_daily, get_injector_wells
 
 
 def _make_synthetic_volve_raw(seed: int = 42) -> pd.DataFrame:
@@ -277,9 +278,15 @@ def test_cv_folds_gbr_future_perturbation_invariance() -> None:
 
 def test_fit_per_fold_physics_models_future_perturbation_invariance() -> None:
     raw = _make_synthetic_volve_raw(seed=23)
-    wi = build_field_water_injection(raw)
+    wi_field = build_field_water_injection(raw)
+    inj_daily = build_per_injector_daily(raw)
+    inj_wells = get_injector_wells(inj_daily)
+    assert len(inj_wells) > 0
+    wi_cols = [c for c in inj_daily.columns if str(c).startswith(("wi::", "wi_7d::", "wi_30d::", "wi_60d::"))]
+    assert len(wi_cols) >= len(inj_wells)
+
     prod = prepare_producer_daily(raw)
-    ds = build_horizon_dataset(prod, wi, horizon_days=30, feature_set="v1_baseline")
+    ds = build_horizon_dataset(prod, wi_field, horizon_days=30, feature_set="v1_baseline")
     cfg = PipelineConfig()
     cfg.splits.test_cutoff = "2015-06-01"
     folds = _build_cv_folds(ds, cfg)
@@ -291,17 +298,28 @@ def test_fit_per_fold_physics_models_future_perturbation_invariance() -> None:
     for col in ("oil_24h", "wat_24h", "liq_24h", "BORE_OIL_VOL", "BORE_WAT_VOL"):
         if col in prod_pert.columns:
             prod_pert.loc[m_p, col] = prod_pert.loc[m_p, col] * 15.0 + 500.0
-    wi_pert = wi.copy()
-    wi_pert.loc[pd.to_datetime(wi_pert.index) >= cutoff_ts] *= 15.0
+    assert not prod_pert.loc[m_p, ["oil_24h", "wat_24h"]].equals(prod.loc[m_p, ["oil_24h", "wat_24h"]])
 
-    fm_clean = _fit_per_fold_physics_models(prod, wi, folds)
-    fm_pert = _fit_per_fold_physics_models(prod_pert, wi_pert, folds)
+    inj_pert = inj_daily.copy()
+    m_i = pd.to_datetime(inj_pert.index) >= cutoff_ts
+    assert m_i.sum() > 100
+    inj_pert.loc[m_i, wi_cols] = inj_pert.loc[m_i, wi_cols] * 15.0 + 500.0
+    assert not inj_pert.loc[m_i, wi_cols].equals(inj_daily.loc[m_i, wi_cols])
+    assert inj_pert.loc[~m_i, wi_cols].equals(inj_daily.loc[~m_i, wi_cols])
+
+    fm_clean = _fit_per_fold_physics_models(prod, inj_daily, folds)
+    fm_pert = _fit_per_fold_physics_models(prod_pert, inj_pert, folds)
     assert len(fm_clean) == len(folds)
 
+    total_fw_compared = 0
+    total_fw_positive = 0
+    expected_inj_keys = set(inj_wells)
     for f, (c_clean, k_clean), (c_pert, k_pert) in zip(folds, fm_clean, fm_pert, strict=True):
         vs_ts = pd.Timestamp(f["val_start"])
         assert pd.Timestamp(c_clean.fit_cutoff) <= vs_ts
         assert pd.Timestamp(k_clean.fit_cutoff) <= vs_ts
+        assert c_clean.injector_wells == inj_wells
+        assert c_pert.injector_wells == inj_wells
         assert set(c_clean.producer_params.keys()) == set(c_pert.producer_params.keys())
         assert len(c_clean.producer_params) > 0
         for p_name, pc in c_clean.producer_params.items():
@@ -309,13 +327,22 @@ def test_fit_per_fold_physics_models_future_perturbation_invariance() -> None:
             assert pc.tau_days == pytest.approx(pp.tau_days, rel=1e-10, abs=1e-10)
             assert pc.q0 == pytest.approx(pp.q0, rel=1e-10, abs=1e-10)
             assert pc.J_bhp == pytest.approx(pp.J_bhp, rel=1e-10, abs=1e-10)
+            assert len(pc.f_weights) > 0
+            assert set(pc.f_weights.keys()) == expected_inj_keys
+            assert set(pp.f_weights.keys()) == expected_inj_keys
             for iw, fw_c in pc.f_weights.items():
                 assert fw_c == pytest.approx(pp.f_weights[iw], rel=1e-10, abs=1e-10)
+                total_fw_compared += 1
+                if fw_c > 0.0:
+                    total_fw_positive += 1
         assert len(k_clean.producer_params) > 0
         for p_name, kc in k_clean.producer_params.items():
             kp = k_pert.producer_params[p_name]
             assert kc.K_val == pytest.approx(kp.K_val, rel=1e-10, abs=1e-10)
             assert kc.V_p == pytest.approx(kp.V_p, rel=1e-10, abs=1e-10)
+
+    assert total_fw_compared == len(folds) * 3 * len(inj_wells)
+    assert total_fw_positive > 0
 
 
 def test_pre_cutoff_uptime_and_calendar_oof_builders_causality() -> None:
