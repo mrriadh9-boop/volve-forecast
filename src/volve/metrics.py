@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -40,9 +42,22 @@ def atomic_save_csv(df: pd.DataFrame, path: Path | str) -> None:
 def atomic_save_joblib(obj: Any, path: Path | str) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-    joblib.dump(obj, tmp)
-    os.replace(tmp, p)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=p.parent,
+            prefix=f".{p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+        joblib.dump(obj, tmp_path)
+        os.replace(tmp_path, p)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def atomic_save_torch_checkpoint(
@@ -52,9 +67,22 @@ def atomic_save_torch_checkpoint(
 ) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-    save_torch_checkpoint(model, tmp, metadata=metadata)
-    os.replace(tmp, p)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=p.parent,
+            prefix=f".{p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+        save_torch_checkpoint(model, tmp_path, metadata=metadata)
+        os.replace(tmp_path, p)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def sync_artifact(local_path: Path, base_dir: Path, sync_dir: Path | None) -> None:
