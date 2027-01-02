@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - Added pre-cutoff convex simplex stacking for oil and water-cut quantiles in the daily and multi-day field adapter. The stack combines learned model forecasts with causal Last-Median and Rolling-DCA baselines. Volve CV Experiment 3 now evaluates the stack on expanding OOF folds and exports the fitted weights.
+- Added causal convex stacking to the Egg Mode 2 and Norne rolling benchmarks, with pre-cutoff OOF weights, CQR+ACI warmup, and the existing fixed blends retained.
 
 ## [v1.0.1] - 2027-01-03
 

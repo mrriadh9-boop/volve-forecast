@@ -31,8 +31,11 @@ from volve.models import (
     RollingCausalDCABaseline,
     SingleTargetQuantileGRU,
     SingleTargetQuantileTCN,
+    _deterministic_torch_algorithms,
     blend_quantile_predictions,
+    fit_convex_blend_weights,
     predict_torch_model,
+    stack_quantile_predictions,
     train_torch_model,
 )
 from volve.norne_open_loop import (
@@ -65,6 +68,12 @@ DEFAULT_CV_FOLDS: tuple[tuple[str, str], ...] = (
 # H=1m: min 1-month span is 28d (Feb); 2006-03-01 - 28d = 2006-02-01 <= 2006-02-01, excludes 2006-03-01.
 # H=3m: min 3-month span is 89d (Feb+Mar+Apr=28+31+30), max 2-month span is 62d -> 88d strictly excludes m-2, m-1, m.
 CAUSAL_CQR_HORIZON_DAYS: dict[int, int] = {1: 28, 3: 88}
+
+_ML_MODELS = ("Q-HistGBR", "Q-GRU", "Q-TCN")
+_FIXED_BLEND = "Blend (50/25/25)"
+_STACK_BASELINES = {"rolling_naive": "Last-Median", "rolling_dca": "Rolling-DCA"}
+_STACK_CANDIDATES = (*_STACK_BASELINES.values(), *_ML_MODELS)
+_STACK_NAME = "Ensemble (CV-Stack)"
 
 
 # ---------------------------------------------------------------------------
@@ -806,17 +815,15 @@ def fit_predict_norne_ml_split(
     q_blend[~has_st_te, 0, :] = 0.0
     q_blend[~has_st_te, 1, :] = np.nan
     b_inf_s = time.perf_counter() - t0
-    runtimes["Blend (50/25/25)"] = {
+    runtimes[_FIXED_BLEND] = {
         "fit_sec": gbr_train_s + gru_fit_s + tcn_fit_s,
         "infer_sec": gbr_infer_s + gru_inf_s + tcn_inf_s + b_inf_s,
         "total_sec": gbr_train_s + gru_fit_s + tcn_fit_s + gbr_infer_s + gru_inf_s + tcn_inf_s + b_inf_s,
     }
 
     preds = {
-        "Q-HistGBR": _build_ml_pred_df(meta_te, q_gbr, "Q-HistGBR", horizon_months),
-        "Q-GRU": _build_ml_pred_df(meta_te, q_gru, "Q-GRU", horizon_months),
-        "Q-TCN": _build_ml_pred_df(meta_te, q_tcn, "Q-TCN", horizon_months),
-        "Blend (50/25/25)": _build_ml_pred_df(meta_te, q_blend, "Blend (50/25/25)", horizon_months),
+        name: _build_ml_pred_df(meta_te, quantiles, name, horizon_months)
+        for name, quantiles in zip((*_ML_MODELS, _FIXED_BLEND), (q_gbr, q_gru, q_tcn, q_blend), strict=True)
     }
     return {"preds": preds, "runtimes": runtimes, "mask_audit": mask_audit}
 
@@ -1334,6 +1341,69 @@ def _resolve_pre_tcut_cv_folds(
     return tuple(folds)
 
 
+def _norne_stack_candidates(
+    meta: pd.DataFrame, baselines: dict[str, pd.DataFrame], learned: dict[str, pd.DataFrame]
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    keys = ["well", "target_date"]
+    index = pd.MultiIndex.from_frame(meta[keys])
+    oil, wc = [], []
+    for name in _STACK_BASELINES:
+        aligned = baselines[name].rename(columns={"month_start": "target_date"}).set_index(keys).loc[index]
+        oil.append(aligned["oil_rate_sim"].to_numpy(dtype=np.float64))
+        wc.append(aligned["wc_sim"].to_numpy(dtype=np.float64))
+    for name in _ML_MODELS:
+        aligned = learned[name].set_index(keys).loc[index]
+        oil.append(aligned[["oil_P90_low", "oil_P50_mid", "oil_P10_high"]].to_numpy(dtype=np.float64))
+        wc.append(aligned[["wc_P90_low", "wc_P50_mid", "wc_P10_high"]].to_numpy(dtype=np.float64))
+    return oil, wc
+
+
+def _fit_norne_stack_weights(
+    history: list[tuple[pd.DataFrame, list[np.ndarray], list[np.ndarray]]], before: pd.Timestamp
+) -> tuple[np.ndarray, np.ndarray]:
+    meta = (
+        pd.concat([rows for rows, _, _ in history], ignore_index=True)
+        if history
+        else pd.DataFrame(columns=["well", "target_date", "has_started", "oil_actual", "wc_actual"])
+    )
+    keep = (meta["has_started"] & (meta["target_date"] < before)).to_numpy(dtype=bool)
+    weights = []
+    for target, parts in (("oil", [oil for _, oil, _ in history]), ("wc", [wc for _, _, wc in history])):
+        candidates = (
+            [np.concatenate(arrays)[keep] for arrays in zip(*parts, strict=True)]
+            if parts
+            else [np.empty(0) for _ in _STACK_CANDIDATES]
+        )
+        weights.append(
+            fit_convex_blend_weights(
+                candidates,
+                meta.loc[keep, f"{target}_actual"],
+                meta.loc[keep, "well"],
+                target=target,
+                candidate_names=_STACK_CANDIDATES,
+                step_days=30.4375,
+                oof_dates=meta.loc[keep, "target_date"],
+                cutoff_date=before,
+            )["weights"]
+        )
+    return weights[0], weights[1]
+
+
+def _build_norne_stack_pred(
+    meta: pd.DataFrame,
+    oil: list[np.ndarray],
+    wc: list[np.ndarray],
+    oil_weights: np.ndarray,
+    wc_weights: np.ndarray,
+    horizon_months: int,
+) -> pd.DataFrame:
+    quantiles = stack_quantile_predictions(oil, wc, oil_weights, wc_weights, candidate_names=_STACK_CANDIDATES)
+    unstarted = ~meta["has_started"].to_numpy(dtype=bool)
+    quantiles[unstarted, 0] = 0.0
+    quantiles[unstarted, 1] = np.nan
+    return _build_ml_pred_df(meta, quantiles, _STACK_NAME, horizon_months)
+
+
 def run_mode2_rolling_benchmark(
     obs_monthly: pd.DataFrame,
     inj_monthly: pd.DataFrame,
@@ -1368,18 +1438,19 @@ def run_mode2_rolling_benchmark(
     sb_rows: list[dict[str, Any]] = []
     pw_parts: list[pd.DataFrame] = []
     mc_bundles: dict[int, dict[str, Any]] = {}
+    stack_mc_bundles: dict[int, dict[str, Any]] = {}
+    stack_weights_by_h: dict[int, dict[str, Any]] = {}
     blind_preds_by_h: dict[int, dict[str, pd.DataFrame]] = {}
     mask_audit_by_h: dict[int, dict[str, Any]] = {}
 
     for H in horizons:
         print(f"\n[Mode 2 | H={H}m] Running {len(eff_cv_folds)}-fold expanding pre-cutoff CV on {device}...")
-        oof_by_model: dict[str, list[pd.DataFrame]] = {
-            m: [] for m in ("Q-HistGBR", "Q-GRU", "Q-TCN", "Blend (50/25/25)")
-        }
+        oof_by_model: dict[str, list[pd.DataFrame]] = {m: [] for m in (*_ML_MODELS, _FIXED_BLEND, _STACK_NAME)}
         cv_base_panels: dict[str, list[pd.DataFrame]] = {
             m: [] for m in ("rolling_naive", "rolling_dca", "rolling_crmp_koval")
         }
         fold_mask_audits: list[dict[str, Any]] = []
+        stack_history: list[tuple[pd.DataFrame, list[np.ndarray], list[np.ndarray]]] = []
 
         # ---- Pre-Cutoff Expanding CV (< T_cut) ----
         for fi, (vs_str, ve_str) in enumerate(eff_cv_folds, start=1):
@@ -1409,27 +1480,35 @@ def run_mode2_rolling_benchmark(
             for bn, bdf in base_f.items():
                 cv_base_panels[bn].append(bdf)
 
-            ml_f = fit_predict_norne_ml_split(
-                ds_f,
-                train_end_excl=vs_ts,
-                val_start=inner_val_start,
-                test_start=vs_ts,
-                test_end_incl=ve_ts,
-                horizon_months=H,
-                seeds=seeds,
-                max_epochs=max_epochs,
-                device=device,
-                ds_nn=ds_nn_f,
-            )
+            with _deterministic_torch_algorithms():
+                ml_f = fit_predict_norne_ml_split(
+                    ds_f,
+                    train_end_excl=vs_ts,
+                    val_start=inner_val_start,
+                    test_start=vs_ts,
+                    test_end_incl=ve_ts,
+                    horizon_months=H,
+                    seeds=seeds,
+                    max_epochs=max_epochs,
+                    device=device,
+                    ds_nn=ds_nn_f,
+                )
             fold_mask_audits.append(ml_f["mask_audit"])
             for mn, mdf in ml_f["preds"].items():
                 oof_by_model[mn].append(mdf)
+            meta_stack = f_meta.loc[f_mask]
+            oil, wc = _norne_stack_candidates(meta_stack, base_f, ml_f["preds"])
+            meta_oof = meta_stack[["well", "target_date", "has_started", "oil_actual", "wc_actual"]]
+            oil_weights, wc_weights = _fit_norne_stack_weights(stack_history, vs_ts)
+            oof_by_model[_STACK_NAME].append(_build_norne_stack_pred(meta_stack, oil, wc, oil_weights, wc_weights, H))
+            stack_history.append((meta_oof, oil, wc))
             print(f"  Fold {fi} ({vs_str}..{ve_str}) done in {time.perf_counter() - t0:.1f}s")
 
-        # Score pre-cutoff OOF across all 7 models using strictly CV-window regime stratification
+        # Score pre-cutoff OOF using strictly CV-window regime stratification.
         oof_concat: dict[str, pd.DataFrame] = {
             mn: pd.concat(lst, ignore_index=True) for mn, lst in oof_by_model.items()
         }
+        oof_concat[_STACK_NAME] = oof_concat[_STACK_NAME].drop_duplicates(["well", "target_date"], keep="first")
         cv_obs_start = pd.Timestamp(eff_cv_folds[0][0])
         cv_obs_end = pd.Timestamp(eff_cv_folds[-1][1])
         obs_cv = obs.loc[(obs["month_start"] >= cv_obs_start) & (obs["month_start"] <= cv_obs_end)]
@@ -1468,6 +1547,14 @@ def run_mode2_rolling_benchmark(
 
         # ---- Blind Test Fit (< t_cut_ts) ----
         print(f"[Mode 2 | H={H}m] Training blind models strictly < {t_cut_ts.date()}...")
+        t0 = time.perf_counter()
+        oil_weights, wc_weights = _fit_norne_stack_weights(stack_history, t_cut_ts)
+        stack_fit_s = time.perf_counter() - t0
+        stack_weights_by_h[int(H)] = {
+            "candidate_names": _STACK_CANDIDATES,
+            "oil_weights": oil_weights.tolist(),
+            "wc_weights": wc_weights.tolist(),
+        }
         val_start_blind = t_cut_ts - pd.DateOffset(months=int(blind_val_months))
         t0 = time.perf_counter()
         crmp_blind = MonthlyCRMPKovalModel().fit(obs, inj_monthly, eval_wells=eval_wells, fit_cutoff=t_cut_ts)
@@ -1502,6 +1589,19 @@ def run_mode2_rolling_benchmark(
             device=device,
             ds_nn=ds_nn_b,
         )
+        t0 = time.perf_counter()
+        meta_stack = b_meta.loc[b_mask]
+        oil, wc = _norne_stack_candidates(meta_stack, base_blind, ml_blind["preds"])
+        ml_blind["preds"][_STACK_NAME] = _build_norne_stack_pred(meta_stack, oil, wc, oil_weights, wc_weights, H)
+        stack_infer_s = time.perf_counter() - t0
+        stack_fit_s += sum(ml_blind["runtimes"][m]["fit_sec"] for m in _ML_MODELS)
+        stack_infer_s += sum(ml_blind["runtimes"][m]["infer_sec"] for m in _ML_MODELS)
+        stack_infer_s += sum(base_inf_times[m] for m in _STACK_BASELINES)
+        ml_blind["runtimes"][_STACK_NAME] = {
+            "fit_sec": stack_fit_s,
+            "infer_sec": stack_infer_s,
+            "total_sec": stack_fit_s + stack_infer_s,
+        }
         mask_audit_by_h[int(H)] = {
             "blind": ml_blind["mask_audit"],
             "cv_folds": fold_mask_audits,
@@ -1610,8 +1710,10 @@ def run_mode2_rolling_benchmark(
             sm["mc_actual_in_band"] = mc["mc_actual_in_band"]
             sm["mc_p50_drift_pct"] = mc["mc_p50_drift_pct"]
             sm["mc_width_reduction_pct"] = mc["mc_width_reduction_pct"]
-            if mn == "Blend (50/25/25)":
+            if mn == _FIXED_BLEND:
                 mc_bundles[H] = mc
+            if mn == _STACK_NAME:
+                stack_mc_bundles[H] = mc
             sb_rows.append(sm)
             pwm["horizon_months"] = int(H)
             pw_parts.append(pwm)
@@ -1628,7 +1730,9 @@ def run_mode2_rolling_benchmark(
         "scoreboard_df": scoreboard_df,
         "per_well_df": per_well_df,
         "mc_bundles": mc_bundles,
+        "stack_mc_bundles": stack_mc_bundles,
         "blind_preds_by_h": blind_preds_by_h,
+        "stack_weights_by_h": stack_weights_by_h,
         "mask_audit_by_h": mask_audit_by_h,
         "exact_obs_ksm3": exact_obs_ksm3,
     }
@@ -1651,12 +1755,13 @@ def _plot_mode2_figure(
         "rolling_naive",
         "rolling_dca",
         "rolling_crmp_koval",
-        "Q-HistGBR",
-        "Q-GRU",
-        "Q-TCN",
-        "Blend (50/25/25)",
+        *_ML_MODELS,
+        _FIXED_BLEND,
     ]
-    short_m = ["Last\nobs", "Arps\nDCA", "CRMP\n+Koval", "HistGBR", "GRU", "TCN", "Final\nensemble"]
+    short_m = ["Last\nobs", "Arps\nDCA", "CRMP\n+Koval", "HistGBR", "GRU", "TCN", "Fixed\nblend"]
+    if _STACK_NAME in sb2["case_name"].values:
+        model_order.append(_STACK_NAME)
+        short_m.append("CV stack")
 
     fig, axes = plt.subplots(2, 2, figsize=(14.5, 9.5))
 
@@ -1713,38 +1818,36 @@ def _plot_mode2_figure(
 
     # (c) Cumulative Oil Portfolio MC (monthly trajectory if available, else cached endpoint intervals)
     ax = axes[1, 0]
-    mc_bundles = mode2_res.get("mc_bundles") or {}
-    if mc_bundles:
-        for H, col, alpha_f in [(1, "#2c7bb6", 0.22), (3, "#d95f02", 0.16)]:
-            mc = mc_bundles.get(H)
-            if mc is None:
-                continue
-            dts = mc["dates"]
-            if H == 1:
+    fixed_mc = mode2_res.get("mc_bundles") or {}
+    stack_mc = mode2_res.get("stack_mc_bundles") or {}
+    if fixed_mc or stack_mc:
+        observed = next(iter((stack_mc or fixed_mc).values()))
+        ax.plot(
+            observed["dates"],
+            observed["cum_actual"],
+            color="black",
+            lw=2.3,
+            label=f"Observed ({observed['actual_total_ksm3']:,.1f} kSm³)",
+        )
+        for bundles, label, linestyle, alpha_f in (
+            (fixed_mc, "Fixed blend", "--", 0.12),
+            (stack_mc, "CV stack", "-", 0.22),
+        ):
+            for H, col in [(1, "#2c7bb6"), (3, "#d95f02")]:
+                mc = bundles.get(H)
+                if mc is None:
+                    continue
+                dts = mc["dates"]
+                ax.fill_between(dts, mc["cum_p90_mc"], mc["cum_p10_mc"], color=col, alpha=alpha_f)
                 ax.plot(
                     dts,
-                    mc["cum_actual"],
-                    color="black",
-                    lw=2.3,
-                    label=f"Observed ({mc['actual_total_ksm3']:,.1f} kSm³)",
+                    mc["cum_p50_mc"],
+                    color=col,
+                    lw=1.8,
+                    ls=linestyle,
+                    label=f"{label} ({H}m) P50 ({mc['mc_p50_ksm3']:,.1f})",
                 )
-            ax.fill_between(
-                dts,
-                mc["cum_p90_mc"],
-                mc["cum_p10_mc"],
-                color=col,
-                alpha=alpha_f,
-                label=f"{H}-month MC P90–P10 ({mc['mc_p90_ksm3']:,.0f}–{mc['mc_p10_ksm3']:,.0f})",
-            )
-            ax.plot(
-                dts,
-                mc["cum_p50_mc"],
-                color=col,
-                lw=1.8,
-                ls=("-" if H == 1 else "--"),
-                label=f"{H}-month MC P50 ({mc['mc_p50_ksm3']:,.1f})",
-            )
-        ax.set_title("(c) Final Ensemble Cumulative Oil and Portfolio MC", fontweight="bold", fontsize=10.5)
+        ax.set_title("(c) Ensemble Cumulative Oil and Portfolio MC P90–P10", fontweight="bold", fontsize=10.5)
         ax.set_ylabel("Cumulative oil (kSm³)")
         ax.legend(fontsize=7.8, loc="lower right")
         ax.grid(alpha=0.3)
@@ -1754,7 +1857,8 @@ def _plot_mode2_figure(
             ("Q-HistGBR", "HistGBR"),
             ("Q-GRU", "GRU"),
             ("Q-TCN", "TCN"),
-            ("Blend (50/25/25)", "Final ensemble"),
+            (_FIXED_BLEND, "Fixed blend"),
+            (_STACK_NAME, "CV stack"),
         ]
         y_rows = []
         y_lbls = []
@@ -1789,9 +1893,7 @@ def _plot_mode2_figure(
         ax.set_ylim(len(y_rows) + 0.35, -0.65)
         ax.set_xlim(2900, 5650)
         ax.set_xlabel("15-month cumulative oil (kSm³)")
-        ax.set_title(
-            "(c) 15-Month Portfolio MC P90–P10 Ranges (7/8 Contain Observed)", fontweight="bold", fontsize=10.5
-        )
+        ax.set_title("(c) 15-Month Portfolio MC P90–P10 Ranges", fontweight="bold", fontsize=10.5)
         ax.legend(
             handles=[
                 Line2D([0], [0], color="black", lw=2.0, label=f"Observed ({obs_tot:,.1f} kSm³)"),
@@ -1814,8 +1916,10 @@ def _plot_mode2_figure(
         ("arps_dca_open_loop", 0): ("Arps DCA", (7, 4)),
         ("Q-HistGBR", 3): ("HistGBR (3m)", (-26, 10)),
         ("Q-GRU", 1): ("GRU (1m)", (-18, 10)),
-        ("Blend (50/25/25)", 1): ("Final ensemble (1m)", (8, -4)),
-        ("Blend (50/25/25)", 3): ("Final ensemble (3m)", (8, 1)),
+        (_FIXED_BLEND, 1): ("Fixed blend (1m)", (8, -4)),
+        (_FIXED_BLEND, 3): ("Fixed blend (3m)", (8, 1)),
+        (_STACK_NAME, 1): ("CV stack (1m)", (8, 8)),
+        (_STACK_NAME, 3): ("CV stack (3m)", (8, -11)),
     }
     for _, r in sb1.loc[sb1["blind_oil_eligible"].eq(True)].iterrows():
         cn = str(r["case_name"])
@@ -1827,9 +1931,7 @@ def _plot_mode2_figure(
             nice, (dx, dy) = key_labels[(cn, 0)]
             ax.annotate(nice, (rt, wape), fontsize=8.0, xytext=(dx, dy), textcoords="offset points", color="#0f172a")
     for H, col, mk in [(1, "#2c7bb6", "s"), (3, "#d95f02", "^")]:
-        sub = sb2.loc[
-            (sb2["horizon_months"] == H) & (sb2["case_name"].isin(["Q-HistGBR", "Q-GRU", "Q-TCN", "Blend (50/25/25)"]))
-        ]
+        sub = sb2.loc[(sb2["horizon_months"] == H) & (sb2["case_name"].isin([*_ML_MODELS, _FIXED_BLEND, _STACK_NAME]))]
         for _, r in sub.iterrows():
             cn = str(r["case_name"])
             rt = max(float(r["total_runtime_sec"]), 1e-3)

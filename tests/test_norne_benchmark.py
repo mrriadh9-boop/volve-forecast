@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import torch
 
+from volve import norne_rolling
 from volve.norne_benchmark import (
     FLOWING_OIL_RATE_THRESHOLD_SM3D,
     MonthlyCRMPKovalModel,
@@ -507,8 +508,8 @@ def test_monthly_crmp_koval_convergence_and_zero_injection() -> None:
         assert all(v == 0.0 for v in model_z.params[w].f_weights.values())
 
 
-def test_mode2_wc_scored_wells_parity_baselines_vs_ml() -> None:
-    """All 7 Mode 2 models must score identical n_wc_scored_wells and n_wc_periods_total."""
+def test_mode2_wc_scored_wells_parity_baselines_vs_ml(tmp_path) -> None:
+    """All Mode 2 cases must score the same water-cut wells and periods."""
     obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42, seed=21)
     # Force an intermittent well to be shut-in at m - H across blind window so baselines would drop it without carry-forward
     obs_mut = obs_df.copy()
@@ -532,24 +533,71 @@ def test_mode2_wc_scored_wells_parity_baselines_vs_ml() -> None:
         mc_n_sims=100,
     )
     sb = res["scoreboard_df"]
+    stack_name = "Ensemble (CV-Stack)"
     for H in (1, 3):
         sub = sb.loc[sb["horizon_months"] == H]
-        assert len(sub) == 7
+        assert len(sub) == 8
+        assert {stack_name, "Blend (50/25/25)"}.issubset(sub["case_name"])
         assert set(sub["n_wc_scored_wells"].unique()) == {len(wells)}, (
             f"H={H}: mismatched n_wc_scored_wells={sub[['case_name', 'n_wc_scored_wells']].to_dict('records')}"
         )
         assert sub["n_wc_periods_total"].nunique() == 1, (
             f"H={H}: mismatched n_wc_periods_total={sub[['case_name', 'n_wc_periods_total']].to_dict('records')}"
         )
+        assert ((res["cv_df"]["case_name"] == stack_name) & (res["cv_df"]["horizon_months"] == H)).any()
+        assert (
+            (res["per_well_df"]["case_name"] == stack_name) & (res["per_well_df"]["horizon_months"] == H)
+        ).sum() == len(wells)
+        pred = res["blind_preds_by_h"][H][stack_name]
+        for target in ("oil", "wc"):
+            q = pred[[f"{target}_P90_cal", f"{target}_P50_mid", f"{target}_P10_cal"]].to_numpy()
+            assert np.isfinite(q).all() and (q >= 0.0).all() and (np.diff(q, axis=1) >= 0.0).all()
+            if target == "wc":
+                assert (q <= 1.0).all()
+        weights = res["stack_weights_by_h"][H]
+        assert weights["candidate_names"] == ("Last-Median", "Rolling-DCA", "Q-HistGBR", "Q-GRU", "Q-TCN")
+        for target in ("oil", "wc"):
+            w = np.asarray(weights[f"{target}_weights"])
+            assert w.shape == (5,) and (w >= 0.0).all()
+            np.testing.assert_allclose(w.sum(), 1.0, rtol=0.0, atol=1e-12)
+
+        for name, bundles in ((stack_name, "stack_mc_bundles"), ("Blend (50/25/25)", "mc_bundles")):
+            row = sub.loc[sub["case_name"].eq(name)].iloc[0]
+            mc = res[bundles][H]
+            assert row["mc_p90_ksm3"] <= row["mc_p50_ksm3"] <= row["mc_p10_ksm3"]
+            assert row["mc_p50_ksm3"] == mc["mc_p50_ksm3"]
+            assert abs(mc["actual_total_ksm3"] - res["exact_obs_ksm3"]) <= 1e-3
+
+    assert np.abs(sb["field_cum_oil_obs_ksm3"] - res["exact_obs_ksm3"]).max() <= 1e-3
+    figure_path = tmp_path / "rolling.png"
+    norne_rolling._plot_mode2_figure({"scoreboard_df": sb.iloc[:0]}, res, figure_path)
+    assert figure_path.stat().st_size > 0
 
 
-def test_mode2_dynamic_val_start_custom_tcut() -> None:
-    """Custom t_cut != 2005-09-01 must derive val_start_blind & CV folds dynamically."""
+def test_mode2_dynamic_val_start_custom_tcut(monkeypatch) -> None:
+    """Custom cutoffs derive their own validation windows and fit causal stack weights."""
     custom_tcut = "2004-06-01"
     obs_df, inj_df, wells, rmap = _make_synthetic_norne_monthly(n_months=42, t_cut=custom_tcut, seed=31)
-    res = run_mode2_rolling_benchmark(
-        obs_df,
-        inj_df,
+    blind = obs_df["month_start"] >= pd.Timestamp(custom_tcut)
+    # One well first produces during the blind window, after all CV weight fits.
+    unstarted_history = obs_df["well"].eq("W-INTERM") & ~blind
+    production_cols = ["oil_rate_obs", "water_rate_obs", "liq_rate_obs", "oil_vol_obs", "water_vol_obs"]
+    obs_df.loc[unstarted_history, production_cols] = 0.0
+    obs_df.loc[unstarted_history, "wc_obs"] = np.nan
+
+    fits = []
+    fit_weights = norne_rolling.fit_convex_blend_weights
+
+    def capture_fit(predictions, actuals, fit_wells, **kwargs):
+        dates = kwargs["oof_dates"]
+        assert (dates < kwargs["cutoff_date"]).all()
+        assert kwargs["step_days"] == 30.4375
+        assert "W-INTERM" not in fit_wells.values
+        fits.append((kwargs["target"], len(dates)))
+        return fit_weights(predictions, actuals, fit_wells, **kwargs)
+
+    monkeypatch.setattr(norne_rolling, "fit_convex_blend_weights", capture_fit)
+    options = dict(
         horizons=(1,),
         eval_wells=wells,
         excluded_wells=("EX-1",),
@@ -560,14 +608,29 @@ def test_mode2_dynamic_val_start_custom_tcut() -> None:
         max_epochs=3,
         mc_n_sims=100,
     )
+    res = run_mode2_rolling_benchmark(obs_df, inj_df, **options)
     audit = res["mask_audit_by_h"][1]
     assert audit["val_start_blind"] == "2003-12-01"
     assert audit["blind"]["n_tr_oil_nn_active"] > 0
     assert audit["blind"]["n_va_oil_nn_active"] > 0
     assert set(audit["cv_regime_map"].keys()) == set(wells)
     sb = res["scoreboard_df"]
-    expected_obs = float(obs_df.loc[obs_df["month_start"] >= pd.Timestamp(custom_tcut), "oil_vol_obs"].sum() / 1000.0)
-    assert np.allclose(sb["field_cum_oil_obs_ksm3"].to_numpy(dtype=float), expected_obs, atol=1e-3)
+    expected_obs = float(obs_df.loc[blind, "oil_vol_obs"].sum() / 1000.0)
+    assert np.abs(sb["field_cum_oil_obs_ksm3"] - expected_obs).max() <= 1e-3
+    stack = res["blind_preds_by_h"][1]["Ensemble (CV-Stack)"]
+    unstarted = stack.loc[~stack["has_started"]]
+    assert not unstarted.empty
+    assert unstarted.filter(regex=r"^oil_P").eq(0.0).to_numpy().all()
+    assert unstarted.filter(regex=r"^wc_P").isna().to_numpy().all()
+
+    expected_fits = [(target, n) for n in (0, 12, 24, 36) for target in ("oil", "wc")]
+    assert fits == expected_fits
+    perturbed_obs = obs_df.copy()
+    perturbed_obs.loc[blind, production_cols] *= 3.0
+    perturbed_obs.loc[blind, "wc_obs"] = 0.99
+    perturbed = run_mode2_rolling_benchmark(perturbed_obs, inj_df, **options)
+    assert fits == expected_fits * 2
+    assert perturbed["stack_weights_by_h"] == res["stack_weights_by_h"]
 
 
 def test_norne_cli_help_parse_args_and_runtime_warning(tmp_path) -> None:

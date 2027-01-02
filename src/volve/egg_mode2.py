@@ -42,8 +42,28 @@ from volve.egg_mode1 import (
 from volve.models import (
     SingleTargetQuantileGRU,
     SingleTargetQuantileTCN,
+    _deterministic_torch_algorithms,
+    fit_convex_blend_weights,
     pinball_loss,
+    stack_quantile_predictions,
 )
+
+_EGG_ML_CANDIDATES = (
+    ("Q-HistGBR", "o_gbr", "w_gbr"),
+    ("Q-GRU", "o_gru", "w_gru"),
+    ("Q-TCN", "o_tcn", "w_tcn"),
+)
+_STACK_CANDIDATES = ("Last-Median", "Rolling-DCA", *(name for name, _, _ in _EGG_ML_CANDIDATES))
+_STACK_NAME = "Ensemble (CV-Stack)"
+_CQR_COLUMNS = {
+    "date": "target_date",
+    "oil_P90": "oil_P90_low",
+    "oil_P50": "oil_P50_mid",
+    "oil_P10": "oil_P10_high",
+    "wc_P90": "wc_P90_low",
+    "wc_P50": "wc_P50_mid",
+    "wc_P10": "wc_P10_high",
+}
 
 
 def _build_rolling_features(
@@ -508,7 +528,7 @@ def _fit_predict_egg_models_for_split(
     wells: Sequence[str],
     seq_len: int = 12,
 ) -> dict[str, Any]:
-    """Fit HistGBR, GRU, TCN, and Ensemble strictly on ``tr_df`` and predict on ``va_df``."""
+    """Fit HistGBR, GRU, and TCN on ``tr_df`` and return candidate and fixed-blend quantiles."""
     X_tr_raw = tr_df[list(feat_cols)].to_numpy(dtype=np.float64)
     X_va_raw = va_df[list(feat_cols)].to_numpy(dtype=np.float64)
     X_tr_gbr = X_tr_raw.copy()
@@ -693,6 +713,96 @@ def _resolve_opm_lead_days(panel: pd.DataFrame) -> np.ndarray | None:
     return None
 
 
+def _predict_egg_rolling_dca(
+    obs_df: pd.DataFrame, rows: pd.DataFrame, wells: Sequence[str]
+) -> tuple[np.ndarray, np.ndarray]:
+    keys = ["well", "origin_days", "days"]
+    parts = []
+    for origin, group in rows.groupby("origin_days", sort=True):
+        targets = np.sort(group["days"].unique().astype(np.float64))
+        pred = _fit_predict_arps_dca(obs_df, float(origin), targets, wells=wells)
+        pred["origin_days"] = float(origin)
+        parts.append(pred[keys + ["oil_P50", "wc_P50"]])
+    aligned = rows[keys + ["f_oil_med3", "f_wc_med3"]].merge(
+        pd.concat(parts, ignore_index=True), on=keys, how="left", validate="many_to_one"
+    )
+    oil = aligned["oil_P50"].fillna(aligned["f_oil_med3"]).to_numpy(dtype=np.float64)
+    wc = aligned["wc_P50"].fillna(aligned["f_wc_med3"]).to_numpy(dtype=np.float64)
+    return oil, wc
+
+
+def _egg_stack_candidates(
+    rows: pd.DataFrame, dca_oil: np.ndarray, dca_wc: np.ndarray, fitted: dict[str, Any]
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    oil = [rows["f_oil_med3"].to_numpy(dtype=np.float64), dca_oil]
+    wc = [rows["f_wc_med3"].to_numpy(dtype=np.float64), dca_wc]
+    for _, o_key, w_key in _EGG_ML_CANDIDATES:
+        oil.append(np.maximum(fitted[o_key], 0.0))
+        wc.append(np.clip(fitted[w_key], 0.0, 1.0))
+    return oil, wc
+
+
+def _fit_egg_stack_weights(
+    history: list[tuple[pd.DataFrame, list[np.ndarray], list[np.ndarray]]],
+    before: pd.Timestamp,
+    step_days: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    meta = (
+        pd.concat([rows for rows, _, _ in history], ignore_index=True)
+        if history
+        else pd.DataFrame(columns=["well", "date", "y_oil", "y_wc"])
+    )
+    weights = []
+    for target, parts in (("oil", [oil for _, oil, _ in history]), ("wc", [wc for _, _, wc in history])):
+        candidates = (
+            [np.concatenate(arrays) for arrays in zip(*parts, strict=True)]
+            if parts
+            else [np.empty(0) for _ in _STACK_CANDIDATES]
+        )
+        weights.append(
+            fit_convex_blend_weights(
+                candidates,
+                meta[f"y_{target}"],
+                meta["well"],
+                target=target,
+                candidate_names=_STACK_CANDIDATES,
+                step_days=step_days,
+                oof_dates=meta["date"],
+                cutoff_date=before,
+            )["weights"]
+        )
+    return weights[0], weights[1]
+
+
+def _calibrate_egg_ensemble(pred: pd.DataFrame, warmup: pd.DataFrame | None, horizon_days: int) -> pd.DataFrame:
+    cal = apply_causal_cqr_aci(
+        pred.rename(columns=_CQR_COLUMNS),
+        horizon_days=horizon_days,
+        alpha=0.20,
+        min_hist=6,
+        max_hist=60,
+        use_aci=True,
+        warmup_df=warmup,
+    )
+    return _enforce_non_crossing(
+        pd.DataFrame(
+            {
+                "well": cal["well"].to_numpy(),
+                "date": _as_dt64_ns(cal["target_date"]).to_numpy(),
+                "days": cal["days"].to_numpy(dtype=np.float64),
+                "dt_days": cal["dt_days"].to_numpy(dtype=np.float64),
+                "oil_P90": cal["oil_P90_cal"].to_numpy(dtype=np.float64),
+                "oil_P50": cal["oil_P50_mid"].to_numpy(dtype=np.float64),
+                "oil_P10": cal["oil_P10_cal"].to_numpy(dtype=np.float64),
+                "wc_P90": cal["wc_P90_cal"].to_numpy(dtype=np.float64),
+                "wc_P50": cal["wc_P50_mid"].to_numpy(dtype=np.float64),
+                "wc_P10": cal["wc_P10_cal"].to_numpy(dtype=np.float64),
+                "cal_source": cal["cal_source"].to_numpy(),
+            }
+        )
+    )
+
+
 def run_egg_mode2_rolling(
     obs_df: pd.DataFrame,
     inj_df: pd.DataFrame,
@@ -729,6 +839,7 @@ def run_egg_mode2_rolling(
     cv_rows: list[dict[str, Any]] = []
     mc_summary: dict[str, dict[str, float]] = {}
     predictions_by_h: dict[int, dict[str, pd.DataFrame]] = {}
+    stack_weights: dict[int, dict[str, Any]] = {}
     h90_exact_parity_rows: list[dict[str, Any]] = []
     obs_blind_total = obs_df.loc[(obs_df["days"] > float(t_cut_days)) & (obs_df["well"].isin(wells))].copy()
     expected_obs_ksm3 = (
@@ -785,6 +896,9 @@ def run_egg_mode2_rolling(
         cv_seeds = (int(seeds[0]),)
         cv_epochs = min(int(max_epochs), 30)
         oof_parts: list[pd.DataFrame] = []
+        oof_stack_parts: list[pd.DataFrame] = []
+        stack_history: list[tuple[pd.DataFrame, list[np.ndarray], list[np.ndarray]]] = []
+        blind_start_date = te_df["date"].min()
 
         for fi, tr_end, va_end in fold_specs:
             if tr_end >= va_end:
@@ -794,39 +908,30 @@ def run_egg_mode2_rolling(
             if f_tr.empty or f_va.empty:
                 continue
 
-            med_w, med_wc = _macro_well_oil_wc(
-                f_va, f_va["f_oil_med3"].to_numpy(dtype=np.float64), f_va["f_wc_med3"].to_numpy(dtype=np.float64)
+            with _deterministic_torch_algorithms():
+                f_res = _fit_predict_egg_models_for_split(
+                    obs_df=obs_df,
+                    inj_df=inj_df,
+                    tr_df=f_tr,
+                    va_df=f_va,
+                    feat_cols=feat_cols,
+                    h_days=int(h_days),
+                    seeds=cv_seeds,
+                    max_epochs=cv_epochs,
+                    wells=wells,
+                )
+            dca_o, dca_wc = _predict_egg_rolling_dca(obs_df, f_va, wells)
+            oil, wc = _egg_stack_candidates(f_va, dca_o, dca_wc, f_res)
+            oil_weights, wc_weights = _fit_egg_stack_weights(stack_history, f_va["date"].min(), float(step_days))
+            stacked = stack_quantile_predictions(oil, wc, oil_weights, wc_weights, candidate_names=_STACK_CANDIDATES)
+            models = (*_EGG_ML_CANDIDATES, ("Ensemble (raw)", "o_ens", "w_ens"))
+            medians = (
+                ("Last-30d Median", oil[0], wc[0]),
+                *((name, f_res[o][:, 1], f_res[w][:, 1]) for name, o, w in models),
+                (_STACK_NAME, stacked[:, 0, 1], stacked[:, 1, 1]),
             )
-            cv_rows.append(
-                {
-                    "horizon_days": int(h_days),
-                    "fold": fi,
-                    "cutoff_days": float(tr_end),
-                    "model": "Last-30d Median",
-                    "oil_wape_pct": med_w,
-                    "wc_mae_pts": med_wc,
-                    "n_rows": int(len(f_va)),
-                }
-            )
-
-            f_res = _fit_predict_egg_models_for_split(
-                obs_df=obs_df,
-                inj_df=inj_df,
-                tr_df=f_tr,
-                va_df=f_va,
-                feat_cols=feat_cols,
-                h_days=int(h_days),
-                seeds=cv_seeds,
-                max_epochs=cv_epochs,
-                wells=wells,
-            )
-            for m_name, o_key, w_key in (
-                ("Q-HistGBR", "o_gbr", "w_gbr"),
-                ("Q-GRU", "o_gru", "w_gru"),
-                ("Q-TCN", "o_tcn", "w_tcn"),
-                ("Ensemble (raw)", "o_ens", "w_ens"),
-            ):
-                mw, mwc = _macro_well_oil_wc(f_va, f_res[o_key][:, 1], f_res[w_key][:, 1])
+            for m_name, oil_p50, wc_p50 in medians:
+                mw, mwc = _macro_well_oil_wc(f_va, oil_p50, wc_p50)
                 cv_rows.append(
                     {
                         "horizon_days": int(h_days),
@@ -839,31 +944,30 @@ def run_egg_mode2_rolling(
                     }
                 )
 
-            f_ens_raw = _make_pred_frame(f_va, f_res["o_ens"], f_res["w_ens"])
-            oof_parts.append(
-                f_ens_raw.rename(
-                    columns={
-                        "date": "target_date",
-                        "oil_P90": "oil_P90_low",
-                        "oil_P50": "oil_P50_mid",
-                        "oil_P10": "oil_P10_high",
-                        "wc_P90": "wc_P90_low",
-                        "wc_P50": "wc_P50_mid",
-                        "wc_P10": "wc_P10_high",
-                    }
-                )
-            )
+            oof_parts.append(_make_pred_frame(f_va, f_res["o_ens"], f_res["w_ens"]).rename(columns=_CQR_COLUMNS))
+            oof_stack_parts.append(_make_pred_frame(f_va, stacked[:, 0], stacked[:, 1]).rename(columns=_CQR_COLUMNS))
+            stack_history.append((f_va[["well", "date", "y_oil", "y_wc"]], oil, wc))
 
-        oof_ens_df: pd.DataFrame | None = None
-        if oof_parts:
-            oof_ens_df = pd.concat(oof_parts, ignore_index=True)
-            oof_ens_df["target_date"] = _as_dt64_ns(oof_ens_df["target_date"])
-            oof_ens_df = (
-                oof_ens_df.drop_duplicates(subset=["well", "days"], keep="last")
+        def concat_oof(parts: list[pd.DataFrame]) -> pd.DataFrame | None:
+            if not parts:
+                return None
+            return (
+                pd.concat(parts, ignore_index=True)
+                .drop_duplicates(subset=["well", "days"], keep="last")
                 .sort_values(["well", "target_date"])
                 .reset_index(drop=True)
             )
 
+        oof_ens_df = concat_oof(oof_parts)
+        oof_stack_df = concat_oof(oof_stack_parts)
+        t0 = time.perf_counter()
+        oil_weights, wc_weights = _fit_egg_stack_weights(stack_history, blind_start_date, float(step_days))
+        rt_stack_fit = time.perf_counter() - t0
+        stack_weights[int(h_days)] = {
+            "candidate_names": _STACK_CANDIDATES,
+            "oil_weights": oil_weights.tolist(),
+            "wc_weights": wc_weights.tolist(),
+        }
         h_preds: dict[str, pd.DataFrame] = {}
 
         t0 = time.perf_counter()
@@ -878,20 +982,7 @@ def run_egg_mode2_rolling(
         rt_med = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        dca_rows: list[pd.DataFrame] = []
-        for d_orig, grp in te_df.groupby("origin_days", sort=True):
-            t_days = np.sort(grp["days"].unique().astype(np.float64))
-            sub = _fit_predict_arps_dca(obs_df, float(d_orig), t_days, wells=wells)
-            sub["origin_days"] = float(d_orig)
-            dca_rows.append(sub[["well", "origin_days", "days", "oil_P50", "wc_P50"]])
-        dca_all = (
-            pd.concat(dca_rows, ignore_index=True)
-            if dca_rows
-            else pd.DataFrame(columns=["well", "origin_days", "days", "oil_P50", "wc_P50"])
-        )
-        dca_m = te_df[["well", "origin_days", "days"]].merge(dca_all, on=["well", "origin_days", "days"], how="left")
-        dca_o = dca_m["oil_P50"].fillna(te_df["f_oil_med3"]).to_numpy(dtype=np.float64)
-        dca_wc = dca_m["wc_P50"].fillna(te_df["f_wc_med3"]).to_numpy(dtype=np.float64)
+        dca_o, dca_wc = _predict_egg_rolling_dca(obs_df, te_df, wells)
         p_dca = _make_pred_frame(
             te_df,
             np.column_stack([dca_o * 0.9, dca_o, dca_o * 1.1]),
@@ -939,49 +1030,7 @@ def run_egg_mode2_rolling(
         rt_nn = fit_res["rt_nn"]
         wc_blend_label = fit_res["wc_blend_label"]
 
-        cqr_in = p_ens_raw.rename(
-            columns={
-                "date": "target_date",
-                "oil_P90": "oil_P90_low",
-                "oil_P50": "oil_P50_mid",
-                "oil_P10": "oil_P10_high",
-                "wc_P90": "wc_P90_low",
-                "wc_P50": "wc_P50_mid",
-                "wc_P10": "wc_P10_high",
-            }
-        ).copy()
-        cqr_in["target_date"] = _as_dt64_ns(cqr_in["target_date"])
-        if oof_ens_df is not None and not oof_ens_df.empty:
-            assert oof_ens_df["target_date"].max() < cqr_in["target_date"].min(), (
-                f"CQR warmup leakage: {oof_ens_df['target_date'].max()} >= {cqr_in['target_date'].min()}"
-            )
-        cal = apply_causal_cqr_aci(
-            cqr_in,
-            horizon_days=int(h_days),
-            alpha=0.20,
-            min_hist=6,
-            max_hist=60,
-            use_aci=True,
-            warmup_df=oof_ens_df,
-        )
-        p_ens_cal = _enforce_non_crossing(
-            pd.DataFrame(
-                {
-                    "well": cal["well"].to_numpy(),
-                    "date": _as_dt64_ns(cal["target_date"]).to_numpy(),
-                    "days": cal["days"].to_numpy(dtype=np.float64),
-                    "dt_days": cal["dt_days"].to_numpy(dtype=np.float64),
-                    "oil_P90": cal["oil_P90_cal"].to_numpy(dtype=np.float64),
-                    "oil_P50": cal["oil_P50_mid"].to_numpy(dtype=np.float64),
-                    "oil_P10": cal["oil_P10_cal"].to_numpy(dtype=np.float64),
-                    "wc_P90": cal["wc_P90_cal"].to_numpy(dtype=np.float64),
-                    "wc_P50": cal["wc_P50_mid"].to_numpy(dtype=np.float64),
-                    "wc_P10": cal["wc_P10_cal"].to_numpy(dtype=np.float64),
-                    "cal_source": cal["cal_source"].to_numpy(),
-                }
-            )
-        )
-        p_ens_cal["date"] = _as_dt64_ns(p_ens_cal["date"])
+        p_ens_cal = _calibrate_egg_ensemble(p_ens_raw, oof_ens_df, int(h_days))
         h_preds["Ensemble (50/25/25) CQR+ACI"] = p_ens_cal
         mc_summary[f"H={int(h_days)}d"] = _portfolio_mc_bands(
             p_ens_cal,
@@ -989,6 +1038,14 @@ def run_egg_mode2_rolling(
             n_paths=n_mc_paths,
             seed=int(seeds[0]) + int(h_days),
         )
+
+        t0 = time.perf_counter()
+        oil, wc = _egg_stack_candidates(te_df, dca_o, dca_wc, fit_res)
+        stacked = stack_quantile_predictions(oil, wc, oil_weights, wc_weights, candidate_names=_STACK_CANDIDATES)
+        p_stack = _make_pred_frame(te_df, stacked[:, 0], stacked[:, 1])
+        rt_stack_infer = time.perf_counter() - t0
+        stack_label = f"{_STACK_NAME} CQR+ACI"
+        h_preds[stack_label] = _calibrate_egg_ensemble(p_stack, oof_stack_df, int(h_days))
 
         exact_h90_opm: pd.DataFrame | None = None
         mixed_label = "OPM Quarterly Open-Loop (10-90d avg)"
@@ -1033,6 +1090,7 @@ def run_egg_mode2_rolling(
             "Q-GRU": rt_nn * 0.5,
             "Q-TCN": rt_nn * 0.5,
             "Ensemble (50/25/25) CQR+ACI": rt_gbr + rt_nn,
+            stack_label: rt_med + rt_dca + rt_gbr + rt_nn + rt_stack_fit + rt_stack_infer,
             mixed_label: 0.0,
             exact_label: 0.0,
         }
@@ -1050,6 +1108,10 @@ def run_egg_mode2_rolling(
             if name == "Ensemble (50/25/25) CQR+ACI":
                 row["oil_blend_weights"] = "GRU/TCN/HistGBR=0.50/0.25/0.25"
                 row["wc_blend_weights"] = wc_blend_label
+            if name == stack_label:
+                candidates = "/".join(_STACK_CANDIDATES)
+                for target, weights in (("oil", oil_weights), ("wc", wc_weights)):
+                    row[f"{target}_blend_weights"] = candidates + "=" + "/".join(f"{w:.12g}" for w in weights)
             all_scoreboard_rows.append(row)
             pw["horizon_days"] = int(h_days)
             pw["model"] = name
@@ -1117,6 +1179,7 @@ def run_egg_mode2_rolling(
         "h90_exact_parity": h90_parity_df,
         "portfolio_mc": mc_summary,
         "predictions": predictions_by_h,
+        "stack_weights": stack_weights,
         "expected_obs_ksm3": expected_obs_ksm3,
         "max_conservation_drift_ksm3": max_drift,
     }
