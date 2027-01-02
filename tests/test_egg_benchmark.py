@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from volve import egg_mode2
 from volve.egg_benchmark import (
     _panel_to_monthly_crmp_inputs,
     _train_predict_torch_quantile,
@@ -17,7 +18,7 @@ from volve.models import SingleTargetQuantileTCN
 from volve.opm_egg import EGG_PRODUCERS, verify_egg_obs_conservation
 
 
-def test_egg_mode1_and_mode2_smoke_end_to_end():
+def test_egg_mode1_and_mode2_smoke_end_to_end(monkeypatch):
     ds = generate_synthetic_egg_dataset(n_prior=5, total_days=900, step_days=10, t_cut_days=600, seed=123)
 
     m1 = run_egg_mode1_open_loop(
@@ -36,35 +37,61 @@ def test_egg_mode1_and_mode2_smoke_end_to_end():
     assert "OPM Pre-T_cut Posterior (N=5)" in set(sb1["case"])
     assert "CRMP + Koval" in set(sb1["case"])
 
-    m2 = run_egg_mode2_rolling(
-        obs_df=ds["obs_df"],
+    fits = []
+    fit_weights = egg_mode2.fit_convex_blend_weights
+
+    def capture_fit(*args, **kwargs):
+        dates = kwargs["oof_dates"]
+        assert (dates < kwargs["cutoff_date"]).all()
+        assert kwargs["step_days"] == 10.0
+        fits.append((kwargs["target"], len(dates)))
+        return fit_weights(*args, **kwargs)
+
+    monkeypatch.setattr(egg_mode2, "fit_convex_blend_weights", capture_fit)
+    options = dict(
         inj_df=ds["inj_df"],
         t_cut_days=ds["t_cut_days"],
-        horizons_days=(30, 90),
         step_days=ds["step_days"],
         seeds=(42,),
         max_epochs=2,
         n_mc_paths=200,
     )
+    m2 = run_egg_mode2_rolling(ds["obs_df"], horizons_days=(30, 90), **options)
     sb2 = m2["scoreboard"]
     assert verify_egg_obs_conservation(sb2, expected_obs, tol_ksm3=1e-3) <= 1e-3
     cv_df = m2["cv_summary"]
-    assert cv_df.shape[0] >= 10
     assert {"Last-30d Median", "Q-HistGBR", "Q-GRU", "Q-TCN", "Ensemble (raw)"}.issubset(set(cv_df["model"]))
 
-    # Verify non-crossing calibrated quantiles and pre-cutoff OOF warmup activation.
+    stack_case = "Ensemble (CV-Stack) CQR+ACI"
     for h in (30, 90):
-        ens = m2["predictions"][h]["Ensemble (50/25/25) CQR+ACI"]
-        assert (ens["oil_P90"] >= 0.0).all()
-        assert (ens["oil_P90"] <= ens["oil_P50"] + 1e-9).all()
-        assert (ens["oil_P50"] <= ens["oil_P10"] + 1e-9).all()
-        assert (ens["wc_P90"] >= 0.0).all()
-        assert (ens["wc_P90"] <= ens["wc_P50"] + 1e-9).all()
-        assert (ens["wc_P50"] <= ens["wc_P10"] + 1e-9).all()
-        assert (ens["wc_P10"] <= 1.0).all()
-        assert "cal_source" in ens.columns
-        first_src = ens.sort_values(["well", "days"]).groupby("well")["cal_source"].first()
-        assert (first_src != "raw").all(), f"Expected CQR+ACI warmup on Day 1 for H={h}d, got {first_src.to_dict()}"
+        for case in ("Ensemble (50/25/25) CQR+ACI", stack_case):
+            ens = m2["predictions"][h][case]
+            for target in ("oil", "wc"):
+                q = ens[[f"{target}_P90", f"{target}_P50", f"{target}_P10"]].to_numpy()
+                assert np.isfinite(q).all() and (q >= 0.0).all() and (np.diff(q, axis=1) >= 0.0).all()
+                if target == "wc":
+                    assert (q <= 1.0).all()
+            first_src = ens.sort_values(["well", "days"]).groupby("well")["cal_source"].first()
+            assert (first_src != "raw").all(), f"Expected CQR+ACI warmup on Day 1 for H={h}d, got {first_src.to_dict()}"
+
+        stack_cv = cv_df.loc[cv_df["horizon_days"].eq(h) & cv_df["model"].eq("Ensemble (CV-Stack)")]
+        assert stack_cv["fold"].tolist() == [1, 2, 3]
+        fit_counts = np.r_[0, stack_cv["n_rows"].cumsum().to_numpy()]
+        expected_fits = [(target, n) for n in fit_counts for target in ("oil", "wc")]
+        assert fits[:8] == expected_fits
+        del fits[:8]
+
+        weights = m2["stack_weights"][h]
+        assert weights["candidate_names"] == ("Last-Median", "Rolling-DCA", "Q-HistGBR", "Q-GRU", "Q-TCN")
+        stack_row = sb2.loc[sb2["horizon_days"].eq(h) & sb2["model"].eq(stack_case)].iloc[0]
+        for target in ("oil", "wc"):
+            w = np.asarray(weights[f"{target}_weights"])
+            assert w.shape == (5,) and (w >= 0.0).all()
+            np.testing.assert_allclose(w.sum(), 1.0, rtol=0.0, atol=1e-12)
+            names, values = stack_row[f"{target}_blend_weights"].split("=")
+            assert tuple(names.split("/")) == weights["candidate_names"]
+            np.testing.assert_allclose([float(value) for value in values.split("/")], w, rtol=0.0, atol=1e-12)
+        assert stack_case in m2["per_well"].loc[m2["per_well"]["horizon_days"].eq(h), "model"].values
 
         mc_info = m2["portfolio_mc"][f"H={h}d"]
         assert mc_info["mc_cum_oil_p90_ksm3"] <= mc_info["mc_cum_oil_p50_ksm3"] <= mc_info["mc_cum_oil_p10_ksm3"]
@@ -75,6 +102,23 @@ def test_egg_mode1_and_mode2_smoke_end_to_end():
     h90_ens_row = sb2.loc[(sb2["horizon_days"] == 90) & (sb2["model"] == "Ensemble (50/25/25) CQR+ACI")]
     assert not h90_ens_row.empty
     assert "0.25/0.25/0.50" in str(h90_ens_row["wc_blend_weights"].iloc[0])
+
+    perturbed_obs = ds["obs_df"].copy()
+    blind = perturbed_obs["days"] > ds["t_cut_days"]
+    perturbed_obs.loc[blind, ["oil_rate_sm3d", "liq_rate_sm3d"]] *= 3.0
+    perturbed_obs.loc[blind, "wc_frac"] = 0.99
+    perturbed = run_egg_mode2_rolling(perturbed_obs, horizons_days=(30,), **options)
+    actual = perturbed["stack_weights"][30]
+    expected = m2["stack_weights"][30]
+    assert actual["candidate_names"] == expected["candidate_names"]
+    for target in ("oil", "wc"):
+        assert np.allclose(actual[f"{target}_weights"], expected[f"{target}_weights"], atol=1e-10, rtol=0.0)
+
+
+def test_egg_rolling_dca_empty_rows():
+    rows = pd.DataFrame(columns=["well", "origin_days", "days", "f_oil_med3", "f_wc_med3"])
+    oil, wc = egg_mode2._predict_egg_rolling_dca(pd.DataFrame(), rows, EGG_PRODUCERS)
+    assert oil.shape == wc.shape == (0,)
 
 
 def test_egg_cli_smoke_writes_csv_only(tmp_path):
@@ -179,6 +223,7 @@ def test_mode2_opm_quarterly_honest_label_and_exact_h90_parity():
     assert "OPM Rolling 90d Posterior (exact H=90d)" in models_ex
     assert "OPM Quarterly Open-Loop (10-90d avg)" not in models_ex
     assert "Ensemble (50/25/25) CQR+ACI" in models_ex
+    assert "Ensemble (CV-Stack) CQR+ACI" in models_ex
     # Exact matched subset conservation check
     expected_matched = float(parity["field_cum_oil_obs_ksm3"].iloc[0])
     assert verify_egg_obs_conservation(parity, expected_matched, tol_ksm3=1e-3) <= 1e-6

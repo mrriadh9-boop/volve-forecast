@@ -8,7 +8,7 @@ import os
 import tempfile
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -354,6 +354,25 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+@contextlib.contextmanager
+def _deterministic_torch_algorithms() -> Iterator[None]:
+    """Use reproducible kernels when model predictions feed an OOF weight fit."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    cudnn_deterministic = torch.backends.cudnn.deterministic
+    cudnn_benchmark = torch.backends.cudnn.benchmark
+    try:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=torch.cuda.is_available())
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+        torch.backends.cudnn.deterministic = cudnn_deterministic
+        torch.backends.cudnn.benchmark = cudnn_benchmark
+
+
 def train_torch_model(
     model: nn.Module,
     X_tr: np.ndarray,
@@ -376,8 +395,6 @@ def train_torch_model(
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Train a PyTorch sequence model with GPU-resident batching (or pinned DataLoader), optional AMP, and early stopping."""
     is_conv = any(isinstance(mod, nn.Conv1d) for mod in model.modules())
-    seed_everything(seed, deterministic=not is_conv)
-    model = model.to(device)
     epochs = max_epochs if max_epochs is not None else cfg.max_epochs
     es_pat = early_stop_patience if early_stop_patience is not None else cfg.early_stop_patience
     lr_pat = lr_patience if lr_patience is not None else cfg.lr_patience
@@ -419,8 +436,6 @@ def train_torch_model(
     va_stat_t = torch.from_numpy(np.ascontiguousarray(stat_va, dtype=np.float32)).to(device)
     va_y_t = torch.from_numpy(y_va_arr).to(device)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=lr_pat, factor=0.5)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     if is_quantile:
@@ -436,8 +451,13 @@ def train_torch_model(
     best_ep = 0
     bad_epochs = 0
 
-    t0 = time.perf_counter()
+    cudnn_deterministic = torch.backends.cudnn.deterministic
     try:
+        seed_everything(seed, deterministic=not is_conv or torch.are_deterministic_algorithms_enabled())
+        model = model.to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=lr_pat, factor=0.5)
+        t0 = time.perf_counter()
         for ep in range(1, epochs + 1):
             model.train()
             if use_gpu_cache:
@@ -549,8 +569,7 @@ def train_torch_model(
                 if bad_epochs >= es_pat:
                     break
     finally:
-        if is_conv and torch.cuda.is_available():
-            torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.deterministic = cudnn_deterministic
 
     train_sec = time.perf_counter() - t0
     if best_state is not None:
