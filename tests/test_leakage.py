@@ -21,8 +21,21 @@ from volve.data import (
     prepare_producer_daily,
 )
 from volve.features import PreCutoffScaler, build_horizon_dataset
+from volve.models import fit_convex_blend_weights
 
 RAW_EXCEL = Path(__file__).resolve().parents[1] / "data" / "raw" / "Volve production data.xlsx"
+
+
+@pytest.mark.parametrize("leak_date", ["2015-06-01", "2015-06-02", None])
+def test_convex_stacking_rejects_unresolved_or_undated_oof_rows(leak_date):
+    with pytest.raises(ValueError, match="strictly before cutoff_date"):
+        fit_convex_blend_weights(
+            [np.array([100.0, np.nan])],
+            np.array([100.0, 110.0]),
+            ["a", "a"],
+            oof_dates=["2015-05-31", leak_date],
+            cutoff_date="2015-06-01",
+        )
 
 
 def _make_synthetic_volve_raw(seed: int = 42) -> pd.DataFrame:

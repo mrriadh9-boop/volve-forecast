@@ -10,6 +10,7 @@ from volve.adapter import (
 )
 from volve.calibration import apply_causal_cqr_aci
 from volve.config import PipelineConfig
+from volve.models import fit_convex_blend_weights, stack_quantile_predictions
 from volve.optimize import (
     OptimizationConfig,
     OptimizationResult,
@@ -30,6 +31,8 @@ __all__ = [
     "FieldForecastResult",
     "load_field_csv",
     "run_field_forecast",
+    "fit_convex_blend_weights",
+    "stack_quantile_predictions",
     "OptimizationConfig",
     "SurrogateMember",
     "OptimizationResult",

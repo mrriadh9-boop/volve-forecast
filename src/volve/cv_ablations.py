@@ -48,6 +48,8 @@ from volve.models import (
     PeakAnchoredArpsBaseline,
     RollingCausalDCABaseline,
     blend_quantile_predictions,
+    fit_convex_blend_weights,
+    stack_quantile_predictions,
 )
 from volve.physics import (
     CRMPModel,
@@ -56,6 +58,67 @@ from volve.physics import (
 )
 from volve.plotting import plot_crmp_connectivity
 from volve.uptime import build_calendar_uptime_dataset, run_uptime_pre_cutoff_cv
+
+
+def _run_convex_blend_cv(
+    prod_pre: pd.DataFrame,
+    gru_cv: list[dict[str, Any]],
+    tcn_cv: list[dict[str, Any]],
+    gbr_cv: list[dict[str, Any]],
+    cutoff_date: str,
+) -> tuple[list[pd.DataFrame], dict[str, Any]]:
+    """Score each stack on the next OOF fold, then refit on all pre-cutoff OOF rows."""
+    names = ("Q-GRU", "Q-TCN", "Q-HistGBR", "Last-Median", "Rolling-DCA")
+    oil_cols = ["oil_P90_low", "oil_P50_mid", "oil_P10_high"]
+    wc_cols = ["wc_P90_low", "wc_P50_mid", "wc_P10_high"]
+    cutoff = pd.Timestamp(cutoff_date)
+    dca = RollingCausalDCABaseline(mode="exponential").fit(prod_pre)
+    scored = []
+    history = []
+
+    def fit_weights(before: str) -> tuple[np.ndarray, np.ndarray]:
+        # Filter at the fold boundary even when custom validation windows overlap.
+        meta = pd.concat([f for f, _, _ in history], ignore_index=True)
+        keep = (meta["target_date"] < pd.Timestamp(before)).to_numpy()
+        oil = [np.concatenate(parts)[keep] for parts in zip(*(o for _, o, _ in history), strict=True)]
+        wc = [np.concatenate(parts)[keep] for parts in zip(*(w for _, _, w in history), strict=True)]
+        args = {
+            "wells": meta.loc[keep, "well"],
+            "candidate_names": names,
+            "oof_dates": meta.loc[keep, "target_date"],
+            "cutoff_date": before,
+        }
+        oil_fit = fit_convex_blend_weights(oil, meta.loc[keep, "oil_actual"], target="oil", **args)
+        wc_fit = fit_convex_blend_weights(wc, meta.loc[keep, "wc_actual"], target="wc", **args)
+        return oil_fit["weights"], wc_fit["weights"]
+
+    for rg, rt, rb in zip(gru_cv, tcn_cv, gbr_cv, strict=True):
+        frame = rg["df"]
+        dates = pd.to_datetime(frame["target_date"])
+        if not (dates < cutoff).all():
+            raise ValueError("Convex stacking CV requires OOF target dates strictly before the blind cutoff.")
+        oil = [r["df"][oil_cols].to_numpy() for r in (rg, rt, rb)]
+        wc = [r["df"][wc_cols].to_numpy() for r in (rg, rt, rb)]
+        oil.extend((frame["anchor_oil"].to_numpy(), dca.predict(rg["meta_va"])))
+        wc_anchor = frame["anchor_wc"].to_numpy()
+        wc.extend((wc_anchor, wc_anchor))
+
+        # Fold 1 has no historical OOF rows. The date filter yields an empty fit and the prior.
+        if not history:
+            history.append((frame.iloc[:0], [p[:0] for p in oil], [p[:0] for p in wc]))
+        oil_weights, wc_weights = fit_weights(rg["val_start"])
+        stack = stack_quantile_predictions(oil, wc, oil_weights, wc_weights, candidate_names=names)
+        out = frame.copy()
+        out[oil_cols], out[wc_cols] = stack[:, 0], stack[:, 1]
+        scored.append(out)
+        history.append((frame, oil, wc))
+
+    oil_weights, wc_weights = fit_weights(cutoff_date)
+    return scored, {
+        "blend_candidates": list(names),
+        "blend_oil_weights": oil_weights.tolist(),
+        "blend_wc_weights": wc_weights.tolist(),
+    }
 
 
 def run_pre_cutoff_cv(
@@ -71,11 +134,14 @@ def run_pre_cutoff_cv(
     device = resolve_device(cfg.model.device)
     cfg.paths.ensure_dirs()
     cv_seeds = cfg.model.horizon_seeds  # 3 seeds (42, 43, 44) for fast CV
+    cutoff = pd.Timestamp(cfg.splits.test_cutoff)
+    prod_pre = prod_all.loc[pd.to_datetime(prod_all["DATEPRD"]) < cutoff]
+    field_wi_pre = field_wi_df.loc[pd.to_datetime(field_wi_df.index) < cutoff]
 
     # Build v1 and v2 datasets (strictly excluding 15/9-F-5)
     ds_v1 = build_horizon_dataset(
-        prod_all,
-        field_wi_df,
+        prod_pre,
+        field_wi_pre,
         horizon_days=cfg.features.horizon_days,
         feature_set="v1_baseline",
         seq_len=cfg.features.seq_len,
@@ -85,8 +151,8 @@ def run_pre_cutoff_cv(
         excluded_producers=cfg.features.excluded_producers,
     )
     ds_v2 = build_horizon_dataset(
-        prod_all,
-        field_wi_df,
+        prod_pre,
+        field_wi_pre,
         horizon_days=cfg.features.horizon_days,
         feature_set="v2_physics",
         seq_len=cfg.features.seq_len,
@@ -232,19 +298,30 @@ def run_pre_cutoff_cv(
             )
         candidates[label] = ((w_gru, w_tcn, w_gbr), dfs_b)
 
+    convex_folds, convex_export = _run_convex_blend_cv(prod_pre, gru_cv, tcn_cv, gbr_cv, cfg.splits.test_cutoff)
     exp3_scores: dict[str, float] = {}
-    exp3_dfs: dict[str, list[pd.DataFrame]] = {}
-    for label, ((_wg, _wt, _wb), dfs_c) in candidates.items():
+    exp3_dfs = {label: dfs for label, (_, dfs) in candidates.items()}
+    exp3_dfs["blend_convex_cv"] = convex_folds
+    for label, dfs_c in exp3_dfs.items():
         row = _eval_oof_bundle(dfs_c, "Exp3_ModelBlend", label, fold_counts_str, fold_well_cols)
         exp_rows.append(row)
         exp3_scores[label] = row["oil_all_pct"] + 2.0 * row["wc_all_pts"]
-        exp3_dfs[label] = dfs_c
         print(
             f"  {label:24s} | Oil All={row['oil_all_pct']:.2f}% | Cont={row['oil_cont_pct']:.2f}% "
             f"| F-1C={row['oil_f1c_pct']:.2f}% | WC={row['wc_all_pts']:.2f} pts"
         )
     best_model_label = min(exp3_scores, key=exp3_scores.get)  # type: ignore[arg-type]
-    wg, wt, wb = candidates[best_model_label][0]
+    use_convex = best_model_label == "blend_convex_cv"
+    if use_convex:
+        # Keep a three-family projection for consumers of the legacy scalar fields.
+        legacy_weights = np.asarray(convex_export["blend_oil_weights"][:3])
+        if legacy_weights.sum() > 0.0:
+            wg, wt, wb = legacy_weights / legacy_weights.sum()
+        else:
+            best_fixed_label = min(candidates, key=exp3_scores.__getitem__)
+            wg, wt, wb = candidates[best_fixed_label][0]
+    else:
+        wg, wt, wb = candidates[best_model_label][0]
     best_oof_folds = exp3_dfs[best_model_label]
     print(f"  -> Selected model/blend: {best_model_label} (w_gru={wg}, w_tcn={wt}, w_gbr={wb})")
 
@@ -397,6 +474,8 @@ def run_pre_cutoff_cv(
         "blend_gru_weight": float(wg),
         "blend_tcn_weight": float(wt),
         "blend_gbr_weight": float(wb),
+        "stacking_mode": "cv_convex" if use_convex else "fixed",
+        **convex_export,
         "aci_gamma": float(best_gamma),
         "min_hist": int(best_min_h),
         "max_hist": int(best_max_h),

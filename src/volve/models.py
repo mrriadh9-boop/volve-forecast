@@ -18,6 +18,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.optimize import minimize
 from sklearn.ensemble import HistGradientBoostingRegressor
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -819,7 +820,7 @@ class RollingCausalDCABaseline:
     ) -> str:
         """SHA-256 fingerprint over active production rows (optionally bounded by ``max_date``)."""
         h = hashlib.sha256()
-        mask = prod_df["oil_24h"].notna() & (prod_df["oil_24h"] > 0)
+        mask = np.isfinite(prod_df["oil_24h"]) & (prod_df["oil_24h"] > 0)
         if "is_active" in prod_df.columns:
             mask = mask & (prod_df["is_active"] == 1.0)
         act = prod_df.loc[mask].copy()
@@ -839,7 +840,7 @@ class RollingCausalDCABaseline:
 
     def fit(self, prod_df: pd.DataFrame) -> RollingCausalDCABaseline:
         """Store sorted active-day histories per well (zero fitting across future dates)."""
-        mask = prod_df["oil_24h"].notna() & (prod_df["oil_24h"] > 0)
+        mask = np.isfinite(prod_df["oil_24h"]) & (prod_df["oil_24h"] > 0)
         if "is_active" in prod_df.columns:
             mask = mask & (prod_df["is_active"] == 1.0)
         act = prod_df.loc[mask].copy()
@@ -932,7 +933,7 @@ class RollingCausalDCABaseline:
                 ref_ts = lg_raw if pd.notna(lg_raw) else we_ts
             else:
                 ref_ts = we_ts
-            dt = max(0.0, float((td_ts - ref_ts).days))
+            dt = max(0.0, (td_ts - ref_ts) / pd.Timedelta(days=1))
 
             if best_b <= 0.0:
                 out[i] = max(0.0, q_anchor * float(np.exp(-best_di * dt)))
@@ -1066,3 +1067,197 @@ def blend_quantile_predictions(
             if ww > 0:
                 blended[:, 1, :] += ww * a[:, 1, :]
     return np.sort(blended, axis=-1).astype(np.float32)
+
+
+_POINT_BLEND_CANDIDATES = {"Last-Median", "Rolling-DCA"}
+
+
+def _blend_inputs(
+    predictions: Sequence[np.ndarray], candidate_names: Sequence[str] | None
+) -> tuple[list[np.ndarray], tuple[str, ...]]:
+    arrays = [np.asarray(pred, dtype=np.float64) for pred in predictions]
+    names = (
+        tuple(candidate_names) if candidate_names is not None else tuple(f"candidate_{i}" for i in range(len(arrays)))
+    )
+    if not arrays or len(names) != len(arrays) or len(set(names)) != len(names):
+        raise ValueError("Provide at least one candidate and a unique name for each candidate.")
+    if any(a.ndim != 1 and (a.ndim != 2 or a.shape[1] != 3) for a in arrays):
+        raise ValueError("Candidate predictions must have shape (N,) or (N, 3).")
+    if any(len(a) != len(arrays[0]) for a in arrays):
+        raise ValueError("All candidates must have the same number of rows.")
+    return arrays, names
+
+
+def _simplex_weights(weights: Sequence[float], n_candidates: int) -> np.ndarray:
+    w = np.asarray(weights, dtype=np.float64)
+    if w.shape != (n_candidates,) or not np.isfinite(w).all() or np.any(w < 0.0) or not np.isfinite(w.sum()):
+        raise ValueError("Weights must be finite, nonnegative, and match the number of candidates.")
+    total = w.sum()
+    if total <= 0.0:
+        raise ValueError("Weights must have a positive sum.")
+    return w / total
+
+
+def fit_convex_blend_weights(
+    predictions: Sequence[np.ndarray],
+    y_true: np.ndarray,
+    wells: Sequence[str],
+    *,
+    target: str = "oil",
+    candidate_names: Sequence[str] | None = None,
+    prior_weights: Sequence[float] | None = None,
+    step_days: float = 1.0,
+    oof_dates: Sequence[Any] | None = None,
+    cutoff_date: str | pd.Timestamp | None = None,
+    strict: bool = True,
+    pinball_weight: float = 0.25,
+    l2_prior: float = 0.015,
+) -> dict[str, Any]:
+    """Fit simplex weights with equal-well point and quantile losses.
+
+    Oil residuals are scaled by each well's mean absolute actual, with the field's
+    mean absolute actual as the scale for zero-oil wells. WC uses its unit range.
+    Point candidates contribute their P50 at each quantile during fitting. With a
+    cutoff, strict mode rejects invalid or late dates and non-strict mode drops them.
+    """
+    arrays, names = _blend_inputs(predictions, candidate_names)
+    n_rows = len(arrays[0])
+    y = np.asarray(y_true, dtype=np.float64)
+    well_ids = np.asarray(wells)
+    if y.shape != (n_rows,) or well_ids.shape != (n_rows,):
+        raise ValueError("y_true and wells must be one-dimensional and match prediction rows.")
+    if target not in {"oil", "wc"}:
+        raise ValueError("target must be 'oil' or 'wc'.")
+    if not np.isfinite(pinball_weight) or pinball_weight < 0.0 or not np.isfinite(l2_prior) or l2_prior < 0.0:
+        raise ValueError("pinball_weight and l2_prior must be finite and nonnegative.")
+
+    valid = np.isfinite(y) & pd.notna(well_ids)
+    if oof_dates is not None:
+        dates = pd.to_datetime(oof_dates, utc=True, format="mixed", errors="coerce")
+        if len(dates) != n_rows:
+            raise ValueError("oof_dates must match prediction rows.")
+    if cutoff_date is not None:
+        if oof_dates is None:
+            raise ValueError("oof_dates are required when cutoff_date is supplied.")
+        cutoff = pd.to_datetime(cutoff_date, utc=True)
+        before_cutoff = np.asarray(dates < cutoff)
+        if pd.isna(cutoff) or (strict and not before_cutoff.all()):
+            raise ValueError("All oof_dates must be valid and strictly before cutoff_date.")
+        valid &= before_cutoff
+
+    quantiles = [np.repeat(a[:, None], 3, axis=1) if a.ndim == 1 else np.sort(a, axis=1) for a in arrays]
+    pred = np.stack(quantiles, axis=-1)
+    valid &= np.isfinite(pred).all(axis=(1, 2))
+    y, pred = y[valid], pred[valid]
+    n_eff = len(y)
+    lambda_eff = l2_prior * (300.0 / max(n_eff, 30.0))
+    if prior_weights is None:
+        tilted = step_days > 5.0 or n_eff < 300
+        prior_weights = [2.0 if tilted and name in {"Rolling-DCA", "Q-HistGBR"} else 1.0 for name in names]
+    w0 = _simplex_weights(prior_weights, len(names))
+
+    objective = 0.0
+    weights = w0
+    if n_eff:
+        well_codes, well_names = pd.factorize(well_ids[valid])
+        counts = np.bincount(well_codes)
+        row_weights = 1.0 / (counts[well_codes] * len(well_names))
+        if target == "oil":
+            oil_mean = np.bincount(well_codes, weights=np.abs(y)) / counts
+            field_mean = float(np.mean(np.abs(y)))
+            scale = np.where(oil_mean > 0.0, oil_mean, field_mean if field_mean > 0.0 else 1.0)[well_codes]
+        else:
+            scale = np.ones(n_eff)
+        residuals = (y[:, None, None] - pred) / scale[:, None, None]
+        levels = np.array([0.1, 0.5, 0.9])
+        huber_width = 1e-3
+
+        def loss(w: np.ndarray) -> tuple[float, np.ndarray]:
+            err = np.einsum("nqm,m->nq", residuals, w)
+            abs_err = np.abs(err)
+            slope = np.where(err >= 0.0, levels, 1.0 - levels)
+            loss_weights = (pinball_weight / 3.0) * slope
+            loss_weights[:, 1] += 1.0
+            loss_weights *= row_weights[:, None]
+            clipped_err = np.minimum(abs_err, huber_width)
+            huber = abs_err - clipped_err + 0.5 * clipped_err**2 / huber_width
+            diff = w - w0
+            value = np.sum(loss_weights * huber) + lambda_eff * np.dot(diff, diff)
+            grad = np.einsum("nq,nqm->m", loss_weights * np.clip(err / huber_width, -1.0, 1.0), residuals)
+            return float(value), grad + 2.0 * lambda_eff * diff
+
+        objective, _ = loss(w0)
+        if len(names) > 1:
+            opt = minimize(
+                loss,
+                w0,
+                jac=True,
+                method="SLSQP",
+                bounds=[(0.0, 1.0)] * len(names),
+                constraints={"type": "eq", "fun": lambda w: w.sum() - 1.0, "jac": lambda w: np.ones_like(w)},
+                options={"ftol": 1e-10, "maxiter": 200},
+            )
+            if opt.success:
+                fitted = _simplex_weights(np.clip(opt.x, 0.0, 1.0), len(names))
+                fitted_loss, _ = loss(fitted)
+                if fitted_loss <= objective:
+                    weights, objective = fitted, fitted_loss
+    return {
+        "weights": weights,
+        "candidate_names": names,
+        "objective": objective,
+        "n_eff": n_eff,
+        "lambda_eff": lambda_eff,
+        "prior_weights": w0,
+    }
+
+
+def stack_quantile_predictions(
+    oil_predictions: Sequence[np.ndarray],
+    wc_predictions: Sequence[np.ndarray],
+    oil_weights: Sequence[float],
+    wc_weights: Sequence[float],
+    *,
+    candidate_names: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Stack oil and WC in physical units, returning ordered quantiles of shape (N, 2, 3).
+
+    Point candidates borrow row-specific lower and upper half-widths from the
+    probabilistic candidates. If their weights are all zero, use their mean widths.
+    With point candidates alone, use 10% of the oil P50 and 0.05 WC on each side.
+    """
+    oil, names = _blend_inputs(oil_predictions, candidate_names)
+    wc, _ = _blend_inputs(wc_predictions, names)
+    if len(oil[0]) != len(wc[0]):
+        raise ValueError("Oil and WC predictions must have the same number of rows.")
+
+    def blend(arrays: list[np.ndarray], weights: Sequence[float], is_oil: bool) -> np.ndarray:
+        w = _simplex_weights(weights, len(names))
+        probabilistic = [
+            i
+            for i, (a, name) in enumerate(zip(arrays, names, strict=True))
+            if a.ndim == 2 and name not in _POINT_BLEND_CANDIDATES
+        ]
+        sorted_q = {i: np.sort(arrays[i], axis=1) for i in probabilistic}
+        active_prob = [i for i in probabilistic if w[i] > 0.0]
+        point_indices = [i for i in np.flatnonzero(w > 0.0) if i not in sorted_q]
+        blended = np.zeros((len(arrays[0]), 3))
+        for i in active_prob:
+            blended += w[i] * sorted_q[i]
+        if point_indices and probabilistic:
+            width_indices = active_prob or probabilistic
+            widths = np.average(
+                [np.diff(sorted_q[i], axis=1) for i in width_indices],
+                axis=0,
+                weights=w[active_prob] if active_prob else None,
+            )
+        for i in point_indices:
+            mid = arrays[i] if arrays[i].ndim == 1 else arrays[i][:, 1]
+            if probabilistic:
+                lower, upper = widths.T
+            else:
+                lower = upper = 0.10 * np.maximum(mid, 0.0) if is_oil else 0.05
+            blended += w[i] * np.column_stack((mid - lower, mid, mid + upper))
+        return np.sort(np.clip(blended, 0.0, None if is_oil else 1.0), axis=1)
+
+    return np.stack((blend(oil, oil_weights, True), blend(wc, wc_weights, False)), axis=1)

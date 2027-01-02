@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 
+from volve import cv_ablations
 from volve.calendar_mc import evaluate_blind_rolling_calendar_mc
-from volve.config import PipelineConfig
+from volve.config import PathsConfig, PipelineConfig
 from volve.cv_folds import (
     _build_cv_folds,
     _fit_per_fold_physics_models,
@@ -21,6 +25,7 @@ from volve.cv_folds import (
 )
 from volve.data import build_field_water_injection, prepare_producer_daily
 from volve.features import HorizonDataset, build_horizon_dataset
+from volve.metrics import _preds_to_df
 from volve.physics import build_per_injector_daily, get_injector_wells
 
 
@@ -171,6 +176,86 @@ def _make_calendar_mc_fixtures(
 # ---------------------------------------------------------------------------
 # cv_folds: Cutoff Boundaries & Future-Perturbation Invariance
 # ---------------------------------------------------------------------------
+
+
+def test_pre_cutoff_cv_selects_convex_stack_causally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _make_synthetic_volve_raw()
+    prod = prepare_producer_daily(raw)
+    wi = build_field_water_injection(raw)
+    cfg = PipelineConfig(paths=PathsConfig(root=tmp_path))
+    cfg.model.device = "cpu"
+    cutoff = pd.Timestamp(cfg.splits.test_cutoff)
+    fitted_dates: list[tuple[str, pd.Timestamp, pd.DatetimeIndex]] = []
+    fit_weights = cv_ablations.fit_convex_blend_weights
+
+    def capture_fit(predictions, actual, **kwargs):
+        fitted_dates.append(
+            (kwargs["target"], pd.Timestamp(kwargs["cutoff_date"]), pd.DatetimeIndex(kwargs["oof_dates"]))
+        )
+        return fit_weights(predictions, actual, **kwargs)
+
+    def controlled_oof(ds, folds, cfg, device, target_mode, model_type, **kwargs):
+        assert ds.meta["target_date"].max() < cutoff
+        # GBR leads on oil and TCN leads on WC. The three legacy scalar weights
+        # cannot independently target the best family for each outcome.
+        oil_mid, wc_mid = {"gru": (155.0, 0.64), "gbr": (100.0, 0.72), "tcn": (143.0, 0.4)}[model_type]
+        folds_out = []
+        for fold in folds:
+            meta = (
+                ds.meta.loc[fold["val_m"]]
+                .reset_index(drop=True)
+                .assign(oil_actual=100.0, wc_actual=0.4, anchor_oil=140.0, last_oil=140.0, anchor_wc=0.65, last_wc=0.65)
+            )
+            oil = oil_mid + np.array([-10.0, 0.0, 10.0])
+            oil_raw = np.log(oil / 140.0) if target_mode == "median_log" else np.log1p(oil) - np.log1p(140.0)
+            wc_raw = wc_mid - 0.65 + np.array([-0.035, 0.0, 0.035])
+            pred = np.broadcast_to(np.stack((oil_raw, wc_raw)), (len(meta), 2, 3))
+            regimes = pd.Series("Continuous", index=meta.index)
+            folds_out.append(
+                {
+                    "df": _preds_to_df(meta, regimes, pred, target_mode=target_mode),
+                    "meta_va": meta,
+                    "reg_va": regimes,
+                    "pred_q_raw": pred,
+                    "val_start": fold["val_start"],
+                }
+            )
+        return folds_out
+
+    monkeypatch.setattr(cv_ablations, "_run_cv_model_family", controlled_oof)
+    monkeypatch.setattr(cv_ablations, "fit_convex_blend_weights", capture_fit)
+    selected = cv_ablations.run_pre_cutoff_cv(prod, wi, cfg)
+    assert selected["model_label"] == "blend_convex_cv"
+    assert selected["stacking_mode"] == "cv_convex"
+    assert selected == json.loads((cfg.paths.tables_dir / "selected_config.json").read_text(encoding="utf-8"))
+    assert selected["blend_gru_weight"] < 0.5
+    for key, strongest in (("blend_oil_weights", "Q-HistGBR"), ("blend_wc_weights", "Q-TCN")):
+        weights = np.asarray(selected[key])
+        assert weights.sum() == pytest.approx(1.0)
+        assert selected["blend_candidates"][weights.argmax()] == strongest
+
+    assert len(fitted_dates) == 8
+    starts = [pd.Timestamp(date) for date in cfg.splits.cv_val_starts]
+    for i, before in enumerate([*starts, cutoff]):
+        for target, fit_before, dates in fitted_dates[2 * i : 2 * i + 2]:
+            assert target in ("oil", "wc")
+            assert fit_before == before
+            assert (dates < before).all()
+            assert [(dates >= start).any() for start in starts] == [j < i for j in range(len(starts))]
+
+    score_path = cfg.paths.tables_dir / "cv_experiments.csv"
+    scores = pd.read_csv(score_path)
+    exp3 = scores.loc[scores["experiment"] == "Exp3_ModelBlend"]
+    assert len(exp3) == 9
+    convex = exp3.loc[exp3["variant"] == "blend_convex_cv"].iloc[0]
+    assert convex["oof_rows"] == len(fitted_dates[-1][2])
+
+    perturbed = prod.copy()
+    perturbed.loc[perturbed["DATEPRD"] >= cutoff, ["oil_24h", "wat_24h", "water_cut"]] = [1e6, 9.9e7, 0.99]
+    wi_after = wi.copy()
+    wi_after.loc[wi_after.index >= cutoff] = 1e8
+    assert selected == cv_ablations.run_pre_cutoff_cv(perturbed, wi_after, cfg)
+    pd.testing.assert_frame_equal(scores, pd.read_csv(score_path))
 
 
 def test_build_cv_folds_exact_boundaries_and_summary() -> None:
