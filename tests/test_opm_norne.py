@@ -1700,3 +1700,202 @@ def test_norne_finite_formatting_infinite_lrat_and_floor() -> None:
     assert "nan" not in wconinje_txt.lower()
     assert "'I-1' 'WATER' 'SHUT' 'RATE' 0.00 1* 400.00 1* 0 /" in wconinje_txt
     assert "'I-2' 'WATER' 'OPEN' 'RATE' 1500.00 1* 360.00 1* 0 /" in wconinje_txt
+
+
+# ---------------------------------------------------------------------------
+# Final-Gate Audit Adversarial Regression Tests (S3, B1)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_subdaily_tstep_preserves_exact_report_step_identity(tmp_path: Path) -> None:
+    """Subdaily TSTEP (4*0.5 1 /) must preserve exact datetime step numbers (Jan 3 -> step 4, not 3)."""
+    deck = tmp_path / "SUBDAILY_TSTEP.DATA"
+    deck.write_text(
+        """RUNSPEC
+START 1 'JAN' 2005 /
+SCHEDULE
+WELSPECS
+  'B-1H' 'OP' 1 1 2500 'OIL' /
+/
+WCONHIST
+  'B-1H' 'OPEN' 'ORAT' 500 50 1000 /
+/
+TSTEP
+  4*0.5 1 /
+END
+""",
+        encoding="utf-8",
+    )
+    info = parse_norne_schedule_dates_and_wells(deck, t_cut=dt.date(2005, 1, 3))
+    # 5 exact report steps: Jan 1 12:00 (1), Jan 2 00:00 (2), Jan 2 12:00 (3), Jan 3 00:00 (4), Jan 4 00:00 (5).
+    assert info["date_to_report_step"][dt.date(2005, 1, 3)] == 4
+    assert info["date_to_report_step"][dt.date(2005, 1, 4)] == 5
+    assert info["datetime_to_report_step"][dt.datetime(2005, 1, 3, 0, 0)] == 4
+    assert len(info["report_datetimes"]) == 5
+
+
+def test_b1_tstep_straddling_tcut_stopping_early_rejected(tmp_path: Path) -> None:
+    """TSTEP 1 2 / stopping at Jan 2 when t_cut is Jan 3 must fail cutoff boundary validation."""
+    from volve.opm_norne import _audit_pre_tcut_include
+
+    deck = tmp_path / "STRADDLE_TSTEP.DATA"
+    deck.write_text(
+        """RUNSPEC
+START 1 'JAN' 2005 /
+SOLUTION
+EQUIL
+  2500 260 2700 0 2400 0 /
+SUMMARY
+FOPR
+SCHEDULE
+WELSPECS
+  'B-1H' 'OP' 1 1 2500 'OIL' /
+  'F-1H' 'INJ' 2 1 2500 'WATER' /
+/
+WCONHIST
+  'B-1H' 'OPEN' 'ORAT' 500 50 1000 /
+/
+WCONINJE
+  'F-1H' 'WATER' 'OPEN' 'RATE' 2000 1* 350 /
+/
+TSTEP
+  1 2 /
+END
+""",
+        encoding="utf-8",
+    )
+    t_cut = dt.date(2005, 1, 3)
+    info = parse_norne_schedule_dates_and_wells(deck, t_cut=t_cut)
+    smry = pd.DataFrame(
+        {
+            "WOPR:B-1H": [500.0, 500.0, 500.0],
+            "WWPR:B-1H": [50.0, 50.0, 50.0],
+            "WBHP:B-1H": [180.0, 180.0, 180.0],
+            "WWIR:F-1H": [2000.0, 2000.0, 2000.0],
+            "WBHP:F-1H": [320.0, 320.0, 320.0],
+        },
+        index=pd.to_datetime(["2005-01-01", "2005-01-02", "2005-01-04"]),
+    )
+    ctrl = extract_pre_tcut_flowing_controls(
+        smry, t_cut=t_cut, producer_wells=["B-1H"], injector_wells=["F-1H"], schedule_info=info
+    )
+    with pytest.raises(ValueError):
+        build_norne_restart_deck(
+            deck, tmp_path / "c1" / "C1.DATA", "REF", 1, t_cut, ctrl, "bhp_frozen_inj", schedule_info=info
+        )
+
+    # Direct audit of an include stopping at Jan 2 when t_cut is Jan 3 must also fail closed.
+    short_inc = tmp_path / "short_jan2.inc"
+    short_inc.write_text("TSTEP\n  1 /\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="cutoff boundary"):
+        _audit_pre_tcut_include(
+            short_inc, t_cut_d=t_cut, first_post_date=dt.date(2005, 1, 4), start_date=dt.date(2005, 1, 1)
+        )
+
+
+def test_b1_tstep_ending_past_tcut_midnight_rejected(tmp_path: Path) -> None:
+    """Jan 2 noon + TSTEP 1 / (ending Jan 3 noon > Jan 3 midnight) must be rejected."""
+    from volve.opm_norne import _audit_pre_tcut_include
+
+    t_cut = dt.date(2005, 1, 3)
+
+    # Direct audit: Jan 2 noon (START Jan 1 + 1.5d) + TSTEP 1 / -> Jan 3 12:00 (> Jan 3 00:00).
+    past_noon_inc = tmp_path / "past_midnight.inc"
+    past_noon_inc.write_text("TSTEP\n  1.5 1 /\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="2005-01-03T12:00:00"):
+        _audit_pre_tcut_include(
+            past_noon_inc, t_cut_d=t_cut, first_post_date=dt.date(2005, 1, 4), start_date=dt.date(2005, 1, 1)
+        )
+
+    # End-to-end restart build on Jan 2 noon + TSTEP 1 / must reject instead of silently stopping at Jan 2 noon.
+    deck = tmp_path / "NOON_TSTEP.DATA"
+    deck.write_text(
+        """RUNSPEC
+START 1 'JAN' 2005 /
+SOLUTION
+EQUIL
+  2500 260 2700 0 2400 0 /
+SUMMARY
+FOPR
+SCHEDULE
+WELSPECS
+  'B-1H' 'OP' 1 1 2500 'OIL' /
+  'F-1H' 'INJ' 2 1 2500 'WATER' /
+/
+WCONHIST
+  'B-1H' 'OPEN' 'ORAT' 500 50 1000 /
+/
+WCONINJE
+  'F-1H' 'WATER' 'OPEN' 'RATE' 2000 1* 350 /
+/
+TSTEP
+  1.5 1 1 /
+END
+""",
+        encoding="utf-8",
+    )
+    info = parse_norne_schedule_dates_and_wells(deck, t_cut=t_cut)
+    smry = pd.DataFrame(
+        {
+            "WOPR:B-1H": [500.0, 500.0, 500.0],
+            "WWPR:B-1H": [50.0, 50.0, 50.0],
+            "WBHP:B-1H": [180.0, 180.0, 180.0],
+            "WWIR:F-1H": [2000.0, 2000.0, 2000.0],
+            "WBHP:F-1H": [320.0, 320.0, 320.0],
+        },
+        index=pd.to_datetime(["2005-01-01", "2005-01-02", "2005-01-04"]),
+    )
+    ctrl = extract_pre_tcut_flowing_controls(
+        smry, t_cut=t_cut, producer_wells=["B-1H"], injector_wells=["F-1H"], schedule_info=info
+    )
+    with pytest.raises(ValueError):
+        build_norne_restart_deck(
+            deck, tmp_path / "c1_noon" / "C1.DATA", "REF", 2, t_cut, ctrl, "bhp_frozen_inj", schedule_info=info
+        )
+
+
+def test_s3_norne_trailing_same_line_control_after_slash_caught(tmp_path: Path) -> None:
+    """Same-line controls immediately after an empty '/' terminator must never be silently discarded."""
+    from volve.opm_norne import _audit_pre_tcut_include
+
+    # 1. Pre-T_cut include with WCONHIST on same line after DATES closing '/'.
+    same_line_inc = tmp_path / "same_line_leak.inc"
+    same_line_inc.write_text(
+        "DATES 1 'SEP' 2005 / / WCONHIST 'B-1H' 'OPEN' 'ORAT' 9999 0 0 / /\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="WCONHIST"):
+        _audit_pre_tcut_include(same_line_inc, t_cut_d=dt.date(2005, 9, 1), first_post_date=dt.date(2005, 10, 1))
+
+    # 2. Post-marker deck with WCONPROD on same line after DATES closing '/' (even in oracle_inj_bhp).
+    deck = _write_synthetic_norne_deck(tmp_path / "same_line_deck")
+    smry = _make_synthetic_summary()
+    info = parse_norne_schedule_dates_and_wells(deck, t_cut=dt.date(2005, 9, 1))
+    ctrl = extract_pre_tcut_flowing_controls(
+        smry,
+        t_cut=dt.date(2005, 9, 1),
+        producer_wells=["B-1H", "B-2H"],
+        injector_wells=["F-1H", "C-1H"],
+        schedule_info=info,
+    )
+    c3 = build_norne_restart_deck(
+        deck,
+        tmp_path / "c3_sl" / "C3.DATA",
+        "NORNE_HIST_REF",
+        2,
+        dt.date(2005, 9, 1),
+        ctrl,
+        "oracle_inj_bhp",
+        schedule_info=info,
+    )
+    c3_txt = c3.read_text(encoding="utf-8")
+    tampered = tmp_path / "c3_sl" / "C3_SAME_LINE.DATA"
+    tampered.write_text(
+        c3_txt.replace(
+            "END",
+            "DATES 15 'DEC' 2005 / / WCONPROD 'B-1H' 'OPEN' 'BHP' 5* 150.00 1* 0 / /\nEND",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="WCONPROD"):
+        verify_deck_zero_leakage(tampered, "oracle_inj_bhp", ctrl, t_cut=dt.date(2005, 9, 1))

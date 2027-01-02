@@ -851,3 +851,128 @@ def test_egg_counterfactual_eval_stable_mergesort_and_rejects_nonfinite_drift():
             producers=("PROD1",),
             injectors=("INJECT1",),
         )
+
+
+# ---------------------------------------------------------------------------
+# Final-Gate Audit Adversarial Regression Tests (B2, S3)
+# ---------------------------------------------------------------------------
+
+
+def test_b2_egg_zero_leakage_rejects_unclosed_dates_followed_by_wconinje(tmp_path):
+    """Unclosed DATES followed by WCONINJE must fail closed, never swallow WCONINJE as a date."""
+    base = _write_minimal_base_deck(tmp_path / "BASE_UNCLOSED.DATA")
+    sched = generate_egg_injection_schedule(total_days=120, step_days=10, change_interval_days=60, seed=4)
+    clean = tmp_path / "CLEAN_UNCLOSED.DATA"
+    build_egg_realization_deck(base, "PERM1_ECL.INC", clean, sched, t_cut_days=60, frozen_post_tcut=True)
+    prefix = clean.read_text(encoding="utf-8").split(POST_TCUT_FORECAST_MARKER, 1)[0]
+
+    # Unclosed DATES immediately followed by WCONINJE (whose closing '/' previously closed DATES).
+    unclosed_with_wconinje = tmp_path / "UNCLOSED_WCONINJE.DATA"
+    unclosed_with_wconinje.write_text(
+        prefix
+        + POST_TCUT_FORECAST_MARKER
+        + "\nDATES\n  12 'MAR' 2010 /\nWCONINJE\n  'INJECT1' 'WATER' 'OPEN' 'RATE' 99.0 1* 500.0 /\n/\nEND\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="DATES"):
+        verify_egg_deck_zero_leakage(unclosed_with_wconinje, frozen_post_tcut=True)
+
+    # Unclosed DATES reaching EOF without closing '/'.
+    unclosed_eof = tmp_path / "UNCLOSED_EOF.DATA"
+    unclosed_eof.write_text(
+        prefix + POST_TCUT_FORECAST_MARKER + "\nDATES\n  12 'MAR' 2010 /\nEND\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="Unclosed DATES"):
+        verify_egg_deck_zero_leakage(unclosed_eof, frozen_post_tcut=True)
+
+
+def test_b2_egg_zero_leakage_rejects_trailing_same_line_control_after_slash(tmp_path):
+    """Same-line controls immediately after a closing '/' on DATES must never be dropped."""
+    base = _write_minimal_base_deck(tmp_path / "BASE_SAMELINE.DATA")
+    sched = generate_egg_injection_schedule(total_days=120, step_days=10, change_interval_days=60, seed=4)
+    clean = tmp_path / "CLEAN_SAMELINE.DATA"
+    build_egg_realization_deck(base, "PERM1_ECL.INC", clean, sched, t_cut_days=60, frozen_post_tcut=True)
+    prefix = clean.read_text(encoding="utf-8").split(POST_TCUT_FORECAST_MARKER, 1)[0]
+
+    # Single-line DATES with same-line WCONINJE after closing '/'.
+    sl_inline = tmp_path / "SL_INLINE.DATA"
+    sl_inline.write_text(
+        prefix
+        + POST_TCUT_FORECAST_MARKER
+        + "\nDATES 12 'MAR' 2010 / / WCONINJE 'INJECT1' 'WATER' 'OPEN' 'RATE' 99.0 1* 500.0 / /\nEND\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="WCONINJE"):
+        verify_egg_deck_zero_leakage(sl_inline, frozen_post_tcut=True)
+
+    # Multi-line DATES with same-line WCONINJE after closing '/'.
+    sl_multiline = tmp_path / "SL_MULTILINE.DATA"
+    sl_multiline.write_text(
+        prefix
+        + POST_TCUT_FORECAST_MARKER
+        + "\nDATES\n  12 'MAR' 2010 /\n/ WCONINJE 'INJECT1' 'WATER' 'OPEN' 'RATE' 99.0 1* 500.0 / /\nEND\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="WCONINJE"):
+        verify_egg_deck_zero_leakage(sl_multiline, frozen_post_tcut=True)
+
+    # Same-line WCONHIST after closing '/' when frozen_post_tcut=False.
+    sl_hist = tmp_path / "SL_HIST.DATA"
+    sl_hist.write_text(
+        prefix + POST_TCUT_FORECAST_MARKER + "\nDATES 12 'MAR' 2010 / / WCONHIST 'PROD1' 'OPEN' 'ORAT' 500 / /\nEND\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="WCONHIST"):
+        verify_egg_deck_zero_leakage(sl_hist, frozen_post_tcut=False)
+
+
+def test_b2_egg_counterfactual_validates_carried_freeze_without_post_wconinje(tmp_path):
+    """Changing trailing pre-marker freeze from 80 to 999 with no post-marker WCONINJE must fail cap/bounds."""
+    from volve.opm_egg import verify_counterfactual_deck_causality
+
+    base = _write_minimal_base_deck(tmp_path / "BASE_CARRIED.DATA")
+    inj_one = ("INJECT1",)
+    sched = generate_egg_injection_schedule(
+        total_days=180, step_days=10, change_interval_days=60, seed=3, injectors=inj_one
+    )
+    sched.loc[(sched["days"] > 70) & (sched["days"] <= 100), "INJECT1"] = 80.0
+    ref_deck = tmp_path / "ref_frozen_80.DATA"
+    build_egg_realization_deck(
+        base, "PERM1_ECL.INC", ref_deck, sched, t_cut_days=100, frozen_post_tcut=True, injectors=inj_one
+    )
+    ref_txt = ref_deck.read_text(encoding="utf-8")
+    pre_part, post_part = ref_txt.split(POST_TCUT_FORECAST_MARKER, 1)
+    assert "WCONINJE" not in post_part
+
+    # Tamper ONLY the trailing pre-marker freeze from 80.000 to 999.000 (no post-marker WCONINJE at all).
+    idx_last_rate = pre_part.rfind("80.000")
+    assert idx_last_rate != -1
+    tampered_pre = pre_part[:idx_last_rate] + "999.000" + pre_part[idx_last_rate + len("80.000") :]
+    tampered_deck = tmp_path / "tampered_999.DATA"
+    tampered_deck.write_text(tampered_pre + POST_TCUT_FORECAST_MARKER + post_part, encoding="utf-8")
+
+    # Fails bounds against default [40, 120] and cap 80.
+    with pytest.raises(AssertionError, match="outside bounds"):
+        verify_counterfactual_deck_causality(
+            tampered_deck, ref_deck, total_inj_cap_sm3d=80.0, injectors=inj_one, equality_total_inj=True
+        )
+    # Even if inj_max_sm3d allows 999, MUST still fail capacity cap 80 (never return ok=True, max=0.0).
+    with pytest.raises(AssertionError, match="exceeds capacity"):
+        verify_counterfactual_deck_causality(
+            tampered_deck,
+            ref_deck,
+            total_inj_cap_sm3d=80.0,
+            inj_max_sm3d=1000.0,
+            injectors=inj_one,
+            equality_total_inj=True,
+        )
+
+    # Positive check: valid carried freeze at 80 Sm3/d with no post-marker WCONINJE reports exact 80.0 stats.
+    rep_ok = verify_counterfactual_deck_causality(
+        ref_deck, ref_deck, total_inj_cap_sm3d=80.0, injectors=inj_one, equality_total_inj=True
+    )
+    assert rep_ok["ok"] is True
+    assert rep_ok["max_block_total_sm3d"] == pytest.approx(80.0)
+    assert rep_ok["min_rate_sm3d"] == pytest.approx(80.0)
+    assert rep_ok["max_rate_sm3d"] == pytest.approx(80.0)

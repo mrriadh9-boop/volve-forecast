@@ -153,6 +153,71 @@ def find_record_terminator(line: str, allow_unquoted_path: bool = False) -> int:
     return -1
 
 
+def split_keyword_line(line: str) -> tuple[str | None, str]:
+    """Extract an Eclipse keyword and slash-aware ``inline_rest`` from ``line``.
+
+    Returns ``(keyword, inline_rest)`` when the stripped leading token (ignoring any
+    directly attached trailing ``/``) matches ``[A-Z][A-Z0-9_]*``, else ``(None, "")``.
+    Directly attached trailing slashes (e.g. ``DATES/``) are preserved at the start of
+    ``inline_rest`` so block readers terminate cleanly without consuming the next line.
+    """
+    clean = strip_eclipse_comment(line).strip()
+    if not clean:
+        return None, ""
+    parts = clean.split(None, 1)
+    head = parts[0]
+    kw = head.upper().rstrip("/")
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", kw):
+        return None, ""
+    inline_rest = parts[1] if len(parts) > 1 else ""
+    if head.endswith("/"):
+        slashes = "/" * (len(head) - len(head.rstrip("/")))
+        inline_rest = slashes + (" " + inline_rest if inline_rest else "")
+    return kw, inline_rest
+
+
+def read_single_record_with_trailing(
+    lines: Sequence[str],
+    start_idx: int,
+    inline_rest: str = "",
+    allow_unquoted_path: bool = False,
+) -> tuple[str, int, bool, str]:
+    """Read one slash-terminated Eclipse record, returning ``(text, next_idx, closed, trailing)``.
+
+    Any non-comment text remaining on the same line after the terminating ``/`` is
+    returned in ``trailing`` rather than discarded.
+    """
+    buf: list[str] = []
+    i = start_idx
+    n = len(lines)
+
+    def _feed(raw_line: str) -> tuple[bool, str, str]:
+        raw = strip_eclipse_comment(raw_line).strip()
+        if not raw:
+            return False, "", ""
+        slash_idx = find_record_terminator(raw, allow_unquoted_path=allow_unquoted_path)
+        if slash_idx != -1:
+            before = raw[:slash_idx].strip()
+            after = raw[slash_idx + 1 :].strip()
+            if before:
+                buf.append(before)
+            return True, " ".join(buf).strip(), after
+        buf.append(raw)
+        return False, "", ""
+
+    if inline_rest:
+        closed, text, trailing = _feed(inline_rest)
+        if closed:
+            return text, i, True, trailing
+    while i < n:
+        line = lines[i]
+        i += 1
+        closed, text, trailing = _feed(line)
+        if closed:
+            return text, i, True, trailing
+    return " ".join(buf).strip(), i, False, ""
+
+
 def read_single_record(
     lines: Sequence[str],
     start_idx: int,
@@ -160,83 +225,122 @@ def read_single_record(
     allow_unquoted_path: bool = False,
 ) -> tuple[str, int]:
     """Read exactly one slash-terminated Eclipse record and return ``(text, next_idx)``."""
-    buf: list[str] = []
-    if inline_rest:
-        raw = strip_eclipse_comment(inline_rest).strip()
-        if raw:
-            slash_idx = find_record_terminator(raw, allow_unquoted_path=allow_unquoted_path)
-            if slash_idx != -1:
-                return raw[:slash_idx].strip(), start_idx
-            buf.append(raw)
-    i = start_idx
-    n = len(lines)
-    while i < n:
-        raw = strip_eclipse_comment(lines[i]).strip()
-        i += 1
-        if not raw:
-            continue
-        slash_idx = find_record_terminator(raw, allow_unquoted_path=allow_unquoted_path)
-        if slash_idx != -1:
-            before = raw[:slash_idx].strip()
-            if before:
-                buf.append(before)
-            return " ".join(buf).strip(), i
-        buf.append(raw)
-    return " ".join(buf).strip(), i
+    text, next_i, _closed, _trailing = read_single_record_with_trailing(
+        lines, start_idx, inline_rest=inline_rest, allow_unquoted_path=allow_unquoted_path
+    )
+    return text, next_i
 
 
-def iter_records(lines: Sequence[str], start_idx: int, inline_rest: str = ""):
-    """Yield quote-aware slash-terminated records until an empty ``/`` terminator."""
+def read_record_block(
+    lines: Sequence[str],
+    start_idx: int,
+    inline_rest: str = "",
+) -> tuple[list[str], int, bool, str]:
+    """Read quote-aware slash-terminated records until an empty ``/`` block terminator.
+
+    Returns ``(records, next_idx, closed, trailing_after_close)``. Any non-comment
+    same-line text after the closing empty ``/`` is returned in ``trailing_after_close``
+    so callers never silently discard same-line follow-on keywords or controls.
+    """
+    records: list[str] = []
     buf: list[str] = []
     i = start_idx
     n = len(lines)
 
-    if inline_rest:
-        raw = strip_eclipse_comment(inline_rest).strip()
-        if raw:
-            slash_idx = find_unquoted_slash(raw)
-            while slash_idx != -1:
-                before = raw[:slash_idx]
-                after = raw[slash_idx + 1 :]
-                chunk = (" ".join(buf) + " " + before).strip()
-                buf = []
-                if not chunk:
-                    return i
-                yield chunk
-                raw = after.strip()
-                slash_idx = find_unquoted_slash(raw)
-            if raw:
-                buf.append(raw)
-
-    while i < n:
-        raw = strip_eclipse_comment(lines[i]).strip()
-        i += 1
+    def _feed(raw_line: str) -> tuple[bool, str]:
+        raw = strip_eclipse_comment(raw_line).strip()
         if not raw:
-            continue
+            return False, ""
         slash_idx = find_unquoted_slash(raw)
         while slash_idx != -1:
             before = raw[:slash_idx]
             after = raw[slash_idx + 1 :]
             chunk = (" ".join(buf) + " " + before).strip()
-            buf = []
+            buf.clear()
             if not chunk:
-                return i
-            yield chunk
+                return True, after.strip()
+            records.append(chunk)
             raw = after.strip()
             slash_idx = find_unquoted_slash(raw)
         if raw:
             buf.append(raw)
-    return i
+        return False, ""
+
+    if inline_rest:
+        closed, trailing = _feed(inline_rest)
+        if closed:
+            return records, i, True, trailing
+    while i < n:
+        line = lines[i]
+        i += 1
+        closed, trailing = _feed(line)
+        if closed:
+            return records, i, True, trailing
+    return records, i, False, ""
+
+
+def iter_records(lines: Sequence[str], start_idx: int, inline_rest: str = ""):
+    """Yield quote-aware slash-terminated records until an empty ``/`` terminator."""
+    records, next_idx, _closed, _trailing = read_record_block(lines, start_idx, inline_rest=inline_rest)
+    yield from records
+    return next_idx
+
+
+class EclipseLineScanner:
+    """Line cursor over Eclipse deck lines that preserves same-line text trailing ``/``."""
+
+    def __init__(self, lines: Sequence[str], line_offset: int = 1) -> None:
+        self.lines = lines
+        self.idx = 0
+        self.line_offset = line_offset
+        self._pending: list[tuple[str, int]] = []
+        self.last_line_no = line_offset
+
+    def next_line(self) -> tuple[str, int, bool] | None:
+        """Return ``(raw_line, line_no, from_pending)`` or ``None`` at EOF."""
+        if self._pending:
+            raw, line_no = self._pending.pop()
+            self.last_line_no = line_no
+            return raw, line_no, True
+        if self.idx >= len(self.lines):
+            return None
+        raw = self.lines[self.idx]
+        line_no = self.line_offset + self.idx
+        self.idx += 1
+        self.last_line_no = line_no
+        return raw, line_no, False
+
+    def _queue_trailing(self, trailing: str, prev_idx: int) -> None:
+        if trailing:
+            line_no = self.last_line_no if self.idx == prev_idx else self.line_offset + self.idx - 1
+            self._pending.append((trailing, line_no))
+
+    def read_block(self, inline_rest: str = "") -> tuple[list[str], bool]:
+        prev_idx = self.idx
+        recs, self.idx, closed, trailing = read_record_block(self.lines, self.idx, inline_rest=inline_rest)
+        self._queue_trailing(trailing, prev_idx)
+        return recs, closed
+
+    def read_single(self, inline_rest: str = "", allow_unquoted_path: bool = False) -> tuple[str, bool]:
+        prev_idx = self.idx
+        rec, self.idx, closed, trailing = read_single_record_with_trailing(
+            self.lines, self.idx, inline_rest=inline_rest, allow_unquoted_path=allow_unquoted_path
+        )
+        self._queue_trailing(trailing, prev_idx)
+        return rec, closed
 
 
 def tokenize_record(text: str, *, expand_value_repeats: bool = False) -> list[str | None]:
     """Tokenize an Eclipse record preserving single-quoted strings and expanding defaults.
 
-    Always expands bare ``*`` and ``N*`` default tokens to ``None`` entries. When
-    ``expand_value_repeats=True``, also expands ``N*val`` (including quoted values such
-    as ``2*'OPEN'`` or ``2*'WELL A'``) without expanding quoted literals like ``'2*10'``.
-    Defaults to ``expand_value_repeats=False`` for backward compatibility and literal
-    path handling.
+    Compatibility contract:
+    - Single-argument calls (``expand_value_repeats=False``, default) always expand bare
+      ``*`` -> ``None`` and ``N*`` -> ``N`` ``None`` entries while leaving ``N*val``
+      tokens unexpanded (preserving the pinned public API contract and literal path
+      handling for ``INCLUDE`` / ``PATHS``).
+    - Passing ``expand_value_repeats=True`` additionally expands ``N*val`` (including
+      single-quoted values such as ``2*'OPEN'`` or ``2*'WELL A'``) without expanding
+      quoted literals like ``'2*10'`` or double-expanding nested values.
     """
     raw_tokens = re.findall(r"\d+\*'[^']*'|'[^']*'|\S+", text)
     out: list[str | None] = []

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
-import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -23,15 +22,16 @@ from volve.eclipse_parser import (
     _SKIP_DATA_KEYWORDS,
     FORBIDDEN_POST_TCUT_KEYWORDS,
     POST_TCUT_FORECAST_MARKER,
+    EclipseLineScanner,
     _coerce_date,
     _is_non_default_conn_token,
     _safe_float,
     find_unquoted_slash,
     format_eclipse_date,
-    iter_records,
     parse_eclipse_date,
-    read_single_record,
+    read_single_record_with_trailing,
     resolve_include_path,
+    split_keyword_line,
     strip_eclipse_comment,
     tokenize_record,
 )
@@ -66,6 +66,7 @@ def parse_norne_schedule_dates_and_wells(
         raise FileNotFoundError(f"Deck file not found: {deck_file}")
     deck_root = deck_file.parent
     t_cut_d = _coerce_date(t_cut)
+    t_cut_dt = dt.datetime.combine(t_cut_d, dt.time.min)
 
     state: dict[str, Any] = {
         "section": "PREAMBLE",
@@ -74,6 +75,7 @@ def parse_norne_schedule_dates_and_wells(
         "current_date": None,
         "current_dt": None,
         "dates": [],
+        "report_datetimes": [],
         "welspecs": set(),
         "wconhist_events": [],
         "wconprod_events": [],
@@ -93,19 +95,12 @@ def parse_norne_schedule_dates_and_wells(
         rel = str(fpath.relative_to(deck_root)) if fpath.is_relative_to(deck_root) else str(fpath)
         state["parsed_files"].append(rel)
         lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-        i = 0
         n = len(lines)
-        while i < n:
-            clean = strip_eclipse_comment(lines[i]).strip()
-            i += 1
-            if not clean:
-                continue
-            parts = clean.split(None, 1)
-            kw = parts[0].upper().rstrip("/")
-            inline_rest = parts[1] if len(parts) > 1 else ""
-            if parts[0].endswith("/"):
-                inline_rest = "/" + (" " + inline_rest if inline_rest else "")
-            if not re.fullmatch(r"[A-Z][A-Z0-9_]*", kw):
+        scan = EclipseLineScanner(lines)
+        while (item := scan.next_line()) is not None:
+            raw_line, _line_no, _from_pending = item
+            kw, inline_rest = split_keyword_line(raw_line)
+            if kw is None:
                 continue
             if kw in _SECTIONS:
                 state["section"] = kw
@@ -113,33 +108,29 @@ def parse_norne_schedule_dates_and_wells(
                     return
                 continue
             if kw == "TITLE":
-                while i < n:
-                    if strip_eclipse_comment(lines[i]).strip():
-                        i += 1
+                while scan.idx < n:
+                    if strip_eclipse_comment(lines[scan.idx]).strip():
+                        scan.idx += 1
                         break
-                    i += 1
+                    scan.idx += 1
                 continue
             if kw in _SKIP_DATA_KEYWORDS:
                 if find_unquoted_slash(inline_rest) == -1:
-                    while i < n and find_unquoted_slash(strip_eclipse_comment(lines[i])) == -1:
-                        i += 1
-                    if i < n:
-                        i += 1
+                    while scan.idx < n and find_unquoted_slash(strip_eclipse_comment(lines[scan.idx])) == -1:
+                        scan.idx += 1
+                    if scan.idx < n:
+                        scan.idx += 1
                 continue
 
             if kw == "PATHS":
-                gen = iter_records(lines, i, inline_rest=inline_rest)
-                try:
-                    while True:
-                        toks = tokenize_record(next(gen))
-                        if len(toks) >= 2 and toks[0] and toks[1]:
-                            state["paths"][str(toks[0]).upper()] = str(toks[1]).strip()
-                except StopIteration as stop:
-                    i = stop.value
+                for rec in scan.read_block(inline_rest)[0]:
+                    toks = tokenize_record(rec)
+                    if len(toks) >= 2 and toks[0] and toks[1]:
+                        state["paths"][str(toks[0]).upper()] = str(toks[1]).strip()
                 continue
 
             if kw == "INCLUDE":
-                inc_rec, i = read_single_record(lines, i, inline_rest=inline_rest, allow_unquoted_path=True)
+                inc_rec, _ = scan.read_single(inline_rest, allow_unquoted_path=True)
                 if inc_rec:
                     inc_toks = tokenize_record(inc_rec)
                     raw_inc = str(inc_toks[0]).strip() if inc_toks and inc_toks[0] is not None else ""
@@ -166,7 +157,7 @@ def parse_norne_schedule_dates_and_wells(
                 continue
 
             if kw == "START":
-                rec, i = read_single_record(lines, i, inline_rest=inline_rest)
+                rec, _ = scan.read_single(inline_rest)
                 d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True)) if rec else None
                 if d is not None:
                     state["start_date"] = d
@@ -175,21 +166,18 @@ def parse_norne_schedule_dates_and_wells(
                 continue
 
             if kw == "DATES":
-                gen = iter_records(lines, i, inline_rest=inline_rest)
-                try:
-                    while True:
-                        rec = next(gen)
-                        d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))
-                        if d is not None:
-                            state["dates"].append(d)
-                            state["current_date"] = d
-                            state["current_dt"] = dt.datetime.combine(d, dt.time.min)
-                except StopIteration as stop:
-                    i = stop.value
+                for rec in scan.read_block(inline_rest)[0]:
+                    d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))
+                    if d is not None:
+                        cur_dt = dt.datetime.combine(d, dt.time.min)
+                        state["dates"].append(d)
+                        state["report_datetimes"].append(cur_dt)
+                        state["current_date"] = d
+                        state["current_dt"] = cur_dt
                 continue
 
             if kw == "TSTEP":
-                rec, i = read_single_record(lines, i, inline_rest=inline_rest)
+                rec, _ = scan.read_single(inline_rest)
                 if rec and state["current_dt"] is not None:
                     for tok in tokenize_record(rec, expand_value_repeats=True):
                         val = _safe_float(tok)
@@ -197,169 +185,136 @@ def parse_norne_schedule_dates_and_wells(
                             state["current_dt"] = state["current_dt"] + dt.timedelta(days=val)
                             state["current_date"] = state["current_dt"].date()
                             state["dates"].append(state["current_date"])
+                            state["report_datetimes"].append(state["current_dt"])
                 continue
 
             if kw == "WELSPECS":
-                gen = iter_records(lines, i, inline_rest=inline_rest)
-                try:
-                    while True:
-                        toks = tokenize_record(next(gen), expand_value_repeats=True)
-                        if toks and toks[0]:
-                            state["welspecs"].add(str(toks[0]))
-                except StopIteration as stop:
-                    i = stop.value
+                for rec in scan.read_block(inline_rest)[0]:
+                    toks = tokenize_record(rec, expand_value_repeats=True)
+                    if toks and toks[0]:
+                        state["welspecs"].add(str(toks[0]))
                 continue
 
             if kw == "WCONHIST":
-                gen = iter_records(lines, i, inline_rest=inline_rest)
-                try:
-                    while True:
-                        toks = tokenize_record(next(gen), expand_value_repeats=True)
-                        if not toks or not toks[0]:
-                            continue
-                        well = str(toks[0])
-                        status = str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "OPEN"
-                        mode = str(toks[2]).upper() if len(toks) > 2 and toks[2] is not None else "DEFAULT"
-                        vfp_val = _safe_float(toks[6]) if len(toks) > 6 else None
-                        state["wconhist_events"].append(
-                            {
-                                "date": state["current_date"],
-                                "seq_order": state["seq_order"],
-                                "well": well,
-                                "status": status,
-                                "mode": mode,
-                                "orat": _safe_float(toks[3]) if len(toks) > 3 else None,
-                                "wrat": _safe_float(toks[4]) if len(toks) > 4 else None,
-                                "grat": _safe_float(toks[5]) if len(toks) > 5 else None,
-                                "vfp": int(vfp_val) if vfp_val is not None else 0,
-                                "bhp": _safe_float(toks[9]) if len(toks) > 9 else None,
-                            }
-                        )
-                        state["seq_order"] += 1
-                except StopIteration as stop:
-                    i = stop.value
+                for rec in scan.read_block(inline_rest)[0]:
+                    toks = tokenize_record(rec, expand_value_repeats=True)
+                    if not toks or not toks[0]:
+                        continue
+                    vfp_val = _safe_float(toks[6]) if len(toks) > 6 else None
+                    state["wconhist_events"].append(
+                        {
+                            "date": state["current_date"],
+                            "datetime": state["current_dt"],
+                            "seq_order": state["seq_order"],
+                            "well": str(toks[0]),
+                            "status": str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "OPEN",
+                            "mode": str(toks[2]).upper() if len(toks) > 2 and toks[2] is not None else "DEFAULT",
+                            "orat": _safe_float(toks[3]) if len(toks) > 3 else None,
+                            "wrat": _safe_float(toks[4]) if len(toks) > 4 else None,
+                            "grat": _safe_float(toks[5]) if len(toks) > 5 else None,
+                            "vfp": int(vfp_val) if vfp_val is not None else 0,
+                            "bhp": _safe_float(toks[9]) if len(toks) > 9 else None,
+                        }
+                    )
+                    state["seq_order"] += 1
                 continue
 
             if kw == "WCONPROD":
-                gen = iter_records(lines, i, inline_rest=inline_rest)
-                try:
-                    while True:
-                        toks = tokenize_record(next(gen), expand_value_repeats=True)
-                        if not toks or not toks[0]:
-                            continue
-                        well = str(toks[0])
-                        status = str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "OPEN"
-                        mode = str(toks[2]).upper() if len(toks) > 2 and toks[2] is not None else "DEFAULT"
-                        state["wconprod_events"].append(
-                            {
-                                "date": state["current_date"],
-                                "seq_order": state["seq_order"],
-                                "well": well,
-                                "status": status,
-                                "mode": mode,
-                                "bhp": _safe_float(toks[8]) if len(toks) > 8 else None,
-                            }
-                        )
-                        state["seq_order"] += 1
-                except StopIteration as stop:
-                    i = stop.value
+                for rec in scan.read_block(inline_rest)[0]:
+                    toks = tokenize_record(rec, expand_value_repeats=True)
+                    if not toks or not toks[0]:
+                        continue
+                    state["wconprod_events"].append(
+                        {
+                            "date": state["current_date"],
+                            "datetime": state["current_dt"],
+                            "seq_order": state["seq_order"],
+                            "well": str(toks[0]),
+                            "status": str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "OPEN",
+                            "mode": str(toks[2]).upper() if len(toks) > 2 and toks[2] is not None else "DEFAULT",
+                            "bhp": _safe_float(toks[8]) if len(toks) > 8 else None,
+                        }
+                    )
+                    state["seq_order"] += 1
                 continue
 
             if kw == "WCONINJE":
-                gen = iter_records(lines, i, inline_rest=inline_rest)
-                try:
-                    while True:
-                        toks = tokenize_record(next(gen), expand_value_repeats=True)
-                        if not toks or not toks[0]:
-                            continue
-                        well = str(toks[0])
-                        fluid = str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "WATER"
-                        status = str(toks[2]).upper() if len(toks) > 2 and toks[2] is not None else "OPEN"
-                        mode = str(toks[3]).upper() if len(toks) > 3 and toks[3] is not None else "RATE"
-                        rate = _safe_float(toks[4]) if len(toks) > 4 else None
-                        resv = _safe_float(toks[5]) if len(toks) > 5 else None
-                        bhp = _safe_float(toks[6]) if len(toks) > 6 else None
-                        state["wconinje_events"].append(
-                            {
-                                "date": state["current_date"],
-                                "seq_order": state["seq_order"],
-                                "well": well,
-                                "fluid": fluid,
-                                "status": status,
-                                "mode": mode,
-                                "rate": rate,
-                                "resv": resv,
-                                "bhp": bhp,
-                                "raw_record": _format_wconinje_record(
-                                    well=well,
-                                    fluid=fluid,
-                                    status=status,
-                                    mode=mode,
-                                    rate=rate,
-                                    resv=resv,
-                                    bhp=bhp,
-                                ),
-                            }
-                        )
-                        state["seq_order"] += 1
-                except StopIteration as stop:
-                    i = stop.value
+                for rec in scan.read_block(inline_rest)[0]:
+                    toks = tokenize_record(rec, expand_value_repeats=True)
+                    if not toks or not toks[0]:
+                        continue
+                    well = str(toks[0])
+                    fluid = str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "WATER"
+                    status = str(toks[2]).upper() if len(toks) > 2 and toks[2] is not None else "OPEN"
+                    mode = str(toks[3]).upper() if len(toks) > 3 and toks[3] is not None else "RATE"
+                    rate = _safe_float(toks[4]) if len(toks) > 4 else None
+                    resv = _safe_float(toks[5]) if len(toks) > 5 else None
+                    bhp = _safe_float(toks[6]) if len(toks) > 6 else None
+                    state["wconinje_events"].append(
+                        {
+                            "date": state["current_date"],
+                            "datetime": state["current_dt"],
+                            "seq_order": state["seq_order"],
+                            "well": well,
+                            "fluid": fluid,
+                            "status": status,
+                            "mode": mode,
+                            "rate": rate,
+                            "resv": resv,
+                            "bhp": bhp,
+                            "raw_record": _format_wconinje_record(
+                                well=well,
+                                fluid=fluid,
+                                status=status,
+                                mode=mode,
+                                rate=rate,
+                                resv=resv,
+                                bhp=bhp,
+                            ),
+                        }
+                    )
+                    state["seq_order"] += 1
                 continue
 
             if kw == "WCONINJH":
-                gen = iter_records(lines, i, inline_rest=inline_rest)
-                try:
-                    while True:
-                        toks = tokenize_record(next(gen), expand_value_repeats=True)
-                        if not toks or not toks[0]:
-                            continue
-                        well = str(toks[0])
-                        fluid = str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "WATER"
-                        status = str(toks[2]).upper() if len(toks) > 2 and toks[2] is not None else "OPEN"
-                        rate = _safe_float(toks[3]) if len(toks) > 3 else None
-                        bhp = _safe_float(toks[4]) if len(toks) > 4 else None
-                        state["wconinjh_events"].append(
-                            {
-                                "date": state["current_date"],
-                                "seq_order": state["seq_order"],
-                                "well": well,
-                                "fluid": fluid,
-                                "status": status,
-                                "rate": rate,
-                                "bhp": bhp,
-                            }
-                        )
-                        state["seq_order"] += 1
-                except StopIteration as stop:
-                    i = stop.value
+                for rec in scan.read_block(inline_rest)[0]:
+                    toks = tokenize_record(rec, expand_value_repeats=True)
+                    if not toks or not toks[0]:
+                        continue
+                    state["wconinjh_events"].append(
+                        {
+                            "date": state["current_date"],
+                            "datetime": state["current_dt"],
+                            "seq_order": state["seq_order"],
+                            "well": str(toks[0]),
+                            "fluid": str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "WATER",
+                            "status": str(toks[2]).upper() if len(toks) > 2 and toks[2] is not None else "OPEN",
+                            "rate": _safe_float(toks[3]) if len(toks) > 3 else None,
+                            "bhp": _safe_float(toks[4]) if len(toks) > 4 else None,
+                        }
+                    )
+                    state["seq_order"] += 1
                 continue
 
             if kw == "WELOPEN":
-                gen = iter_records(lines, i, inline_rest=inline_rest)
-                try:
-                    while True:
-                        toks = tokenize_record(next(gen), expand_value_repeats=True)
-                        if not toks or not toks[0]:
-                            continue
-                        if any(_is_non_default_conn_token(t) for t in toks[2:7]):
-                            continue
-                        well = str(toks[0])
-                        status = str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "OPEN"
-                        state["welopen_events"].append(
-                            {
-                                "date": state["current_date"],
-                                "seq_order": state["seq_order"],
-                                "well": well,
-                                "status": status,
-                            }
-                        )
-                        state["seq_order"] += 1
-                except StopIteration as stop:
-                    i = stop.value
+                for rec in scan.read_block(inline_rest)[0]:
+                    toks = tokenize_record(rec, expand_value_repeats=True)
+                    if not toks or not toks[0] or any(_is_non_default_conn_token(t) for t in toks[2:7]):
+                        continue
+                    state["welopen_events"].append(
+                        {
+                            "date": state["current_date"],
+                            "datetime": state["current_dt"],
+                            "seq_order": state["seq_order"],
+                            "well": str(toks[0]),
+                            "status": str(toks[1]).upper() if len(toks) > 1 and toks[1] is not None else "OPEN",
+                        }
+                    )
+                    state["seq_order"] += 1
                 continue
 
             if kw in ("RPTRST", "RPTSCHED", "RESTART", "SAVE"):
-                rec, i = read_single_record(lines, i, inline_rest=inline_rest)
+                rec, _ = scan.read_single(inline_rest)
                 state["restart_events"].append(
                     {
                         "keyword": kw,
@@ -372,8 +327,14 @@ def parse_norne_schedule_dates_and_wells(
 
     _parse_file(deck_file)
 
-    all_dates = sorted(set(state["dates"]))
-    date_to_report_step = {d: idx + 1 for idx, d in enumerate(all_dates)}
+    all_report_datetimes = sorted(set(state["report_datetimes"]))
+    datetime_to_report_step = {ts: idx + 1 for idx, ts in enumerate(all_report_datetimes)}
+    all_dates = sorted({ts.date() for ts in all_report_datetimes})
+    date_to_report_step: dict[dt.date, int] = {}
+    for ts, step_num in datetime_to_report_step.items():
+        d = ts.date()
+        if ts.time() == dt.time.min or d not in date_to_report_step:
+            date_to_report_step[d] = step_num
 
     all_producers = sorted(
         {e["well"] for e in state["wconhist_events"]} | {e["well"] for e in state["wconprod_events"]}
@@ -383,43 +344,46 @@ def parse_norne_schedule_dates_and_wells(
     )
     dual_role_wells = sorted(set(all_producers) & set(all_injectors))
 
-    def _is_pre_tcut(ev_date: dt.date | None) -> bool:
+    def _is_pre_tcut(ev: dict[str, Any]) -> bool:
+        ev_dt = ev.get("datetime")
+        if ev_dt is not None:
+            return ev_dt < t_cut_dt
+        ev_date = ev.get("date")
         return ev_date is None or ev_date < t_cut_d
 
-    role_history: dict[str, list[tuple[dt.date | None, int, str, dict[str, Any]]]] = collections.defaultdict(list)
-    for ev in state["wconhist_events"]:
-        if _is_pre_tcut(ev["date"]):
-            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "producer", ev))
-    for ev in state["wconprod_events"]:
-        if _is_pre_tcut(ev["date"]):
-            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "producer", ev))
-    for ev in state["wconinje_events"]:
-        if _is_pre_tcut(ev["date"]):
-            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "injector", ev))
-    for ev in state["wconinjh_events"]:
-        if _is_pre_tcut(ev["date"]):
-            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "injector", ev))
-    for ev in state["welopen_events"]:
-        if _is_pre_tcut(ev["date"]):
-            role_history[ev["well"]].append((ev["date"], int(ev["seq_order"]), "status_only", ev))
+    def _ev_sort_dt(ev: dict[str, Any]) -> dt.datetime:
+        ev_dt = ev.get("datetime")
+        if ev_dt is not None:
+            return ev_dt
+        ev_date = ev.get("date")
+        return dt.datetime.combine(ev_date, dt.time.min) if ev_date is not None else dt.datetime.min
+
+    role_history: dict[str, list[tuple[dt.datetime, int, str, dict[str, Any]]]] = collections.defaultdict(list)
+    for ev_list, kind in (
+        (state["wconhist_events"], "producer"),
+        (state["wconprod_events"], "producer"),
+        (state["wconinje_events"], "injector"),
+        (state["wconinjh_events"], "injector"),
+        (state["welopen_events"], "status_only"),
+    ):
+        for ev in ev_list:
+            if _is_pre_tcut(ev):
+                role_history[ev["well"]].append((_ev_sort_dt(ev), int(ev["seq_order"]), kind, ev))
 
     well_roles_at_tcut: dict[str, dict[str, Any]] = {}
     for well in sorted(state["welspecs"] | set(all_producers) | set(all_injectors)):
-        events = sorted(
-            role_history.get(well, []),
-            key=lambda x: (x[0] if x[0] is not None else dt.date.min, x[1]),
-        )
+        events = sorted(role_history.get(well, []), key=lambda x: (x[0], x[1]))
         last_role = "inactive"
         last_status = "UNKNOWN"
         last_fluid: str | None = None
         last_inj_rate: float | None = None
         last_inj_bhp: float | None = None
         last_role_date: dt.date | None = None
-        for ev_date, _ord, kind, payload in events:
+        for _ev_dt, _ord, kind, payload in events:
             if kind == "producer":
                 last_role = "producer"
                 last_status = str(payload.get("status", "OPEN")).upper()
-                last_role_date = ev_date
+                last_role_date = payload.get("date")
             elif kind == "injector":
                 last_role = "injector"
                 last_status = str(payload.get("status", "OPEN")).upper()
@@ -428,7 +392,7 @@ def parse_norne_schedule_dates_and_wells(
                     last_inj_rate = float(payload["rate"])
                 if payload.get("bhp") is not None:
                     last_inj_bhp = float(payload["bhp"])
-                last_role_date = ev_date
+                last_role_date = payload.get("date")
             elif kind == "status_only" and well == payload.get("well"):
                 last_status = str(payload.get("status", last_status)).upper()
         well_roles_at_tcut[well] = {
@@ -445,7 +409,7 @@ def parse_norne_schedule_dates_and_wells(
         {
             ev["well"]
             for ev in state["wconhist_events"]
-            if _is_pre_tcut(ev["date"])
+            if _is_pre_tcut(ev)
             and ev["status"] == "OPEN"
             and (
                 (ev.get("orat") or 0.0) > FLOWING_OIL_RATE_THRESHOLD_SM3D
@@ -455,11 +419,7 @@ def parse_norne_schedule_dates_and_wells(
         }
     )
     post_open_producers = sorted(
-        {
-            ev["well"]
-            for ev in state["wconhist_events"]
-            if ev["date"] is not None and ev["date"] >= t_cut_d and ev["status"] == "OPEN"
-        }
+        {ev["well"] for ev in state["wconhist_events"] if not _is_pre_tcut(ev) and ev["status"] == "OPEN"}
     )
     shared_producers = sorted(set(pre_open_producers) & set(post_open_producers))
     post_only_producers = sorted(set(post_open_producers) - set(pre_open_producers))
@@ -478,7 +438,9 @@ def parse_norne_schedule_dates_and_wells(
         "t_cut": t_cut_d,
         "start_date": state["start_date"],
         "report_dates": all_dates,
+        "report_datetimes": all_report_datetimes,
         "date_to_report_step": date_to_report_step,
+        "datetime_to_report_step": datetime_to_report_step,
         "welspecs": sorted(state["welspecs"]),
         "all_producers": all_producers,
         "all_injectors": all_injectors,
@@ -750,18 +712,19 @@ def _rewrite_include_lines_abs(
     n = len(lines)
     while i < n:
         line = lines[i]
-        stripped = strip_eclipse_comment(line).strip()
-        parts = stripped.split(None, 1) if stripped else []
-        kw = parts[0].upper().rstrip("/") if parts else ""
+        kw, inline_rest = split_keyword_line(line)
         if kw == "INCLUDE":
-            inline_rest = parts[1] if len(parts) > 1 else ""
-            rec, next_i = read_single_record(lines, i + 1, inline_rest=inline_rest, allow_unquoted_path=True)
+            rec, next_i, _closed, trailing = read_single_record_with_trailing(
+                lines, i + 1, inline_rest=inline_rest, allow_unquoted_path=True
+            )
             toks = tokenize_record(rec) if rec else []
             raw_inc = str(toks[0]).strip() if toks and toks[0] is not None else ""
             resolved = resolve_include_path(raw_inc, source_dir / "__dummy__.DATA", deck_root, path_aliases)
             if resolved is not None and resolved.is_file():
                 out.append("INCLUDE")
                 out.append(f"  '{resolved.as_posix()}' /")
+                if trailing:
+                    out.append(trailing)
             else:
                 out.extend(lines[i:next_i])
             i = next_i
@@ -799,20 +762,12 @@ def _extract_start_date_from_lines(
     """Extract the Eclipse ``START`` date prior to ``SCHEDULE`` (expanding ``RUNSPEC`` includes)."""
     if depth > 10:
         return None
-    i = 0
     n = len(lines)
     section = "PREAMBLE"
-    while i < n:
-        clean = strip_eclipse_comment(lines[i]).strip()
-        i += 1
-        if not clean:
-            continue
-        parts = clean.split(None, 1)
-        kw = parts[0].upper().rstrip("/")
-        inline_rest = parts[1] if len(parts) > 1 else ""
-        if parts[0].endswith("/"):
-            inline_rest = "/" + (" " + inline_rest if inline_rest else "")
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", kw):
+    scan = EclipseLineScanner(lines)
+    while (item := scan.next_line()) is not None:
+        kw, inline_rest = split_keyword_line(item[0])
+        if kw is None:
             continue
         if kw in _SECTIONS:
             section = kw
@@ -820,27 +775,27 @@ def _extract_start_date_from_lines(
                 return None
             continue
         if kw == "TITLE":
-            while i < n:
-                if strip_eclipse_comment(lines[i]).strip():
-                    i += 1
+            while scan.idx < n:
+                if strip_eclipse_comment(lines[scan.idx]).strip():
+                    scan.idx += 1
                     break
-                i += 1
+                scan.idx += 1
             continue
         if kw in _SKIP_DATA_KEYWORDS:
             if find_unquoted_slash(inline_rest) == -1:
-                while i < n and find_unquoted_slash(strip_eclipse_comment(lines[i])) == -1:
-                    i += 1
-                if i < n:
-                    i += 1
+                while scan.idx < n and find_unquoted_slash(strip_eclipse_comment(lines[scan.idx])) == -1:
+                    scan.idx += 1
+                if scan.idx < n:
+                    scan.idx += 1
             continue
         if kw == "START":
-            rec, i = read_single_record(lines, i, inline_rest=inline_rest)
+            rec, _ = scan.read_single(inline_rest)
             d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True)) if rec else None
             if d is not None:
                 return d
             continue
         if kw == "INCLUDE" and section in ("PREAMBLE", "RUNSPEC") and source_file is not None and deck_root is not None:
-            inc_rec, i = read_single_record(lines, i, inline_rest=inline_rest, allow_unquoted_path=True)
+            inc_rec, _ = scan.read_single(inline_rest, allow_unquoted_path=True)
             inc_toks = tokenize_record(inc_rec) if inc_rec else []
             raw_inc = str(inc_toks[0]).strip() if inc_toks and inc_toks[0] is not None else ""
             if raw_inc:
@@ -856,7 +811,6 @@ def _extract_start_date_from_lines(
                     )
                     if found is not None:
                         return found
-            continue
     return None
 
 
@@ -901,25 +855,18 @@ def _build_pre_tcut_schedule_lines(
     def _walk_lines(lines: Sequence[str], cur_file: Path, depth: int = 0) -> None:
         if depth > 10 or state["stopped"]:
             return
-        i = 0
-        n = len(lines)
-        while i < n and not state["stopped"]:
-            raw_line = lines[i]
-            clean = strip_eclipse_comment(raw_line).strip()
-            if not clean:
+        scan = EclipseLineScanner(lines)
+        while not state["stopped"] and (item := scan.next_line()) is not None:
+            raw_line, _line_no, from_pending = item
+            orig_idx = scan.idx - (0 if from_pending else 1)
+            kw, inline_rest = split_keyword_line(raw_line)
+            if kw is None:
                 out_lines.append(raw_line)
-                i += 1
                 continue
-            parts = clean.split(None, 1)
-            kw = parts[0].upper().rstrip("/")
-            inline_rest = parts[1] if len(parts) > 1 else ""
-            if parts[0].endswith("/"):
-                inline_rest = "/" + (" " + inline_rest if inline_rest else "")
             if kw == "END":
-                i += 1
                 continue
             if kw == "INCLUDE":
-                rec, next_i = read_single_record(lines, i + 1, inline_rest=inline_rest, allow_unquoted_path=True)
+                rec, _ = scan.read_single(inline_rest, allow_unquoted_path=True)
                 toks = tokenize_record(rec) if rec else []
                 raw_inc = str(toks[0]).strip() if toks and toks[0] is not None else ""
                 resolved = resolve_include_path(raw_inc, cur_file, deck_root, path_aliases)
@@ -927,21 +874,13 @@ def _build_pre_tcut_schedule_lines(
                     sub_lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
                     _walk_lines(sub_lines, resolved, depth=depth + 1)
                 else:
-                    out_lines.extend(lines[i:next_i])
-                i = next_i
+                    out_lines.extend([raw_line] if from_pending else lines[orig_idx : scan.idx])
                 continue
             if kw == "DATES":
-                gen = iter_records(lines, i + 1, inline_rest=inline_rest)
-                date_recs: list[tuple[str, dt.date | None]] = []
-                try:
-                    while True:
-                        rec = next(gen)
-                        date_recs.append((rec, parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))))
-                except StopIteration as stop:
-                    next_i = stop.value
-
+                recs, _ = scan.read_block(inline_rest)
                 kept_before: list[str] = []
-                for rec_txt, d in date_recs:
+                for rec_txt in recs:
+                    d = parse_eclipse_date(tokenize_record(rec_txt, expand_value_repeats=True))
                     if d is None:
                         continue
                     if (
@@ -950,9 +889,7 @@ def _build_pre_tcut_schedule_lines(
                         and d >= inject_rptrst_from_date
                     ):
                         if kept_before:
-                            out_lines.append("DATES")
-                            out_lines.extend([f"  {r} /" for r in kept_before])
-                            out_lines.append("/")
+                            out_lines.extend(["DATES", *[f"  {r} /" for r in kept_before], "/"])
                             kept_before = []
                         out_lines.extend(["", "RPTRST", "  BASIC=2 /", ""])
                         state["rptrst_injected"] = True
@@ -962,36 +899,29 @@ def _build_pre_tcut_schedule_lines(
                             state["current_date"] = d
                             state["current_dt"] = dt.datetime.combine(d, dt.time.min)
                         if kept_before:
-                            out_lines.append("DATES")
-                            out_lines.extend([f"  {r} /" for r in kept_before])
-                            out_lines.append("/")
+                            out_lines.extend(["DATES", *[f"  {r} /" for r in kept_before], "/"])
                         state["stopped"] = True
                         return
                     kept_before.append(rec_txt)
                     state["current_date"] = d
                     state["current_dt"] = dt.datetime.combine(d, dt.time.min)
                 if kept_before:
-                    out_lines.append("DATES")
-                    out_lines.extend([f"  {r} /" for r in kept_before])
-                    out_lines.append("/")
-                i = next_i
+                    out_lines.extend(["DATES", *[f"  {r} /" for r in kept_before], "/"])
                 continue
 
             if kw == "TSTEP":
-                rec, next_i = read_single_record(lines, i + 1, inline_rest=inline_rest)
+                rec, _ = scan.read_single(inline_rest)
                 enforce_timing = truncate_at_tcut or (rptrst_dt is not None)
                 if state["current_dt"] is None:
                     if enforce_timing:
                         raise ValueError(f"Ambiguous TSTEP timing in {cur_file}: no preceding START or DATES anchor.")
-                    out_lines.extend(lines[i:next_i])
-                    i = next_i
+                    out_lines.extend([raw_line] if from_pending else lines[orig_idx : scan.idx])
                     continue
                 step_tokens = tokenize_record(rec, expand_value_repeats=True) if rec else []
                 if not step_tokens:
                     if enforce_timing:
                         raise ValueError(f"Ambiguous empty TSTEP record in {cur_file}.")
-                    out_lines.extend(lines[i:next_i])
-                    i = next_i
+                    out_lines.extend([raw_line] if from_pending else lines[orig_idx : scan.idx])
                     continue
                 kept_steps: list[str] = []
                 for tok in step_tokens:
@@ -1003,32 +933,30 @@ def _build_pre_tcut_schedule_lines(
                     next_dt = state["current_dt"] + dt.timedelta(days=val)
                     if rptrst_dt is not None and not state["rptrst_injected"] and next_dt >= rptrst_dt:
                         if kept_steps:
-                            out_lines.append("TSTEP")
-                            out_lines.append(f"  {' '.join(kept_steps)} /")
+                            out_lines.extend(["TSTEP", f"  {' '.join(kept_steps)} /"])
                             kept_steps = []
                         out_lines.extend(["", "RPTRST", "  BASIC=2 /", ""])
                         state["rptrst_injected"] = True
                     if truncate_at_tcut and next_dt >= t_cut_dt:
-                        if next_dt == t_cut_dt:
-                            kept_steps.append(str(tok))
-                            state["current_dt"] = next_dt
-                            state["current_date"] = next_dt.date()
-                        if kept_steps:
-                            out_lines.append("TSTEP")
-                            out_lines.append(f"  {' '.join(kept_steps)} /")
+                        if next_dt > t_cut_dt:
+                            raise ValueError(
+                                f"TSTEP step {tok!r} in {cur_file} straddles cutoff {t_cut_dt.isoformat()} "
+                                f"(advances {state['current_dt'].isoformat()} -> {next_dt.isoformat()})."
+                            )
+                        kept_steps.append(str(tok))
+                        state["current_dt"] = next_dt
+                        state["current_date"] = next_dt.date()
+                        out_lines.extend(["TSTEP", f"  {' '.join(kept_steps)} /"])
                         state["stopped"] = True
                         return
                     kept_steps.append(str(tok))
                     state["current_dt"] = next_dt
                     state["current_date"] = next_dt.date()
                 if kept_steps:
-                    out_lines.append("TSTEP")
-                    out_lines.append(f"  {' '.join(kept_steps)} /")
-                i = next_i
+                    out_lines.extend(["TSTEP", f"  {' '.join(kept_steps)} /"])
                 continue
 
             out_lines.append(raw_line)
-            i += 1
 
     _walk_lines(tmp_sched_lines, source_file, depth=0)
     return out_lines, bool(state["rptrst_injected"])
@@ -1036,28 +964,14 @@ def _build_pre_tcut_schedule_lines(
 
 def _extract_path_aliases_from_deck(deck_file: Path) -> dict[str, str]:
     aliases: dict[str, str] = {}
-    lines = deck_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    i = 0
-    n = len(lines)
-    while i < n:
-        clean = strip_eclipse_comment(lines[i]).strip()
-        i += 1
-        if not clean:
-            continue
-        parts = clean.split(None, 1)
-        kw = parts[0].upper().rstrip("/")
-        inline_rest = parts[1] if len(parts) > 1 else ""
-        if parts[0].endswith("/"):
-            inline_rest = "/" + (" " + inline_rest if inline_rest else "")
+    scan = EclipseLineScanner(deck_file.read_text(encoding="utf-8", errors="replace").splitlines())
+    while (item := scan.next_line()) is not None:
+        kw, inline_rest = split_keyword_line(item[0])
         if kw == "PATHS":
-            gen = iter_records(lines, i, inline_rest=inline_rest)
-            try:
-                while True:
-                    toks = tokenize_record(next(gen))
-                    if len(toks) >= 2 and toks[0] and toks[1]:
-                        aliases[str(toks[0]).upper()] = str(toks[1]).strip()
-            except StopIteration as stop:
-                i = stop.value
+            for rec in scan.read_block(inline_rest)[0]:
+                toks = tokenize_record(rec)
+                if len(toks) >= 2 and toks[0] and toks[1]:
+                    aliases[str(toks[0]).upper()] = str(toks[1]).strip()
     return aliases
 
 
@@ -1310,58 +1224,39 @@ def _audit_pre_tcut_include(
         raise ValueError(f"Referenced pre-T_cut INCLUDE file not found: {inc_path}")
 
     trailing_forbidden = set(FORBIDDEN_POST_TCUT_KEYWORDS) | {"WCONPROD", "WCONINJE"}
-    lines = inc_path.read_text(encoding="utf-8", errors="replace").splitlines()
     t_cut_dt = dt.datetime.combine(t_cut_d, dt.time.min) if t_cut_d is not None else None
     current_dt: dt.datetime | None = dt.datetime.combine(start_date, dt.time.min) if start_date is not None else None
-    i = 0
-    n = len(lines)
     reached_tcut = False
     seen_any_date = False
     trailing_kws_after_last_date: list[str] = []
+    scan = EclipseLineScanner(inc_path.read_text(encoding="utf-8", errors="replace").splitlines())
 
-    while i < n:
-        clean = strip_eclipse_comment(lines[i]).strip()
-        i += 1
-        if not clean:
-            continue
-        parts = clean.split(None, 1)
-        kw = parts[0].upper().rstrip("/")
-        inline_rest = parts[1] if len(parts) > 1 else ""
-        if parts[0].endswith("/"):
-            inline_rest = "/" + (" " + inline_rest if inline_rest else "")
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", kw):
-            continue
-        if kw == "END":
+    while (item := scan.next_line()) is not None:
+        kw, inline_rest = split_keyword_line(item[0])
+        if kw is None or kw == "END":
             continue
         if reached_tcut:
             raise ValueError(f"Post-T_cut keyword '{kw}' found after DATES/TSTEP T_cut ({t_cut_d}) in {inc_path}.")
         if kw == "DATES":
             seen_any_date = True
             trailing_kws_after_last_date = []
-            gen = iter_records(lines, i, inline_rest=inline_rest)
-            try:
-                while True:
-                    rec = next(gen)
-                    d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))
-                    if d is None:
-                        continue
-                    current_dt = dt.datetime.combine(d, dt.time.min)
-                    if t_cut_d is not None:
-                        if d > t_cut_d:
-                            raise ValueError(
-                                f"Post-T_cut date {d} (> {t_cut_d}) found in pre-T_cut include {inc_path}."
-                            )
-                        if d == t_cut_d:
-                            reached_tcut = True
-                    elif first_post_date is not None and d >= first_post_date:
-                        raise ValueError(
-                            f"Post-T_cut date {d} (>= {first_post_date}) found in pre-T_cut include {inc_path}."
-                        )
-            except StopIteration as stop:
-                i = stop.value
+            for rec in scan.read_block(inline_rest)[0]:
+                d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))
+                if d is None:
+                    continue
+                current_dt = dt.datetime.combine(d, dt.time.min)
+                if t_cut_d is not None:
+                    if d > t_cut_d:
+                        raise ValueError(f"Post-T_cut date {d} (> {t_cut_d}) found in pre-T_cut include {inc_path}.")
+                    if d == t_cut_d:
+                        reached_tcut = True
+                elif first_post_date is not None and d >= first_post_date:
+                    raise ValueError(
+                        f"Post-T_cut date {d} (>= {first_post_date}) found in pre-T_cut include {inc_path}."
+                    )
             continue
         if kw == "TSTEP":
-            rec, i = read_single_record(lines, i, inline_rest=inline_rest)
+            rec, _ = scan.read_single(inline_rest)
             if t_cut_dt is None:
                 raise ValueError(
                     f"Ambiguous TSTEP timing in pre-T_cut include {inc_path}: explicit t_cut is required to audit TSTEP."
@@ -1386,7 +1281,8 @@ def _audit_pre_tcut_include(
                 current_dt = current_dt + dt.timedelta(days=val)
                 if current_dt > t_cut_dt:
                     raise ValueError(
-                        f"Post-T_cut TSTEP date {current_dt.date()} (> {t_cut_d}) found in pre-T_cut include {inc_path}."
+                        f"Post-T_cut TSTEP timestamp {current_dt.isoformat()} (> {t_cut_dt.isoformat()}) "
+                        f"found in pre-T_cut include {inc_path}."
                     )
                 if current_dt == t_cut_dt:
                     reached_tcut = True
@@ -1398,6 +1294,12 @@ def _audit_pre_tcut_include(
         raise ValueError(
             f"Control/well keywords {trailing_kws_after_last_date} found after final DATES/TSTEP block "
             f"in pre-T_cut include {inc_path}."
+        )
+    if t_cut_dt is not None and not reached_tcut:
+        final_desc = current_dt.isoformat() if current_dt is not None else "none"
+        raise ValueError(
+            f"Pre-T_cut include {inc_path} did not reach exact cutoff boundary {t_cut_dt.isoformat()} "
+            f"(final schedule time={final_desc})."
         )
 
 
@@ -1437,56 +1339,32 @@ def verify_deck_zero_leakage(
     post_dates_wconinje_count = 0
     forbidden_hits: list[str] = []
 
-    i = 0
-    n = len(post_lines)
-    while i < n:
-        clean = strip_eclipse_comment(post_lines[i]).strip()
-        i += 1
-        if not clean:
+    post_scan = EclipseLineScanner(post_lines)
+    while (item := post_scan.next_line()) is not None:
+        kw, inline_rest = split_keyword_line(item[0])
+        if kw is None:
             continue
-        parts = clean.split(None, 1)
-        kw = parts[0].upper().rstrip("/")
-        inline_rest = parts[1] if len(parts) > 1 else ""
-        if parts[0].endswith("/"):
-            inline_rest = "/" + (" " + inline_rest if inline_rest else "")
         if kw in FORBIDDEN_POST_TCUT_KEYWORDS:
             forbidden_hits.append(kw)
             continue
         if kw == "DATES":
             seen_dates = True
-            gen = iter_records(post_lines, i, inline_rest=inline_rest)
-            try:
-                while True:
-                    rec = next(gen)
-                    d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))
-                    if d is not None and (first_post_date is None or d < first_post_date):
-                        first_post_date = d
-            except StopIteration as stop:
-                i = stop.value
+            for rec in post_scan.read_block(inline_rest)[0]:
+                d = parse_eclipse_date(tokenize_record(rec, expand_value_repeats=True))
+                if d is not None and (first_post_date is None or d < first_post_date):
+                    first_post_date = d
             continue
-        if kw == "WCONPROD":
+        if kw in ("WCONPROD", "WCONINJE"):
             if seen_dates:
-                post_dates_wconprod_count += 1
-            gen = iter_records(post_lines, i, inline_rest=inline_rest)
-            try:
-                while True:
-                    toks = tokenize_record(next(gen), expand_value_repeats=True)
-                    if toks and toks[0]:
-                        wconprod_wells.add(str(toks[0]))
-            except StopIteration as stop:
-                i = stop.value
-            continue
-        if kw == "WCONINJE":
-            if seen_dates:
-                post_dates_wconinje_count += 1
-            gen = iter_records(post_lines, i, inline_rest=inline_rest)
-            try:
-                while True:
-                    toks = tokenize_record(next(gen), expand_value_repeats=True)
-                    if toks and toks[0]:
-                        wconinje_wells.add(str(toks[0]))
-            except StopIteration as stop:
-                i = stop.value
+                if kw == "WCONPROD":
+                    post_dates_wconprod_count += 1
+                else:
+                    post_dates_wconinje_count += 1
+            target_set = wconprod_wells if kw == "WCONPROD" else wconinje_wells
+            for rec in post_scan.read_block(inline_rest)[0]:
+                toks = tokenize_record(rec, expand_value_repeats=True)
+                if toks and toks[0]:
+                    target_set.add(str(toks[0]))
             continue
 
     if forbidden_hits:
@@ -1514,20 +1392,12 @@ def verify_deck_zero_leakage(
         )
 
     pre_sched_text = "\n".join(sections.get("SCHEDULE", []))
-    pre_sched_lines = pre_sched_text.split(POST_TCUT_FORECAST_MARKER, 1)[0].splitlines()
+    pre_scan = EclipseLineScanner(pre_sched_text.split(POST_TCUT_FORECAST_MARKER, 1)[0].splitlines())
     audited_includes: list[str] = []
-    pi = 0
-    pn = len(pre_sched_lines)
-    while pi < pn:
-        clean = strip_eclipse_comment(pre_sched_lines[pi]).strip()
-        pi += 1
-        if not clean:
-            continue
-        parts = clean.split(None, 1)
-        kw = parts[0].upper().rstrip("/")
+    while (item := pre_scan.next_line()) is not None:
+        kw, inline_rest = split_keyword_line(item[0])
         if kw == "INCLUDE":
-            inline_rest = parts[1] if len(parts) > 1 else ""
-            rec, pi = read_single_record(pre_sched_lines, pi, inline_rest=inline_rest, allow_unquoted_path=True)
+            rec, _ = pre_scan.read_single(inline_rest, allow_unquoted_path=True)
             toks = tokenize_record(rec) if rec else []
             raw_inc = str(toks[0]).strip().strip("'") if toks and toks[0] is not None else ""
             if raw_inc:
