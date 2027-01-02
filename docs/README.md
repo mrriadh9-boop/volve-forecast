@@ -1,6 +1,6 @@
 # Documentation Index
 
-Navigation, shared terminology, and notebook execution provenance for [volve-forecast](../README.md).
+Documentation, shared terminology, and notebook provenance for [volve-forecast](../README.md).
 
 ## Reading Paths
 
@@ -29,7 +29,7 @@ Navigation, shared terminology, and notebook execution provenance for [volve-for
 
 ## Benchmark Notebooks Execution Matrix
 
-Custom CSV users do **not** need these notebooks—use the local CLI (`volve forecast` / `volve optimize`) in [CUSTOM_FIELD.md](CUSTOM_FIELD.md). The 6 notebooks below reproduce the frozen Colab Pro benchmark artifacts:
+The following 6 Colab Pro notebooks reproduce the frozen benchmark artifacts:
 
 | Order | Notebook | Runtime | Provenance | Scope |
 | :---: | :--- | :--- | :---: | :--- |

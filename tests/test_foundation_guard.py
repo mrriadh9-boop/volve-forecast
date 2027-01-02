@@ -507,3 +507,192 @@ def test_predict_chronos3_rolling_seed_reproducibility():
     p3 = predict_chronos3_rolling(panel, origins=[origin], horizon_steps=3, pipeline=_StochasticMock(), seed=456)
     pd.testing.assert_frame_equal(p1, p2)
     assert not np.allclose(p1["oil_P50"].to_numpy(), p3["oil_P50"].to_numpy())
+
+
+# ---------------------------------------------------------------------------
+# Additional Causal Context & Scoring Edge Cases
+# ---------------------------------------------------------------------------
+
+
+def test_build_causal_chronos_context_validation_and_edge_cases():
+    panel = _sample_panel()
+    origin = pd.Timestamp("2020-02-20")
+
+    with pytest.raises(ValueError, match="max_context_steps must be positive"):
+        build_causal_chronos_context(panel, origin_date=origin, max_context_steps=0)
+    with pytest.raises(ValueError, match="min_context_steps must be >= 1"):
+        build_causal_chronos_context(panel, origin_date=origin, min_context_steps=0)
+    with pytest.raises(KeyError, match="panel_df must contain"):
+        build_causal_chronos_context(panel.drop(columns=["oil_rate_sm3d"]), origin_date=origin)
+    with pytest.raises(ValueError, match="No rows found"):
+        build_causal_chronos_context(panel, origin_date="2019-12-31")
+
+    # All forbidden future hints are stripped case-insensitively
+    p_hints = panel.copy()
+    hint_cols = ("ORACLE_col", "y_future_x", "true_future", "target_future", "post_tcut_val")
+    for col in hint_cols:
+        p_hints[col] = 123.0
+    ctx_hints = build_causal_chronos_context(
+        p_hints,
+        origin_date=origin,
+        past_covariate_cols=("winj_past", *hint_cols),
+    )
+    assert "winj_past" in ctx_hints.columns
+    for col in hint_cols:
+        assert col not in ctx_hints.columns
+
+    # Duplicate (well, date) rows keep last
+    p_dup = pd.concat(
+        [
+            panel,
+            pd.DataFrame(
+                [
+                    {
+                        "well": "PROD1",
+                        "date": pd.Timestamp("2020-01-01"),
+                        "oil_rate_sm3d": 777.0,
+                        "wc_frac": 0.1,
+                        "winj_past": 80.0,
+                        "future_oracle_ctrl": 999.0,
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    ctx_dup = build_causal_chronos_context(p_dup, origin_date=origin, max_context_steps=20)
+    first_p1 = ctx_dup.loc[(ctx_dup["well"] == "PROD1") & (ctx_dup["date"] == pd.Timestamp("2020-01-01"))]
+    assert len(first_p1) == 1
+    assert first_p1["oil_rate_sm3d"].iloc[0] == pytest.approx(777.0)
+
+    # freq="10D" reindexing forward-fills internal gaps (never bfill) and fills leading covariate NaN with 0.0
+    p_gap = pd.DataFrame(
+        {
+            "well": ["P1", "P1", "P1"],
+            "date": pd.to_datetime(["2020-01-01", "2020-01-21", "2020-01-31"]),
+            "oil_rate_sm3d": [100.0, 200.0, 300.0],
+            "winj_past": [np.nan, 50.0, 60.0],
+        }
+    )
+    ctx_gap = build_causal_chronos_context(
+        p_gap,
+        origin_date="2020-01-31",
+        past_covariate_cols=("winj_past",),
+        freq="10D",
+        min_context_steps=3,
+    )
+    assert list(pd.to_datetime(ctx_gap["date"])) == list(pd.date_range("2020-01-01", periods=4, freq="10D"))
+    assert list(ctx_gap["oil_rate_sm3d"]) == pytest.approx([100.0, 100.0, 200.0, 300.0])
+    assert list(ctx_gap["winj_past"]) == pytest.approx([0.0, 0.0, 50.0, 60.0])
+
+    # require_exact_origin=False keeps early-terminating well; True drops it (empty when all dropped)
+    p_early = panel.loc[panel["date"] <= pd.Timestamp("2020-01-21")].copy()
+    ctx_drop = build_causal_chronos_context(p_early, origin_date="2020-02-10", require_exact_origin=True)
+    assert ctx_drop.empty
+    assert str(ctx_drop["date"].dtype) == "datetime64[ns]"
+    ctx_keep = build_causal_chronos_context(p_early, origin_date="2020-02-10", require_exact_origin=False)
+    assert not ctx_keep.empty
+    assert pd.to_datetime(ctx_keep["date"]).max() == pd.Timestamp("2020-01-21")
+
+    # Wells shorter than min_context_steps are excluded
+    ctx_short = build_causal_chronos_context(p_early, origin_date="2020-01-21", min_context_steps=10)
+    assert ctx_short.empty
+
+
+def test_score_foundation_challenger_error_and_numerical_edge_cases():
+    d0 = pd.Timestamp("2020-01-01")
+    d1 = pd.Timestamp("2020-01-02")
+    obs = pd.DataFrame(
+        [
+            {"well": "A", "date": d0, "oil_rate_sm3d": 100.0, "wc_frac": 0.2},
+            {"well": "B", "date": d0, "oil_rate_sm3d": 300.0, "wc_frac": 0.5},
+        ]
+    )
+    pred = pd.DataFrame(
+        [
+            {
+                "well": "A",
+                "date": d0,
+                "oil_P90": 90.0,
+                "oil_P50": 110.0,  # err=10 -> well A WAPE = 10%
+                "oil_P10": 120.0,  # covers 100
+                "wc_P90": 0.15,
+                "wc_P50": 0.30,  # err=0.10 -> 10 pts
+                "wc_P10": 0.25,  # covers 0.2
+            },
+            {
+                "well": "B",
+                "date": d0,
+                "oil_P90": 200.0,
+                "oil_P50": 270.0,  # err=30 -> well B WAPE = 10%
+                "oil_P10": 250.0,  # misses 300 by +50 -> winkler = 50 + 10*50 = 550
+                "wc_P90": 0.20,
+                "wc_P50": 0.40,  # err=0.10 -> 10 pts
+                "wc_P10": 0.40,  # misses 0.5 by +0.1 -> winkler = 0.2 + 10*0.1 = 1.2
+            },
+        ]
+    )
+
+    # Exact hand-computed metrics
+    score = score_foundation_challenger(pred, obs, model_name="m", horizon_days=10)
+    assert score["n_rows"] == 2
+    assert score["oil_wape_pct"] == pytest.approx(10.0)
+    assert score["oil_wape_vol_weighted_pct"] == pytest.approx(10.0)  # (10+30)/(100+300)
+    assert score["wc_mae_pts"] == pytest.approx(10.0)
+    assert score["oil_cov_80_pct"] == pytest.approx(50.0)
+    assert score["oil_cov_80_macro_pct"] == pytest.approx(50.0)
+    assert score["wc_cov_80_pct"] == pytest.approx(50.0)
+    assert score["wc_cov_80_macro_pct"] == pytest.approx(50.0)
+    # oil winkler: mean(30, 550) = 290; wc winkler: mean(0.10, 1.20) = 0.65
+    assert score["oil_winkler_80"] == pytest.approx(290.0)
+    assert score["wc_winkler_80"] == pytest.approx(0.65)
+
+    # Duplicate (well, date) in pred_df rejected
+    with pytest.raises(ValueError, match="duplicate"):
+        score_foundation_challenger(pd.concat([pred, pred.iloc[:1]], ignore_index=True), obs)
+
+    # matched_keys_df missing required column rejected
+    with pytest.raises(ValueError, match="matched_keys_df"):
+        score_foundation_challenger(pred, obs, matched_keys_df=pd.DataFrame({"well": ["A"]}))
+
+    # Zero overlapping rows rejected
+    obs_no_overlap = obs.copy()
+    obs_no_overlap["date"] = d1
+    with pytest.raises(ValueError, match="Zero overlapping rows"):
+        score_foundation_challenger(pred, obs_no_overlap)
+
+    # Non-finite prediction value rejected
+    pred_nan = pred.copy()
+    pred_nan.loc[0, "oil_P50"] = np.nan
+    with pytest.raises(ValueError, match="non-finite values"):
+        score_foundation_challenger(pred_nan, obs)
+
+    # Non-finite observation rows are filtered out; strict_coverage raises
+    obs_nan = obs.copy()
+    obs_nan.loc[1, "wc_frac"] = np.nan
+    score_partial = score_foundation_challenger(pred, obs_nan, strict_coverage=False)
+    assert score_partial["n_rows"] == 1
+    with pytest.raises(ValueError, match="Strict coverage violation"):
+        score_foundation_challenger(pred, obs_nan, strict_coverage=True)
+
+    # All-zero observed oil rates stay finite (no divide-by-zero)
+    obs_zero = pd.DataFrame([{"well": "A", "date": d0, "oil_rate_sm3d": 0.0, "wc_frac": 0.0}])
+    pred_zero = pd.DataFrame(
+        [
+            {
+                "well": "A",
+                "date": d0,
+                "oil_P90": 0.0,
+                "oil_P50": 0.0,
+                "oil_P10": 0.0,
+                "wc_P90": 0.0,
+                "wc_P50": 0.0,
+                "wc_P10": 0.0,
+            }
+        ]
+    )
+    score_zero = score_foundation_challenger(pred_zero, obs_zero)
+    assert score_zero["oil_wape_pct"] == pytest.approx(0.0)
+    assert score_zero["oil_wape_vol_weighted_pct"] == pytest.approx(0.0)
+    assert np.isfinite(score_zero["oil_winkler_80"])
+    assert np.isfinite(score_zero["wc_winkler_80"])

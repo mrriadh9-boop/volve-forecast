@@ -6,14 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.0.1] - 2027-01-02
+
 ### Added
 - Community health and governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub issue/PR templates, and `dependabot.yml`).
+- Shared `volve.io_utils.atomic_save_joblib` helper consolidating atomic joblib persistence across scalers, models, physics, and uptime artifacts.
 
 ### Changed
 - CI workflow hardened with read-only permissions, concurrency cancellation, `workflow_dispatch`, and pip caching (targeting `main`).
 - `requirements.txt` simplified to delegate dependencies to `pyproject.toml`.
 - `pyproject.toml` updated with PyPI classifiers and expanded `[project.urls]`; `CITATION.cff` updated with software type, abstract, keywords, and split author name fields.
 - Notebook documentation polish across Egg, Norne, and Volve Colab runners.
+
+### Fixed
+- Enforced causal pre-cutoff aggregation guards, input validation for non-finite values, deterministic model inference/seed handling, and Windows-safe atomic file/figure/checkpoint persistence.
 
 ## [v1.0.0] - 2026-12-28
 
@@ -55,7 +61,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Norne OPM Flow blind-restart benchmark (`volve.norne_benchmark`, `volve.norne_open_loop`, `volve.norne_rolling`, `volve.opm_norne`) and Colab runner `norne_opm_benchmark.ipynb`.
 - Initial `volve_cv.ipynb` and `volve_train.ipynb` Colab Pro runners.
 
-[Unreleased]: https://github.com/mrriadh9-boop/volve-forecast/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/mrriadh9-boop/volve-forecast/compare/v1.0.1...HEAD
+[v1.0.1]: https://github.com/mrriadh9-boop/volve-forecast/compare/v1.0.0...v1.0.1
 [v1.0.0]: https://github.com/mrriadh9-boop/volve-forecast/compare/v0.9.0...v1.0.0
 [v0.9.0]: https://github.com/mrriadh9-boop/volve-forecast/compare/v0.8.0...v0.9.0
 [v0.8.0]: https://github.com/mrriadh9-boop/volve-forecast/compare/v0.7.0...v0.8.0

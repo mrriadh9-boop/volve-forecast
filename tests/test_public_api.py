@@ -65,7 +65,7 @@ def _optional_dep_isolation_script(modules: tuple[str, ...], forbidden: tuple[st
 
 
 def test_version_sync_across_repo_metadata() -> None:
-    expected = "1.0.0"
+    expected = "1.0.1"
     assert volve.__version__ == expected
 
     pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -171,7 +171,13 @@ def test_all_discovered_modules_with_dunder_all_have_valid_exports() -> None:
 
 def test_io_utils_public_helpers_resolve_and_callable() -> None:
     io_mod = importlib.import_module("volve.io_utils")
-    for helper_name in ("atomic_write_text", "atomic_write_json", "atomic_write_csv"):
+    for helper_name in (
+        "atomic_write_text",
+        "atomic_write_json",
+        "atomic_write_csv",
+        "atomic_save_joblib",
+        "atomic_savefig",
+    ):
         fn = getattr(io_mod, helper_name)
         assert callable(fn), f"volve.io_utils.{helper_name} must be callable"
     if hasattr(io_mod, "__all__"):

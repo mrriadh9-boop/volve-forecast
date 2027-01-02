@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import least_squares, minimize
 
+from volve.io_utils import atomic_savefig
 from volve.models import RollingCausalDCABaseline
 from volve.opm_norne import (
     FLOWING_OIL_RATE_THRESHOLD_SM3D,
@@ -1081,5 +1082,5 @@ def _plot_mode1_figure(
     ax.grid(axis="y", alpha=0.3)
 
     plt.tight_layout()
-    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    atomic_savefig(fig, out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)

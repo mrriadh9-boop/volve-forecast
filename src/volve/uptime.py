@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +13,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostin
 
 from volve.config import PipelineConfig
 from volve.features import _causal_cyclic_arrays
+from volve.io_utils import atomic_save_joblib
 
 SM3_TO_BBL = 6.28981077
 
@@ -404,11 +404,7 @@ class Stage1UptimePredictor:
         return np.clip(self.reg_model.predict(X[self.feature_cols]), 0.0, 1.0)
 
     def save(self, path: Path | str) -> None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
-        joblib.dump(self, tmp)
-        os.replace(tmp, p)
+        atomic_save_joblib(self, path)
 
     @staticmethod
     def load(path: Path | str) -> Stage1UptimePredictor:

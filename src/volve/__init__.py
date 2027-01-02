@@ -20,7 +20,7 @@ from volve.optimize import (
 )
 from volve.physics import CRMPModel, KovalFractionalFlowModel
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     "__version__",

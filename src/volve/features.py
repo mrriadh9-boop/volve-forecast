@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import os
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from volve.config import PRUNING_PRESETS
+from volve.io_utils import atomic_save_joblib
 
 V1_SEQ_NAMES = [
     "on_hrs",
@@ -1300,24 +1298,7 @@ class PreCutoffScaler:
         return X_seq, static_all, sample_weights, regimes
 
     def save(self, path: Path | str) -> None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=p.parent,
-                prefix=f".{p.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as fh:
-                tmp_path = Path(fh.name)
-            joblib.dump(self, tmp_path)
-            os.replace(tmp_path, p)
-        except BaseException:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
-            raise
+        atomic_save_joblib(self, path)
 
     @staticmethod
     def load(path: Path | str) -> PreCutoffScaler:
