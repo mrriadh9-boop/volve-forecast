@@ -6,20 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [v1.0.1] - 2027-01-02
+## [v1.0.1] - 2027-01-03
 
 ### Added
-- Community health and governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub issue/PR templates, and `dependabot.yml`).
-- Shared `volve.io_utils.atomic_save_joblib` helper consolidating atomic joblib persistence across scalers, models, physics, and uptime artifacts.
+- `python -m volve` module entry point, top-level CLI `--help`/`--version` dispatch, flag aliases, and `docs/README.md` index (#4).
+- Community health and governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub issue/PR templates, and `dependabot.yml`) (#4).
+- Shared `volve.io_utils.atomic_save_joblib` helper consolidating atomic joblib persistence across scalers, models, physics, and uptime artifacts (#9).
+- Expanded CI-safe test coverage across CV folds, calendar Monte Carlo, OPM IO, counterfactual optimization, and foundation scoring (#12).
 
 ### Changed
-- CI workflow hardened with read-only permissions, concurrency cancellation, `workflow_dispatch`, and pip caching (targeting `main`).
-- `requirements.txt` simplified to delegate dependencies to `pyproject.toml`.
-- `pyproject.toml` updated with PyPI classifiers and expanded `[project.urls]`; `CITATION.cff` updated with software type, abstract, keywords, and split author name fields.
-- Notebook documentation polish across Egg, Norne, and Volve Colab runners.
+- Decomposed oversized modules behind backward-compatible facades, added atomic IO, enforced `ruff` lint/format checks, expanded CI to Python 3.10 and 3.12, updated `README.md` and architecture/decision docs, and refreshed four release figures (#3).
+- Hardened CI with read-only permissions, concurrency cancellation, `workflow_dispatch`, pip caching, and updated `actions/setup-python` / `actions/checkout` to v7 (#4, #5, #6).
+- Simplified `requirements.txt` to delegate dependencies to `pyproject.toml`, expanded `pyproject.toml` / `CITATION.cff` metadata, and polished Colab notebook documentation (#4).
+- Tightened documentation prose and clarified frozen artifact guidance across `README.md` and `docs/` (#10).
 
 ### Fixed
-- Enforced causal pre-cutoff aggregation guards, input validation for non-finite values, deterministic model inference/seed handling, and Windows-safe atomic file/figure/checkpoint persistence.
+- Resolved audit defects across the optimizer, generic adapter, CV, OPM Egg, foundation, and CLI modules (#3), and made atomic joblib/PyTorch saves Windows-safe with temporary-file cleanup (#7).
+- Enforced causal pre-cutoff aggregation guards, non-finite input validation, deterministic inference/seed handling, and atomic file/figure/checkpoint writes (#8).
+- Enforced cutoff-aware cadence inference, volume-panel realignment, and numerical guards across calendar MC, quantile loss, and Arps decline caps (#11).
+- Preserved Eclipse `DATES` time-of-day (`HH:MM:SS`) and same-line text after `TSTEP` slashes, and hardened Norne cutoff/`TSTEP` audits and Egg deck validation (#13).
 
 ## [v1.0.0] - 2026-12-28
 
@@ -31,8 +36,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - Hardened pre-cutoff sensor and multi-day injector alignment in the generic adapter.
-- Post-release audit and hygiene pass: decomposed oversized modules behind backward-compatible facades, resolved P0/P1 audit defects, added atomic IO, enforced `ruff` lint/format checks, and expanded CI to Python 3.10 and 3.12.
-- Updated `README.md`, architecture/decision docs, and refreshed release figures.
 
 ## [v0.9.0] - 2026-12-28
 

@@ -617,17 +617,17 @@ def test_score_foundation_challenger_error_and_numerical_edge_cases():
                 "oil_P50": 110.0,  # err=10 -> well A WAPE = 10%
                 "oil_P10": 120.0,  # covers 100
                 "wc_P90": 0.15,
-                "wc_P50": 0.30,  # err=0.10 -> 10 pts
+                "wc_P50": 0.24,  # err=0.04 -> 4 pts
                 "wc_P10": 0.25,  # covers 0.2
             },
             {
                 "well": "B",
                 "date": d0,
                 "oil_P90": 200.0,
-                "oil_P50": 270.0,  # err=30 -> well B WAPE = 10%
+                "oil_P50": 240.0,  # err=60 -> well B WAPE = 20%
                 "oil_P10": 250.0,  # misses 300 by +50 -> winkler = 50 + 10*50 = 550
                 "wc_P90": 0.20,
-                "wc_P50": 0.40,  # err=0.10 -> 10 pts
+                "wc_P50": 0.34,  # err=0.16 -> 16 pts
                 "wc_P10": 0.40,  # misses 0.5 by +0.1 -> winkler = 0.2 + 10*0.1 = 1.2
             },
         ]
@@ -636,9 +636,9 @@ def test_score_foundation_challenger_error_and_numerical_edge_cases():
     # Exact hand-computed metrics
     score = score_foundation_challenger(pred, obs, model_name="m", horizon_days=10)
     assert score["n_rows"] == 2
-    assert score["oil_wape_pct"] == pytest.approx(10.0)
-    assert score["oil_wape_vol_weighted_pct"] == pytest.approx(10.0)  # (10+30)/(100+300)
-    assert score["wc_mae_pts"] == pytest.approx(10.0)
+    assert score["oil_wape_pct"] == pytest.approx(15.0)  # macro mean(10%, 20%)
+    assert score["oil_wape_vol_weighted_pct"] == pytest.approx(17.5)  # (10+60)/(100+300)
+    assert score["wc_mae_pts"] == pytest.approx(10.0)  # mean(4, 16) pts
     assert score["oil_cov_80_pct"] == pytest.approx(50.0)
     assert score["oil_cov_80_macro_pct"] == pytest.approx(50.0)
     assert score["wc_cov_80_pct"] == pytest.approx(50.0)
